@@ -1,6 +1,7 @@
 """Build an artifact inventory alongside the portable or native packages."""
 import ctypes
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,12 +13,30 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
+def verify_abi_pin(snapshot):
+    pin_path = Path("abi-pin.json")
+    if not pin_path.is_file() or os.environ.get("HYA_ABI_SKIP_PIN_CHECK") == "1":
+        return
+    pin = json.loads(pin_path.read_text())
+    if snapshot.get("abi_semver") != pin["abi_semver"]:
+        raise ValueError(
+            f"SDK abi_semver {snapshot.get('abi_semver')!r} != pinned {pin['abi_semver']!r}"
+        )
+    if snapshot.get("abi_contract_digest") != pin["abi_contract_digest"]:
+        raise ValueError(
+            f"SDK abi_contract_digest {snapshot.get('abi_contract_digest')!r} "
+            f"!= pinned {pin['abi_contract_digest']!r}"
+        )
+
+
 def main():
     xtask, mode, dist, *sdk_args = sys.argv[1:]
     dist = Path(dist)
     dist.mkdir(exist_ok=True)
     native = mode == "native"
     snapshot = json.loads(Path(sdk_args[0]).read_text()) if native else None
+    if native:
+        verify_abi_pin(snapshot)
     target = snapshot["target"] if snapshot else "any"
     libraries = {}
     if native:
