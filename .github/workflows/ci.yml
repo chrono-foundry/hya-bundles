@@ -29,3 +29,21 @@ jobs:
           bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
           python3 scripts/package.py "$xtask" portable dist
           python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
+  javascript:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chrono-foundry/hya
+          ref: 58c0c1809e0fdfb8f52800d3c6491e24703d7170
+          path: hya-host
+          persist-credentials: false
+      - name: Run JavaScript and TUI bundle tests
+        shell: bash
+        run: |
+          curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          export PATH="$HOME/.bun/bin:$PATH"
+          ln -s hya-host/packages packages
+          bun install --cwd packages/hya-tui-sdk --frozen-lockfile
+          bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/
