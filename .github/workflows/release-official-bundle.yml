@@ -7,6 +7,7 @@ permissions:
   contents: read
 env:
   HYA_REF: 58c0c1809e0fdfb8f52800d3c6491e24703d7170
+  RUSTUP_TOOLCHAIN: "1.100.1"
 jobs:
   build:
     name: Pack ${{ matrix.target }}

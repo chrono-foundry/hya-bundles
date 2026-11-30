@@ -26,4 +26,3 @@ sigstore-verify = { version = "0.17", default-features = false }
 sigstore-trust-root = { version = "0.17", default-features = false, features = ["tuf", "rustls-no-provider"] }
 tempfile = "3"
 x509-cert = "0.2"
-

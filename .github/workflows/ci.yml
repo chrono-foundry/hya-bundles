@@ -5,6 +5,8 @@ on:
     branches: [main]
 permissions:
   contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
 jobs:
   verify:
     runs-on: ubuntu-22.04
