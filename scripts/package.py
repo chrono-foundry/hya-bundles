@@ -64,7 +64,7 @@ def main():
                             has_tui="tui" in bundle, requires=bundle.get("requires", []),
                             subdir=str(manifest.parent), crate_dir=runtime.get("crate_dir"),
                             filename=filename))
-    expected = 19 if native else 11
+    expected = 19 if native else 12
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")
