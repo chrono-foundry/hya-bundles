@@ -1,0 +1,21 @@
+[package]
+name = "hya-multi-agent"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-multi-agent-core = { workspace = true }
+hya-runtime-abi = { workspace = true }
+
+# Integration tests in `tests/` compose the real app with this bundle and the
+# native bundles they exercise (`hya/agent-channels`, `hya/hashline`,
+# `hya/coding-extras`, `hya/workflow`), loaded from the cdylibs Cargo builds
+# for these dev-dependencies in the same invocation.

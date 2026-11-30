@@ -1,0 +1,100 @@
+name: Release official bundles
+on:
+  push:
+    tags: ['v*']
+  workflow_call:
+permissions:
+  contents: read
+env:
+  HYA_REF: 58c0c1809e0fdfb8f52800d3c6491e24703d7170
+jobs:
+  build:
+    name: Pack ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    environment: release-bundles
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            mode: native
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            mode: native
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            mode: native
+          - runner: ubuntu-22.04
+            target: any
+            mode: portable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chrono-foundry/hya
+          ref: ${{ env.HYA_REF }}
+          path: hya-host
+          persist-credentials: false
+      - name: Set up packaging tools
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          python3 -m venv "$RUNNER_TEMP/packaging"
+          "$RUNNER_TEMP/packaging/bin/pip" install PyYAML==6.0.3
+          echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
+          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
+      - name: Pack and inventory release assets
+        env:
+          TARGET: ${{ matrix.target }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          xtask="$PWD/hya-host/target/debug/xtask"
+          mkdir dist
+          if [[ "$MODE" == native ]]; then
+            "$xtask" package-abi-sdk --out sdk
+            bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
+            python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
+            cp sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
+            cp sdk/hya-abi-sdk-*.tar.gz dist/
+          else
+            python3 scripts/package.py "$xtask" portable dist
+          fi
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
+        with:
+          subject-path: dist/*.hyabundle
+      - name: Store proof with every signed package
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          for archive in dist/*.hyabundle; do
+            cp "$BUNDLE" "$archive.sigstore.json"
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*

@@ -1,0 +1,29 @@
+name: Bundle source checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chrono-foundry/hya
+          ref: 58c0c1809e0fdfb8f52800d3c6491e24703d7170
+          path: hya-host
+          persist-credentials: false
+      - run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          python3 -m venv "$RUNNER_TEMP/packaging"
+          source "$RUNNER_TEMP/packaging/bin/activate"
+          pip install PyYAML==6.0.3
+          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
+          xtask="$PWD/hya-host/target/debug/xtask"
+          "$xtask" package-abi-sdk --out sdk
+          bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
+          python3 scripts/package.py "$xtask" portable dist
+          python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json

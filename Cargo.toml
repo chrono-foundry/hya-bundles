@@ -1,0 +1,102 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/sevenz-rust2-0.20.2", ".abi-sdk/crates/hya-proto", ".abi-sdk/crates/hya-provider", ".abi-sdk/crates/hya-runtime-abi", ".abi-sdk/crates/hya-tool"]
+members = [
+    "crates/hya-bundle",
+    "crates/hya-bundle-trust",
+    "bundles/builtin/agent-channels/native",
+    "bundles/builtin/agent-channels/native/core",
+    "bundles/builtin/coding-extras/native",
+    "bundles/builtin/coding-extras/native/core",
+    "bundles/builtin/compaction/native",
+    "bundles/builtin/direct-shell/native",
+    "bundles/builtin/goal/native",
+    "bundles/builtin/hashline/native",
+    "bundles/builtin/loop/native",
+    "bundles/builtin/multi-agent/native",
+    "bundles/builtin/multi-agent/native/core",
+    "bundles/builtin/network/native",
+    "bundles/builtin/plan/native",
+    "bundles/builtin/provider-anthropic/native",
+    "bundles/builtin/provider-google/native",
+    "bundles/builtin/provider-grok/native",
+    "bundles/builtin/provider-openai/native",
+    "bundles/builtin/provider-openai/native/core",
+    "bundles/builtin/session-title/native",
+    "bundles/builtin/workflow/native",
+    "bundles/builtin/workflow/native/core",
+    "bundles/builtin/workspace-files/native",
+    "bundles/examples/cli-driver-example/native",
+    "bundles/examples/mini-agents/native",
+    "bundles/shared/file-diff",
+    "bundles/shared/iteration-driver",
+    "bundles/shared/team-contract",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", default-features = false, features = ["compress"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+hya-bundle-trust = { path = "crates/hya-bundle-trust" }
+ed25519-dalek = "2"
+hya-bundle = { path = "crates/hya-bundle" }
+hya-proto = { version = "=0.0.0" }
+hya-provider = { version = "=0.0.0", default-features = false }
+hya-tool = { version = "=0.0.0" }
+hya-runtime-abi = { version = "=0.0.0" }
+hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
+hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
+hya-bundle-team-contract = { path = "bundles/shared/team-contract" }
+hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
+hya-multi-agent-core = { path = "bundles/builtin/multi-agent/native/core" }
+hya-agent-channels-core = { path = "bundles/builtin/agent-channels/native/core" }
+hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
+hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "test-util",
+    "time",
+] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+futures = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+serde = { version = "1", features = ["derive", "alloc", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
+serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
+regex = "1"
+rand_core = { version = "0.9", features = ["os_rng"] }
+similar = "2"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
+mime_guess = "2.0.5"
+libc = "0.2"
+thiserror = "1"
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"] }
+tracing = { version = "0.1", features = ["log"] }
+pbjson-types = "0.7"
+
+[workspace.lints.rust]
+# Documentation coverage gate. Every public item in the workspace carries a doc
+# comment; `deny` keeps it that way.
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
