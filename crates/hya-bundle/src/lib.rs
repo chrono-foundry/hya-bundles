@@ -17,6 +17,9 @@ mod source;
 
 pub use catalog::BundleCatalog;
 pub use catalog_document::{PreparedBundleIndex, PreparedCatalog};
+pub use cli_validation::{
+    RESERVED_LONG_FLAGS, RESERVED_SHORT_FLAGS, is_reserved_long_flag, is_reserved_short_flag,
+};
 pub use error::BundleError;
 pub use first_party::{
     BUILTIN_BUNDLE_PRESETS, BUILTIN_BUNDLES_ENV, BuiltinBundleEntry, BuiltinBundleProfile,
