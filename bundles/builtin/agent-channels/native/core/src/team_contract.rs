@@ -1,167 +1,164 @@
-//! What this bundle asks of the team supervisor, over transient state and
-//! its bundle API instead of host adapters.
+//! Host-mediated transient state and API calls shared with the team supervisor.
 
-use std::collections::BTreeMap;
-
-use hya_bundle::{ApiMethod, BundleCatalog};
-use hya_proto::{AgentName, SessionId};
-
-use crate::mail::ChannelPolicySnapshot;
-use hya_runtime_abi::{BundleApiInvocation, HostError, HostRuntime};
+use hya_bundle_native_v3::{
+    error,
+    session::{invoke_bundle_api, resolve_scope_catalog},
+};
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::host::bundle_storage;
+use hya_bundle_sdk::status::*;
+use hya_bundle_sdk::wire::{self as w, host as h};
+use hya_bundle_sdk::{CallContext, CallError, Packet, SessionId};
 use serde_json::{Value, json};
 
 use crate::contract::{
     CHANNEL_POLICY_KEY, MAIL_CONSUMED_KEY, MAIL_MARK_KEY, MULTI_AGENT_BUNDLE_ID,
     MailConsumedNotice, REVIVE_PATH, USER_STOPPED_KEY,
 };
+use crate::mail::ChannelPolicySnapshot;
 use crate::policy::ChannelPolicy;
 use crate::service::AGENT_CHANNELS_BUNDLE_ID;
 
-/// Whether the user stopped `handle` of the team rooted at `root`.
-///
-/// # Errors
-/// The host's transient-state read.
-pub fn stopped_by_user(
-    host: &dyn HostRuntime,
+async fn get(
+    host: &CallContext<'_>,
+    bundle: &str,
+    session: SessionId,
+    key: &str,
+) -> Result<Option<Value>, CallError> {
+    let reply = host
+        .host()
+        .call(
+            bundle_storage::GET_TRANSIENT_STATE,
+            Packet::new(h::TransientStateKey {
+                bundle: bundle.into(),
+                session: session.to_string(),
+                key: key.into(),
+            }),
+        )
+        .await?;
+    decode_body(&reply, &reply.message.value)
+}
+
+async fn set(
+    host: &CallContext<'_>,
+    session: SessionId,
+    key: &str,
+    value: Option<Value>,
+) -> Result<(), CallError> {
+    let mut request = Packet::new(h::SetTransientStateRequest {
+        key: Some(h::TransientStateKey {
+            bundle: AGENT_CHANNELS_BUNDLE_ID.into(),
+            session: session.to_string(),
+            key: key.into(),
+        }),
+        value: None,
+    });
+    request.message.value = value
+        .map(|value| attach_json(&mut request, &value))
+        .transpose()?;
+    host.host()
+        .call(bundle_storage::SET_TRANSIENT_STATE, request)
+        .await?;
+    Ok(())
+}
+
+/// Whether the user stopped the named member.
+pub async fn stopped_by_user(
+    host: &CallContext<'_>,
     root: SessionId,
     handle: &str,
-) -> Result<bool, HostError> {
-    Ok(host
-        .bundle_storage()
-        .get_transient_state(MULTI_AGENT_BUNDLE_ID, root, USER_STOPPED_KEY)?
-        .and_then(|value| value.as_array().cloned())
+) -> Result<bool, CallError> {
+    Ok(get(host, MULTI_AGENT_BUNDLE_ID, root, USER_STOPPED_KEY)
+        .await?
+        .as_ref()
+        .and_then(Value::as_array)
         .is_some_and(|handles| handles.iter().any(|known| known.as_str() == Some(handle))))
 }
 
-/// The team's work counter for `session`, when the supervisor publishes one.
-///
-/// # Errors
-/// The host's transient-state read.
-pub fn mail_mark(host: &dyn HostRuntime, session: SessionId) -> Result<Option<u64>, HostError> {
-    Ok(host
-        .bundle_storage()
-        .get_transient_state(MULTI_AGENT_BUNDLE_ID, session, MAIL_MARK_KEY)?
+/// Current team work watermark for this session.
+pub async fn mail_mark(
+    host: &CallContext<'_>,
+    session: SessionId,
+) -> Result<Option<u64>, CallError> {
+    Ok(get(host, MULTI_AGENT_BUNDLE_ID, session, MAIL_MARK_KEY)
+        .await?
         .and_then(|value| value.as_u64()))
 }
 
-/// Tell the supervisor `session` consumed mail in-turn as of `mark`.
-pub fn mail_consumed(host: &dyn HostRuntime, session: SessionId, mark: u64, incoming: bool) {
-    let payload = serde_json::to_value(MailConsumedNotice { mark, incoming }).ok();
-    if let Err(error) = host.bundle_storage().set_transient_state(
-        AGENT_CHANNELS_BUNDLE_ID,
-        session,
-        MAIL_CONSUMED_KEY,
-        payload,
-    ) {
-        tracing::debug!(%session, %error, "mail consumption not published");
+/// Publish an acknowledgement after its durable mail event commits.
+pub async fn mail_consumed(host: &CallContext<'_>, session: SessionId, mark: u64, incoming: bool) {
+    let payload = json!(MailConsumedNotice { mark, incoming });
+    if let Err(err) = set(host, session, MAIL_CONSUMED_KEY, Some(payload)).await {
+        tracing::debug!(%session, %err, "mail consumption not published");
     }
 }
 
-/// The policy snapshot published for `session`.
-///
-/// # Errors
-/// The host's transient-state read, or a malformed snapshot.
-pub fn policy(
-    host: &dyn HostRuntime,
+/// Read the policy snapshot pinned at turn admission.
+pub async fn policy(
+    host: &CallContext<'_>,
     session: SessionId,
-) -> Result<Option<ChannelPolicySnapshot>, HostError> {
-    let Some(value) = host.bundle_storage().get_transient_state(
-        AGENT_CHANNELS_BUNDLE_ID,
-        session,
-        CHANNEL_POLICY_KEY,
-    )?
-    else {
-        return Ok(None);
-    };
-    serde_json::from_value::<ChannelPolicySnapshot>(value.clone())
-        .map(Some)
-        .map_err(|error| {
-            HostError::Internal(format!(
-                "malformed channel policy snapshot ({error}): {value}"
-            ))
-        })
+) -> Result<Option<ChannelPolicySnapshot>, CallError> {
+    get(host, AGENT_CHANNELS_BUNDLE_ID, session, CHANNEL_POLICY_KEY)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| error(STATUS_INTERNAL, err.to_string()))
 }
 
-/// Compute and publish `session`'s policy snapshot for `agent`.
-///
-/// # Errors
-/// Catalog resolution or a malformed channel template.
+/// Compute and pin a policy snapshot for the session's agent.
 pub async fn publish_policy(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     session: SessionId,
-    agent: &AgentName,
-) -> Result<(), HostError> {
-    let scope = host
-        .catalog_reader()
-        .resolve_scope_catalog(Some(session), None)
-        .await?;
-    let catalog = BundleCatalog::from_prepared(&scope.bundles)
-        .map_err(|error| HostError::Internal(error.to_string()))?;
-    let snapshot = ChannelPolicy::from_bundle_catalog(&catalog)
-        .map_err(HostError::Internal)?
-        .snapshot_for(agent.as_str());
-    let payload = serde_json::to_value(snapshot)
-        .map_err(|error| HostError::Internal(format!("encode channel policy snapshot: {error}")))?;
-    host.bundle_storage().set_transient_state(
-        AGENT_CHANNELS_BUNDLE_ID,
-        session,
-        CHANNEL_POLICY_KEY,
-        Some(payload),
-    )
+    agent: &str,
+) -> Result<(), CallError> {
+    let scope = resolve_scope_catalog(host, Some(session), None).await?;
+    let policy =
+        ChannelPolicy::from_bundles(&scope.bundles).map_err(|err| error(STATUS_INTERNAL, err))?;
+    let snapshot = policy.snapshot_for(agent);
+    set(host, session, CHANNEL_POLICY_KEY, Some(json!(snapshot))).await
 }
 
-/// Evict transient channel policy and consumption state for `session` on
-/// session close/deletion so long-lived daemons never retain keys for ended
-/// sessions.
-pub fn clear_policy(host: &dyn HostRuntime, session: SessionId) {
+/// Evict policy and acknowledgement state for an ended session.
+pub async fn clear_policy(host: &CallContext<'_>, session: SessionId) {
     for key in [CHANNEL_POLICY_KEY, MAIL_CONSUMED_KEY] {
-        if let Err(error) =
-            host.bundle_storage()
-                .set_transient_state(AGENT_CHANNELS_BUNDLE_ID, session, key, None)
-        {
-            tracing::debug!(%session, key, %error, "transient channel state not cleared");
+        if let Err(err) = set(host, session, key, None).await {
+            tracing::debug!(%session, key, %err, "transient mailbox state not cleared");
         }
     }
 }
 
-/// Ask the supervisor to revive the archived direct child `handle` for
-/// `mail` that `from_session` sends on `channel`, committing the mail with
-/// the revival: its `/send` reply, or `None` when `handle` was already live
-/// (nothing is sent then).
-///
-/// # Errors
-/// The supervisor's refusal, or `Unavailable` without `hya/multi-agent`.
+/// Ask the supervisor to revive a direct child and deliver the mail atomically.
 pub async fn revive(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     from_session: SessionId,
     handle: &str,
     channel: &str,
     mail: &crate::send::SendRequest,
-) -> Result<Option<Value>, HostError> {
-    let reply = host
-        .extension_registry()
-        .invoke_bundle_api(BundleApiInvocation {
-            bundle: MULTI_AGENT_BUNDLE_ID.to_owned(),
-            method: ApiMethod::Post,
-            session: Some(from_session),
-            path: REVIVE_PATH.to_owned(),
-            query: BTreeMap::new(),
-            body: json!({ "handle": handle, "channel": channel, "mail": mail }),
-        })
-        .await?;
-    if !(200..300).contains(&reply.status) {
-        let message = reply
-            .body
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("revival refused")
-            .to_owned();
-        return Err(match reply.status {
-            // A full team (`member capacity exceeded`) stays an overload.
-            409 => HostError::Conflict(message),
-            503 => HostError::Unavailable(message),
-            _ => HostError::InvalidInput(message),
-        });
+) -> Result<Option<Value>, CallError> {
+    let (status, body) = invoke_bundle_api(
+        host,
+        MULTI_AGENT_BUNDLE_ID,
+        w::HttpMethod::Post,
+        from_session,
+        REVIVE_PATH.into(),
+        json!({ "handle": handle, "channel": channel, "mail": mail }),
+    )
+    .await?;
+    if (200..300).contains(&status) {
+        return Ok(body.get("sent").cloned().filter(|value| !value.is_null()));
     }
-    Ok(reply.body.get("sent").cloned())
+    let message = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("revival refused");
+    let code = match status {
+        400 => STATUS_INVALID_ARGUMENT,
+        403 => STATUS_PERMISSION_DENIED,
+        404 => STATUS_NOT_FOUND,
+        409 => STATUS_ABORTED,
+        429 => STATUS_RESOURCE_EXHAUSTED,
+        503 => STATUS_UNAVAILABLE,
+        _ => STATUS_INTERNAL,
+    };
+    Err(error(code, message))
 }

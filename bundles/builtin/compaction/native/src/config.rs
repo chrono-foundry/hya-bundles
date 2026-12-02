@@ -2,7 +2,8 @@
 //! (`HostCatalogReader::bundle_config("hya/compaction")`), then
 //! `HYA_COMPACTION_KEEP_RECENT`.
 
-use hya_tool::rewrite::ToolError;
+use hya_bundle_native_v3::error;
+use hya_bundle_sdk::{CallError, status::STATUS_INVALID_ARGUMENT};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -33,7 +34,7 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(crate) fn from_value(value: &Value) -> Result<Self, ToolError> {
+    pub(crate) fn from_value(value: &Value) -> Result<Self, CallError> {
         if value.is_null() {
             return Ok(Self::default());
         }
@@ -42,11 +43,11 @@ impl Config {
             _ => value,
         };
         if section.get("token_accounting").is_some() {
-            return Err(ToolError::Input(
+            return Err(error(STATUS_INVALID_ARGUMENT,
                 "`token_accounting` in the `hya/compaction` bundle config.yml moved to config.yaml `context.token_accounting`; move the value there".to_owned(),
             ));
         }
-        Ok(Self::deserialize(section)?)
+        Self::deserialize(section).map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))
     }
 
     /// Apply the `HYA_COMPACTION_KEEP_RECENT` value; an unparseable one keeps

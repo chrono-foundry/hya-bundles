@@ -1,4 +1,4 @@
-//! Native [`NativeBundleApiHandler`] for `hya/workflow`.
+//! Native bundle API for `hya/workflow`.
 //!
 //! Exposes the canonical v2 workflow endpoints:
 //! - `GET /workflows` (global scope, optional `?directory=<abs>`)
@@ -12,12 +12,11 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
-use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope};
-use hya_runtime_abi::{
-    HostError, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest,
-};
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::bundle::bundle_api;
+use hya_bundle_sdk::status::STATUS_NOT_FOUND;
+use hya_bundle_sdk::wire::{self as w, bundle as b};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet, SessionId};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +24,7 @@ use crate::error::WorkflowControlError;
 use crate::model::{
     WorkflowCommand, WorkflowCommandResult, WorkflowDelivery, WorkflowRevision, WorkflowRunId,
 };
-use crate::service::{WORKFLOW_BUNDLE_ID, WorkflowInvocation, WorkflowService};
+use crate::service::{WorkflowInvocation, WorkflowService};
 
 /// Native HTTP/gRPC bundle API handler for `hya/workflow`.
 pub struct WorkflowBundleApiHandler {
@@ -39,55 +38,96 @@ impl WorkflowBundleApiHandler {
         Self { service }
     }
 
-    fn endpoints_list() -> &'static [NativeApiEndpoint] {
-        static ENDPOINTS: OnceLock<Vec<NativeApiEndpoint>> = OnceLock::new();
+    pub(crate) fn endpoints_list() -> &'static [b::Endpoint] {
+        static ENDPOINTS: OnceLock<Vec<b::Endpoint>> = OnceLock::new();
         ENDPOINTS.get_or_init(|| {
             vec![
-                NativeApiEndpoint {
+                b::Endpoint {
                     id: "list_workflows".to_owned(),
-                    method: ApiMethod::Get,
-                    scope: ApiScope::Global,
+                    method: w::HttpMethod::Get as i32,
+                    scope: b::ApiScope::Global as i32,
                     path: "/workflows".to_owned(),
                     description: "List discovered workflow sources for a directory.".to_owned(),
                 },
-                NativeApiEndpoint {
+                b::Endpoint {
                     id: "get_workflow_state".to_owned(),
-                    method: ApiMethod::Get,
-                    scope: ApiScope::Session,
+                    method: w::HttpMethod::Get as i32,
+                    scope: b::ApiScope::Session as i32,
                     path: "/state".to_owned(),
                     description: "Read the projected workflow state of one session.".to_owned(),
                 },
-                NativeApiEndpoint {
+                b::Endpoint {
                     id: "submit_workflow_command".to_owned(),
-                    method: ApiMethod::Post,
-                    scope: ApiScope::Session,
+                    method: w::HttpMethod::Post as i32,
+                    scope: b::ApiScope::Session as i32,
                     path: "/command".to_owned(),
                     description: "Submit one typed workflow command against a session.".to_owned(),
                 },
-                cli_endpoint("cli_list", ApiScope::Global, "/cli/list", "list"),
-                cli_endpoint("cli_info", ApiScope::Global, "/cli/info", "info"),
-                cli_endpoint("cli_use", ApiScope::Session, "/cli/use", "use"),
-                cli_endpoint("cli_run", ApiScope::Session, "/cli/run", "run"),
-                cli_endpoint("cli_state", ApiScope::Session, "/cli/state", "state"),
+                cli_endpoint("cli_list", b::ApiScope::Global as i32, "/cli/list", "list"),
+                cli_endpoint("cli_info", b::ApiScope::Global as i32, "/cli/info", "info"),
+                cli_endpoint("cli_use", b::ApiScope::Session as i32, "/cli/use", "use"),
+                cli_endpoint("cli_run", b::ApiScope::Session as i32, "/cli/run", "run"),
+                cli_endpoint(
+                    "cli_state",
+                    b::ApiScope::Session as i32,
+                    "/cli/state",
+                    "state",
+                ),
             ]
         })
     }
 }
 
-#[async_trait]
-impl NativeBundleApiHandler for WorkflowBundleApiHandler {
-    fn id(&self) -> &str {
-        WORKFLOW_BUNDLE_ID
-    }
+pub(crate) struct ApiRequest {
+    pub(crate) api: String,
+    pub(crate) session: Option<SessionId>,
+    pub(crate) query: BTreeMap<String, String>,
+    pub(crate) body: Value,
+}
 
-    fn endpoints(&self) -> &[NativeApiEndpoint] {
-        Self::endpoints_list()
-    }
+pub(crate) struct ApiReply {
+    pub(crate) status: u16,
+    pub(crate) body: Value,
+}
 
+impl bundle_api::Handler<CallContext<'_>, AttachmentData> for WorkflowBundleApiHandler {
     async fn handle(
         &self,
-        request: NativeBundleApiRequest,
-    ) -> Result<NativeBundleApiReply, HostError> {
+        host: &CallContext<'_>,
+        input: Packet<b::HandleRequest, AttachmentData>,
+    ) -> Result<Packet<w::BundleApiResult, AttachmentData>, CallError> {
+        let body = decode_body(&input, &input.message.body)?.unwrap_or_default();
+        let response = self
+            .handle_command(
+                host,
+                ApiRequest {
+                    api: input.message.api,
+                    session: input
+                        .message
+                        .session
+                        .as_deref()
+                        .map(crate::rpc::parse_session)
+                        .transpose()?,
+                    query: input.message.query,
+                    body,
+                },
+            )
+            .await?;
+        let mut reply = Packet::new(w::BundleApiResult {
+            status: response.status.into(),
+            ..Default::default()
+        });
+        reply.message.body = Some(attach_json(&mut reply, &response.body)?);
+        Ok(reply)
+    }
+}
+
+impl WorkflowBundleApiHandler {
+    async fn handle_command(
+        &self,
+        host: &CallContext<'_>,
+        request: ApiRequest,
+    ) -> Result<ApiReply, CallError> {
         match request.api.as_str() {
             "list_workflows" => {
                 let directory = request
@@ -99,7 +139,7 @@ impl NativeBundleApiHandler for WorkflowBundleApiHandler {
                     Ok(scope) => scope,
                     Err(reply) => return Ok(reply),
                 };
-                match self.service.list(scope).await {
+                match self.service.list(host, scope).await {
                     Ok(workflows) => Ok(json_reply(200, json!({ "workflows": workflows }))),
                     Err(error) => Ok(control_error_reply(&error)),
                 }
@@ -111,11 +151,13 @@ impl NativeBundleApiHandler for WorkflowBundleApiHandler {
                 let invocation = WorkflowInvocation {
                     caller: None,
                     operation: None,
+                    actor_claim: None,
                     delivery: WorkflowDelivery::Started,
                 };
                 match self
                     .service
                     .execute(
+                        host,
                         session,
                         invocation,
                         WorkflowCommand::State,
@@ -139,11 +181,12 @@ impl NativeBundleApiHandler for WorkflowBundleApiHandler {
                 let invocation = WorkflowInvocation {
                     caller: None,
                     operation: None,
+                    actor_claim: None,
                     delivery,
                 };
                 match self
                     .service
-                    .execute(session, invocation, command, CancellationToken::new())
+                    .execute(host, session, invocation, command, CancellationToken::new())
                     .await
                 {
                     Ok(WorkflowCommandResult::List { workflows }) => Ok(json_reply(
@@ -166,26 +209,27 @@ impl NativeBundleApiHandler for WorkflowBundleApiHandler {
                 }
             }
             endpoint @ ("cli_list" | "cli_info" | "cli_use" | "cli_run" | "cli_state") => {
-                Ok(crate::cli::handle(&self.service, endpoint, &request).await)
+                Ok(crate::cli::handle(host, &self.service, endpoint, &request).await)
             }
-            other => Err(HostError::NotFound(format!(
-                "unknown workflow endpoint `{other}`"
-            ))),
+            other => Err(hya_bundle_native_v3::error(
+                STATUS_NOT_FOUND,
+                format!("unknown workflow endpoint `{other}`"),
+            )),
         }
     }
 }
 
-fn cli_endpoint(id: &str, scope: ApiScope, path: &str, command: &str) -> NativeApiEndpoint {
-    NativeApiEndpoint {
+fn cli_endpoint(id: &str, scope: i32, path: &str, command: &str) -> b::Endpoint {
+    b::Endpoint {
         id: id.to_owned(),
-        method: ApiMethod::Post,
+        method: w::HttpMethod::Post as i32,
         scope,
         path: path.to_owned(),
         description: format!("Run `hya workflow {command}` and reply what it prints."),
     }
 }
 
-fn parse_directory_scope(raw: &str) -> Result<Option<&Path>, NativeBundleApiReply> {
+fn parse_directory_scope(raw: &str) -> Result<Option<&Path>, ApiReply> {
     if raw.is_empty() {
         return Ok(None);
     }
@@ -200,9 +244,7 @@ fn parse_directory_scope(raw: &str) -> Result<Option<&Path>, NativeBundleApiRepl
     Ok(Some(path))
 }
 
-fn parse_workflow_command(
-    body: &Value,
-) -> Result<(WorkflowCommand, WorkflowDelivery), NativeBundleApiReply> {
+fn parse_workflow_command(body: &Value) -> Result<(WorkflowCommand, WorkflowDelivery), ApiReply> {
     if body.get("list").is_some() {
         return Ok((WorkflowCommand::List, WorkflowDelivery::Started));
     }
@@ -283,9 +325,7 @@ fn parse_workflow_command(
     ))
 }
 
-fn parse_optional_revision(
-    value: &Value,
-) -> Result<Option<WorkflowRevision>, NativeBundleApiReply> {
+fn parse_optional_revision(value: &Value) -> Result<Option<WorkflowRevision>, ApiReply> {
     let raw = value
         .get("expectedRevision")
         .or_else(|| value.get("expected_revision"))
@@ -303,12 +343,12 @@ fn parse_optional_revision(
     })
 }
 
-fn json_reply(status: u16, body: Value) -> NativeBundleApiReply {
-    NativeBundleApiReply { status, body }
+fn json_reply(status: u16, body: Value) -> ApiReply {
+    ApiReply { status, body }
 }
 
-fn error_reply(status: u16, code: &str, message: impl Into<String>) -> NativeBundleApiReply {
-    NativeBundleApiReply {
+fn error_reply(status: u16, code: &str, message: impl Into<String>) -> ApiReply {
+    ApiReply {
         status,
         body: json!({
             "error": {
@@ -319,7 +359,7 @@ fn error_reply(status: u16, code: &str, message: impl Into<String>) -> NativeBun
     }
 }
 
-fn control_error_reply(error: &WorkflowControlError) -> NativeBundleApiReply {
+fn control_error_reply(error: &WorkflowControlError) -> ApiReply {
     let (status, v2_code) = error.http_status_and_v2_code();
     error_reply(status, v2_code, error.to_string())
 }

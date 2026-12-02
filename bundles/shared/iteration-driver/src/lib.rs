@@ -5,9 +5,53 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hya_proto::{PartProjection, Projection};
-use hya_runtime_abi::{DriverRunOutcome, HostError};
+use std::fmt::Write as _;
+
+use hya_bundle_sdk::dispatch::host::session_store;
+use hya_bundle_sdk::status::{STATUS_CANCELLED, STATUS_INTERNAL};
+use hya_bundle_sdk::wire::{self as w, host as h};
+use hya_bundle_sdk::{CallContext, CallError, Packet, SessionId};
 use tokio_util::sync::CancellationToken;
+
+/// Terminal outcome of a goal or loop run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverRunOutcome {
+    /// Target or goal condition was satisfied.
+    Achieved {
+        /// Iterations completed.
+        iterations: u32,
+        /// Reason reported by evaluator/verifier.
+        reason: String,
+    },
+    /// Hit a safety cap before satisfaction.
+    Capped {
+        /// Iterations completed.
+        iterations: u32,
+        /// Name of the triggered cap (`max_iterations`, `max_wall_clock`, etc.).
+        which: String,
+    },
+    /// Hit a safety cap and finished one wrap-up pass.
+    BudgetLimited {
+        /// Iterations completed before wrap-up.
+        iterations: u32,
+        /// Name of the triggered cap.
+        which: String,
+    },
+    /// Progress stalled before budget exhaustion.
+    Stalled {
+        /// Iterations completed.
+        iterations: u32,
+    },
+    /// Deterministic condition could not be evaluated.
+    InvalidCondition {
+        /// Iterations completed.
+        iterations: u32,
+        /// Condition failure diagnostic.
+        reason: String,
+    },
+    /// Cooperative cancellation was triggered.
+    Cancelled,
+}
 
 /// Default wall-clock safety cap in seconds (30 minutes).
 pub const DEFAULT_MAX_WALL_CLOCK_SECS: u64 = 1800;
@@ -58,12 +102,12 @@ pub trait IterationGate: Send + Sync {
     /// Judge whether to stop or continue.
     ///
     /// # Errors
-    /// Return [`HostError`] to fail the run.
+    /// Return [`CallError`] to fail the run.
     async fn judge(
         &self,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<GateOutcome, HostError>;
+    ) -> Result<GateOutcome, CallError>;
 }
 
 /// Runs one worker iteration given a directive string.
@@ -77,7 +121,7 @@ pub trait IterationExecutor: Send + Sync {
         &self,
         directive: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, HostError>;
+    ) -> Result<String, CallError>;
 }
 
 /// Drives executor/gate pairs under [`SafetyCaps`].
@@ -116,7 +160,7 @@ impl IterationDriver {
         gate: &dyn IterationGate,
         initial_directive: String,
         cancel: CancellationToken,
-    ) -> Result<DriverRunOutcome, HostError> {
+    ) -> Result<DriverRunOutcome, CallError> {
         let start = Instant::now();
         let mut directive = initial_directive;
         let mut iterations = 0u32;
@@ -147,7 +191,9 @@ impl IterationDriver {
                     .run_iteration(&wrap_up_directive(which), &cancel)
                     .await
                 {
-                    Err(HostError::Cancelled) => return Ok(DriverRunOutcome::Cancelled),
+                    Err(err) if err.code == STATUS_CANCELLED => {
+                        return Ok(DriverRunOutcome::Cancelled);
+                    }
                     result => {
                         result?;
                     }
@@ -162,7 +208,7 @@ impl IterationDriver {
             }
             iterations += 1;
             let transcript = match executor.run_iteration(&directive, &cancel).await {
-                Err(HostError::Cancelled) => return Ok(DriverRunOutcome::Cancelled),
+                Err(err) if err.code == STATUS_CANCELLED => return Ok(DriverRunOutcome::Cancelled),
                 result => result?,
             };
             if cancel.is_cancelled() {
@@ -187,7 +233,7 @@ impl IterationDriver {
                 previous_transcript = Some(transcript.clone());
             }
             let judgment = match gate.judge(&transcript, &cancel).await {
-                Err(HostError::Cancelled) => return Ok(DriverRunOutcome::Cancelled),
+                Err(err) if err.code == STATUS_CANCELLED => return Ok(DriverRunOutcome::Cancelled),
                 result => result?,
             };
             if cancel.is_cancelled() {
@@ -218,27 +264,71 @@ pub fn wrap_up_directive(which: &str) -> String {
     )
 }
 
-/// Render a simple role-tagged transcript string from a session projection.
-#[must_use]
-pub fn render_transcript(projection: &Projection) -> String {
+/// Render role-tagged text and tool statuses from a paged session transcript.
+///
+/// # Errors
+/// Propagates query and attachment decoding failures.
+pub async fn render_transcript(
+    host: &CallContext<'_>,
+    session: SessionId,
+) -> Result<String, CallError> {
+    use w::message_part::Content;
+
     let mut out = String::new();
-    for message in &projection.session.messages {
-        let mut text = String::new();
-        for part in &message.parts {
-            match part {
-                PartProjection::Text { text: chunk, .. } => text.push_str(chunk),
-                // Tool activity is part of the iteration fingerprint: two
-                // rounds running the identical tools with identical inputs
-                // must render identical transcripts (stall guard).
-                PartProjection::Tool { name, state, .. } => {
-                    text.push_str(&format!("[tool:{name}:{state:?}]"));
+    let mut cursor = Vec::new();
+    loop {
+        let reply = host
+            .host()
+            .call(
+                session_store::READ_PROJECTION,
+                Packet::new(h::ReadProjectionRequest {
+                    session: session.to_string(),
+                    field_mask: Some(w::FieldMask {
+                        paths: vec!["messages.text".into(), "messages.tools".into()],
+                    }),
+                    page: Some(w::Page { cursor, limit: 32 }),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let view = reply.message.projection.as_ref().ok_or(STATUS_INTERNAL)?;
+        for row in &view.messages {
+            let decoded;
+            let message = match (&row.message, &row.message_body) {
+                (Some(message), _) => message,
+                (_, Some(body)) => {
+                    decoded = hya_native_v3_wire::rpc::decode_message::<w::Message>(
+                        &reply.attachment(body)?.bytes,
+                        host.encoding() as u32,
+                    )?;
+                    &decoded
                 }
-                PartProjection::Reasoning { .. } => {}
+                _ => return Err(STATUS_INTERNAL.into()),
+            };
+            let _ = write!(out, "[{:?}] ", message.role());
+            for part in &message.parts {
+                match &part.content {
+                    Some(Content::Text(text)) => out.push_str(text),
+                    Some(Content::TextBody(reference)) => {
+                        out.push_str(
+                            std::str::from_utf8(&reply.attachment(reference)?.bytes)
+                                .map_err(|_| STATUS_INTERNAL)?,
+                        );
+                    }
+                    Some(Content::Tool(tool)) => {
+                        let phase = tool.state.as_ref().ok_or(STATUS_INTERNAL)?.phase();
+                        let _ = write!(out, "[tool:{}:{phase:?}]", tool.name);
+                    }
+                    _ => {}
+                }
             }
+            out.push('\n');
         }
-        out.push_str(&format!("[{:?}] {}\n", message.role, text));
+        cursor = view.next_cursor.clone();
+        if cursor.is_empty() {
+            return Ok(out);
+        }
     }
-    out
 }
 
 /// Strip YAML frontmatter (`---\n...\n---\n`) from a `SKILL.md` document,

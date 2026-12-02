@@ -1,6 +1,6 @@
 //! Title text: the first user prompt in, a clean one-line title out.
 
-use hya_proto::{MessageProjection, PartProjection, Role};
+use hya_bundle_sdk::{MessageProjection, PartProjection, Role};
 
 const TITLE_LIMIT: usize = 100;
 

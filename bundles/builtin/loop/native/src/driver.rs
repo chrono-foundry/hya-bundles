@@ -1,4 +1,4 @@
-//! Iteration driver, child worker session executor, and the `hya/loop:loop` [`NativeDriver`]
+//! Iteration driver, child worker session executor, and the `hya/loop:loop` driver
 //! implementation for `hya/loop`.
 
 use std::path::{Path, PathBuf};
@@ -6,12 +6,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hya_bundle_iteration_driver::DriverRunOutcome;
 pub use hya_bundle_iteration_driver::IterationDriver;
-use hya_proto::{AgentName, ModelRef, SessionId};
-use hya_runtime_abi::{
-    DriverReport, DriverRequest, DriverRunOutcome, HostError, HostRuntime, NativeDriver,
-    TurnSpawnRequest,
+use hya_bundle_native_v3::{
+    bundle_config, decode_path,
+    session::{get_bundle, publish_extension, session_metadata},
 };
+use hya_bundle_sdk::conversion::{decode_body, model, model_ref};
+use hya_bundle_sdk::dispatch::{bundle::driver, host::turn_runner};
+use hya_bundle_sdk::wire::{bundle as b, host as h};
+use hya_bundle_sdk::{AgentName, ModelRef, SessionId};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -25,26 +30,26 @@ use crate::predicate::LoopPredicate;
 use crate::service::LoopService;
 use crate::types::{
     DEFAULT_LOOP_BUDGET, DEFAULT_MAX_WALL_CLOCK_SECS, HARD_MAX_ITERATIONS, IterationExecutor,
-    LOOP_BUNDLE_ID, LOOP_DRIVER_ID, LoopConfig, LoopPlanner, LoopShouldStopHook, LoopVerifier,
-    SafetyCaps, render_transcript, skill_prompt_body, validate_budget,
+    LOOP_BUNDLE_ID, LoopConfig, LoopPlanner, LoopShouldStopHook, LoopVerifier, SafetyCaps,
+    render_transcript, skill_prompt_body, validate_budget,
 };
 
 /// [`IterationExecutor`] that runs each loop step in a fresh child session
-/// through [`HostRuntime::turn_runner`] and reads its transcript through
-/// [`HostRuntime::session_store`].
-pub struct WorkerSessionExecutor {
-    runtime: Arc<dyn HostRuntime>,
+/// through the host and reads its transcript through
+/// the host.
+pub struct WorkerSessionExecutor<'a> {
+    runtime: &'a CallContext<'a>,
     lead_session: SessionId,
     agent: AgentName,
     model: Option<ModelRef>,
     workdir: Option<PathBuf>,
 }
 
-impl WorkerSessionExecutor {
+impl<'a> WorkerSessionExecutor<'a> {
     /// Create a worker executor spawning child sessions under `lead_session`.
     #[must_use]
     pub fn new(
-        runtime: Arc<dyn HostRuntime>,
+        runtime: &'a CallContext<'a>,
         lead_session: SessionId,
         agent: AgentName,
         model: Option<ModelRef>,
@@ -61,37 +66,32 @@ impl WorkerSessionExecutor {
 }
 
 #[async_trait]
-impl IterationExecutor for WorkerSessionExecutor {
+impl IterationExecutor for WorkerSessionExecutor<'_> {
     async fn run_iteration(
         &self,
         directive: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, HostError> {
-        let outcome = self
-            .runtime
-            .turn_runner()
-            .spawn_session_and_run(
-                TurnSpawnRequest {
-                    parent: Some(self.lead_session),
-                    agent: self.agent.clone(),
-                    model: self.model.clone(),
-                    workdir: self.workdir.clone(),
-                    title: None,
-                    prompt: directive.to_string(),
-                    metadata: None,
-                },
-                cancel.clone(),
-            )
-            .await?;
-        if let Some(error) = outcome.error {
-            return Err(HostError::Internal(error));
+    ) -> Result<String, CallError> {
+        let host = self.runtime.host();
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            outcome = host.call(turn_runner::SPAWN_SESSION_AND_RUN, Packet::new(h::SpawnSessionAndRunRequest {
+                    parent: Some(self.lead_session.to_string()),
+                    agent: self.agent.to_string(),
+                    model: self.model.as_ref().map(model),
+                    workdir: self.workdir.as_ref().map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
+                    prompt: directive.into(),
+                    ..Default::default()
+                })) => outcome?,
+        };
+        if let Some(message) = outcome.message.error {
+            return Err(hya_bundle_native_v3::error(
+                hya_bundle_sdk::status::STATUS_INTERNAL,
+                message,
+            ));
         }
-        let projection = self
-            .runtime
-            .session_store()
-            .read_projection(outcome.session)
-            .await?;
-        Ok(render_transcript(&projection))
+        render_transcript(self.runtime, parse_session(&outcome.message.session)?).await
     }
 }
 
@@ -99,15 +99,15 @@ impl IterationExecutor for WorkerSessionExecutor {
 ///
 /// # Errors
 /// Propagates executor/gate host errors.
-pub async fn drive_loop(
+pub async fn drive_loop<'a>(
     executor: &dyn IterationExecutor,
-    verifier: Arc<dyn LoopVerifier>,
-    planner: Arc<dyn LoopPlanner>,
+    verifier: Arc<dyn LoopVerifier + 'a>,
+    planner: Arc<dyn LoopPlanner + 'a>,
     target: String,
     config: LoopConfig,
     cancel: CancellationToken,
-    should_stop: Option<Arc<dyn LoopShouldStopHook>>,
-) -> Result<DriverRunOutcome, HostError> {
+    should_stop: Option<Arc<dyn LoopShouldStopHook + 'a>>,
+) -> Result<DriverRunOutcome, CallError> {
     let gate = LoopGate::new(target.clone(), verifier, planner, config.clone())
         .with_should_stop_hook(should_stop);
     let caps = SafetyCaps {
@@ -123,22 +123,22 @@ pub async fn drive_loop(
 /// executor, and drive iterations until a terminal [`DriverRunOutcome`].
 ///
 /// # Errors
-/// Returns [`HostError::InvalidInput`] on out-of-range budget or propagates
+/// Returns [`CallError`] on out-of-range budget or propagates
 /// host runtime errors.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_loop(
-    runtime: Arc<dyn HostRuntime>,
+pub async fn run_loop<'a>(
+    runtime: &'a CallContext<'a>,
     lead_session: SessionId,
     agent: AgentName,
     model: Option<ModelRef>,
     workdir: Option<PathBuf>,
     target: String,
-    verifier: Arc<dyn LoopVerifier>,
-    planner: Arc<dyn LoopPlanner>,
+    verifier: Arc<dyn LoopVerifier + 'a>,
+    planner: Arc<dyn LoopPlanner + 'a>,
     config: LoopConfig,
     cancel: CancellationToken,
-    should_stop: Option<Arc<dyn LoopShouldStopHook>>,
-) -> Result<DriverRunOutcome, HostError> {
+    should_stop: Option<Arc<dyn LoopShouldStopHook + 'a>>,
+) -> Result<DriverRunOutcome, CallError> {
     validate_budget(&config)?;
     let executor = WorkerSessionExecutor::new(runtime, lead_session, agent, model, workdir);
     drive_loop(
@@ -176,12 +176,12 @@ impl NativeLoopDriver {
     }
 }
 
-async fn resolve_skill_prompt(
-    runtime: &Arc<dyn HostRuntime>,
+pub(super) async fn resolve_skill_prompt(
+    runtime: &CallContext<'_>,
     skill_id: &str,
     default_prompt: &str,
 ) -> String {
-    if let Ok(Some(bundle)) = runtime.catalog_reader().get_bundle(LOOP_BUNDLE_ID).await
+    if let Ok(Some(bundle)) = get_bundle(runtime, LOOP_BUNDLE_ID).await
         && let Some(skill) = bundle
             .skills()
             .iter()
@@ -260,9 +260,9 @@ fn extract_evaluator_model(config: &Value, section: &str) -> Option<String> {
 /// `loop.evaluator_model` (or a top-level `evaluator_model`) of `hya/loop`'s
 /// `config.yml`, falling back to `hya/goal`'s `goal.evaluator_model` (where v1
 /// migration writes `goal.evaluator_model`).
-async fn configured_evaluator_model(runtime: &dyn HostRuntime) -> Option<String> {
+async fn configured_evaluator_model(runtime: &CallContext<'_>) -> Option<String> {
     for (bundle_id, section) in [(LOOP_BUNDLE_ID, "loop"), (GOAL_BUNDLE_ID, "goal")] {
-        if let Ok(config) = runtime.catalog_reader().bundle_config(bundle_id).await
+        if let Ok(config) = bundle_config(runtime, bundle_id).await
             && let Some(model) = extract_evaluator_model(&config, section)
         {
             return Some(model);
@@ -271,32 +271,30 @@ async fn configured_evaluator_model(runtime: &dyn HostRuntime) -> Option<String>
     None
 }
 
-#[async_trait]
-impl NativeDriver for NativeLoopDriver {
-    fn name(&self) -> &str {
-        LOOP_DRIVER_ID
-    }
-
+impl driver::Handler<CallContext<'_>, AttachmentData> for NativeLoopDriver {
     async fn run(
         &self,
-        runtime: Arc<dyn HostRuntime>,
-        request: DriverRequest,
-        cancel: CancellationToken,
-    ) -> Result<DriverReport, HostError> {
-        let args: LoopArgs = serde_json::from_value(request.args)
-            .map_err(|error| HostError::InvalidInput(format!("loop arguments: {error}")))?;
+        runtime: &CallContext<'_>,
+        input: Packet<b::RunRequest, AttachmentData>,
+    ) -> Result<Packet<b::RunResponse, AttachmentData>, CallError> {
+        let args: LoopArgs = decode_body(&input, &input.message.args)?
+            .ok_or(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT)?;
+        let request = input.message;
+        let cancel = runtime.cancellation().clone();
+        let workdir = hya_bundle_native_v3::decode_path(request.workdir);
         let predicate = match (args.while_command, args.until_command) {
             (Some(_), Some(_)) => {
-                return Err(HostError::InvalidInput(
+                return Err(hya_bundle_native_v3::error(
+                    hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
                     "--while and --until are mutually exclusive; give exactly one loop condition"
                         .to_string(),
                 ));
             }
             (Some(command), None) => Some(json!({
-                "command": command, "mode": "while", "workdir": request.workdir,
+                "command": command, "mode": "while", "workdir": workdir,
             })),
             (None, Some(command)) => Some(json!({
-                "command": command, "mode": "until", "workdir": request.workdir,
+                "command": command, "mode": "until", "workdir": workdir,
             })),
             (None, None) => None,
         };
@@ -307,28 +305,28 @@ impl NativeDriver for NativeLoopDriver {
             .clamp(1, HARD_MAX_ITERATIONS);
         let evaluator_model = match args.evaluator_model {
             Some(model) => Some(model),
-            None => configured_evaluator_model(runtime.as_ref()).await,
+            None => configured_evaluator_model(runtime).await,
         };
         let run = LoopRunRequest {
-            session: request.session,
+            session: parse_session(&request.session)?,
             target: args.target,
             budget,
             max_wall_clock_secs: DEFAULT_MAX_WALL_CLOCK_SECS,
             satisfaction_threshold: 90,
             max_no_progress: 3,
             predicate,
-            agent: request.agent,
-            model: request.model,
+            agent: request.agent.map(AgentName::new),
+            model: request.model.as_ref().map(model_ref),
             config: json!({
                 "evaluator_model": evaluator_model,
                 "stop_when_satisfied": true,
-                "workdir": request.workdir,
+                "workdir": workdir,
             }),
         };
         let outcome = self.run_loop(runtime, run, cancel).await?;
-        let mut report = DriverReport {
+        let mut report = b::RunResponse {
             stdout: format!("loop outcome: {outcome:?}\n"),
-            ..DriverReport::default()
+            ..b::RunResponse::default()
         };
         if let DriverRunOutcome::InvalidCondition { reason, .. } = &outcome {
             report.stderr = format!(
@@ -337,7 +335,7 @@ impl NativeDriver for NativeLoopDriver {
             );
             report.exit_code = 1;
         }
-        Ok(report)
+        Ok(Packet::new(report))
     }
 }
 
@@ -346,22 +344,23 @@ impl NativeLoopDriver {
     ///
     /// # Errors
     /// Invalid budgets or predicates, and host failures.
-    pub async fn run_loop(
+    pub async fn run_loop<'a>(
         &self,
-        runtime: Arc<dyn HostRuntime>,
+        runtime: &'a CallContext<'a>,
         request: LoopRunRequest,
         cancel: CancellationToken,
-    ) -> Result<DriverRunOutcome, HostError> {
+    ) -> Result<DriverRunOutcome, CallError> {
         let extra: LoopDriverConfigPayload = if request.config.is_null() {
             LoopDriverConfigPayload::default()
         } else {
             serde_json::from_value(request.config.clone()).map_err(|error| {
-                HostError::InvalidInput(format!("invalid loop driver config: {error}"))
+                hya_bundle_native_v3::error(
+                    hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                    format!("invalid loop driver config: {error}"),
+                )
             })?
         };
-        let session_meta = runtime
-            .session_store()
-            .session_metadata(request.session)
+        let session_meta = session_metadata(runtime, request.session)
             .await
             .ok()
             .flatten();
@@ -370,8 +369,8 @@ impl NativeLoopDriver {
             .or_else(|| {
                 session_meta
                     .as_ref()
-                    .and_then(|meta| meta.workdir.as_ref())
-                    .map(PathBuf::from)
+                    .and_then(|meta| meta.workdir.clone())
+                    .map(decode_path)
             })
             .unwrap_or_else(|| PathBuf::from("."));
         let predicate = request
@@ -396,72 +395,73 @@ impl NativeLoopDriver {
 
         let agent = request
             .agent
-            .or_else(|| session_meta.as_ref().and_then(|meta| meta.agent.clone()))
+            .or_else(|| {
+                session_meta
+                    .as_ref()
+                    .and_then(|meta| meta.agent.clone().map(AgentName::new))
+            })
             .unwrap_or_else(|| AgentName::new("hya-main"));
-        let worker_model = request
-            .model
-            .or_else(|| session_meta.as_ref().and_then(|meta| meta.model.clone()));
+        let worker_model = request.model.or_else(|| {
+            session_meta
+                .as_ref()
+                .and_then(|meta| meta.model.as_ref().map(model_ref))
+        });
         let evaluator_model = match extra
             .evaluator_model
             .filter(|model| !model.trim().is_empty())
         {
             Some(model) => Some(ModelRef::new(model)),
-            None => configured_evaluator_model(runtime.as_ref())
+            None => configured_evaluator_model(runtime)
                 .await
                 .map(ModelRef::new)
                 .or_else(|| worker_model.clone()),
         };
 
         let verifier_prompt = resolve_skill_prompt(
-            &runtime,
+            runtime,
             "loop-verifier-prompt",
             DEFAULT_LOOP_VERIFIER_SYSTEM,
         )
         .await;
         let planner_prompt =
-            resolve_skill_prompt(&runtime, "loop-planner-prompt", DEFAULT_LOOP_PLANNER_SYSTEM)
-                .await;
+            resolve_skill_prompt(runtime, "loop-planner-prompt", DEFAULT_LOOP_PLANNER_SYSTEM).await;
 
-        let verifier_fallback: Arc<dyn LoopVerifier> = Arc::new(
-            ModelLoopVerifier::new(Arc::clone(&runtime), evaluator_model.clone())
+        let verifier_fallback: Arc<dyn LoopVerifier + 'a> = Arc::new(
+            ModelLoopVerifier::new(runtime, evaluator_model.clone())
                 .with_system_prompt(verifier_prompt),
         );
-        let planner_fallback: Arc<dyn LoopPlanner> = Arc::new(
-            ModelLoopPlanner::new(Arc::clone(&runtime), evaluator_model)
-                .with_system_prompt(planner_prompt),
+        let planner_fallback: Arc<dyn LoopPlanner + 'a> = Arc::new(
+            ModelLoopPlanner::new(runtime, evaluator_model).with_system_prompt(planner_prompt),
         );
-        let verifier: Arc<dyn LoopVerifier> = Arc::new(HookLoopVerifier::new(
-            Arc::clone(&runtime),
+        let verifier: Arc<dyn LoopVerifier + 'a> = Arc::new(HookLoopVerifier::new(
+            runtime,
             request.session,
             verifier_fallback,
         ));
-        let planner: Arc<dyn LoopPlanner> = Arc::new(HookLoopPlanner::new(
-            Arc::clone(&runtime),
+        let planner: Arc<dyn LoopPlanner + 'a> = Arc::new(HookLoopPlanner::new(
+            runtime,
             request.session,
             planner_fallback,
         ));
-        let should_stop: Arc<dyn LoopShouldStopHook> = Arc::new(RuntimeShouldStopHook::new(
-            Arc::clone(&runtime),
-            request.session,
-        ));
+        let should_stop: Arc<dyn LoopShouldStopHook + 'a> =
+            Arc::new(RuntimeShouldStopHook::new(runtime, request.session));
 
         let _run_guard = self.service.enter_run();
-        let _ = runtime
-            .event_bus()
-            .publish_extension(
-                request.session,
-                LOOP_BUNDLE_ID,
-                "loop.started",
-                json!({
-                    "target": request.target,
-                    "budget": config.budget,
-                    "has_predicate": config.predicate.is_some(),
-                }),
-            )
-            .await;
+        let _ = publish_extension(
+            runtime,
+            request.session,
+            LOOP_BUNDLE_ID,
+            "loop.started",
+            json!({
+                "target": request.target,
+                "budget": config.budget,
+                "has_predicate": config.predicate.is_some(),
+            }),
+        )
+        .await;
 
         let result = run_loop(
-            Arc::clone(&runtime),
+            runtime,
             request.session,
             agent,
             worker_model,
@@ -476,18 +476,26 @@ impl NativeLoopDriver {
         .await;
 
         if let Ok(ref outcome) = result {
-            let _ = runtime
-                .event_bus()
-                .publish_extension(
-                    request.session,
-                    LOOP_BUNDLE_ID,
-                    "loop.finished",
-                    json!({
-                        "outcome": outcome_label(outcome),
-                    }),
-                )
-                .await;
+            let _ = publish_extension(
+                runtime,
+                request.session,
+                LOOP_BUNDLE_ID,
+                "loop.finished",
+                json!({
+                    "outcome": outcome_label(outcome),
+                }),
+            )
+            .await;
         }
         result
     }
+}
+
+fn parse_session(session: &str) -> Result<SessionId, CallError> {
+    session.parse::<SessionId>().map_err(|err| {
+        hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            err.to_string(),
+        )
+    })
 }

@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_runtime_abi::HostError;
+use hya_bundle_sdk::CallError;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -33,22 +33,22 @@ struct LoopState {
 
 /// [`IterationGate`] combining deterministic predicate, `loop.should_stop`
 /// consult, independent verifier, and planner with no-progress tracking.
-pub struct LoopGate {
+pub struct LoopGate<'a> {
     target: String,
-    verifier: Arc<dyn LoopVerifier>,
-    planner: Arc<dyn LoopPlanner>,
+    verifier: Arc<dyn LoopVerifier + 'a>,
+    planner: Arc<dyn LoopPlanner + 'a>,
     config: LoopConfig,
-    should_stop: Option<Arc<dyn LoopShouldStopHook>>,
+    should_stop: Option<Arc<dyn LoopShouldStopHook + 'a>>,
     state: Mutex<LoopState>,
 }
 
-impl LoopGate {
+impl<'a> LoopGate<'a> {
     /// Build a gate for `target` with the given verifier, planner, and config.
     #[must_use]
     pub fn new(
         target: String,
-        verifier: Arc<dyn LoopVerifier>,
-        planner: Arc<dyn LoopPlanner>,
+        verifier: Arc<dyn LoopVerifier + 'a>,
+        planner: Arc<dyn LoopPlanner + 'a>,
         config: LoopConfig,
     ) -> Self {
         Self {
@@ -64,19 +64,19 @@ impl LoopGate {
     /// Wire an optional `loop.should_stop` consult. A `Some(reason)` reply stops
     /// the loop with a `loop.should_stop:`-prefixed reason; errors are fail-open.
     #[must_use]
-    pub fn with_should_stop_hook(mut self, hook: Option<Arc<dyn LoopShouldStopHook>>) -> Self {
+    pub fn with_should_stop_hook(mut self, hook: Option<Arc<dyn LoopShouldStopHook + 'a>>) -> Self {
         self.should_stop = hook;
         self
     }
 }
 
 #[async_trait]
-impl IterationGate for LoopGate {
+impl IterationGate for LoopGate<'_> {
     async fn judge(
         &self,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<GateOutcome, HostError> {
+    ) -> Result<GateOutcome, CallError> {
         let judgment = async {
             // The deterministic predicate outranks the model verdict: it alone
             // decides stop-vs-continue, and a broken condition stops as a failure.
@@ -163,7 +163,7 @@ impl IterationGate for LoopGate {
         };
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(HostError::Cancelled),
+            () = cancel.cancelled() => Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
             result = judgment => result,
         }
     }

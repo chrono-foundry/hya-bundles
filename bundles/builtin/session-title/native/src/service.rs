@@ -1,24 +1,31 @@
-//! [`TitleService`]: one background title call per interactive root session,
-//! settled by the host's busy, cancel, and idle checks.
+//! Generation-owned title jobs and their push busy leases.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use async_trait::async_trait;
-use hya_proto::title::is_default_or_fallback_title;
-use hya_proto::{
-    AgentName, Event, Message, MessageId, ModelRef, Part, PartId, SessionId, TokenUsage,
-    UsagePurpose,
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use hya_bundle_native_v3::session::{append_events, model_prompt, session_metadata};
+use hya_bundle_sdk::conversion::{decode_projection, model_ref};
+use hya_bundle_sdk::dispatch::{
+    bundle::service,
+    host::{busy_leases, catalog_reader, session_store},
 };
-use hya_runtime_abi::{
-    HostError, HostRuntime, ModelCallRequest, ModelStreamChunk, NativeService, ServiceHealth,
+use hya_bundle_sdk::status::{
+    STATUS_CANCELLED, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
+    STATUS_NOT_FOUND,
 };
-use tokio::runtime::Handle;
+use hya_bundle_sdk::title::is_default_or_fallback_title;
+use hya_bundle_sdk::wire::{self as w, bundle as b, host as h, stream::HookObservation};
+use hya_bundle_sdk::{
+    AttachmentData, CallContext, CallError, Envelope, Event, ModelRef, Packet, Role, ServiceTask,
+    SessionId, UsagePurpose,
+};
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::model_stream::{ModelStream, TitleReply};
 use crate::title::{clean_title_output, only_user_text};
+use crate::{SessionTitle, TITLE_SERVICE};
 
 /// Agent whose prompt, model, and reasoning make the title call.
 const TITLE_AGENT: &str = "hya-title";
@@ -69,16 +76,10 @@ impl BoundedSessionSet {
         }
         removed
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.set.len()
-    }
 }
 
 struct PendingTask {
     token: CancellationToken,
-    handle: Option<JoinHandle<()>>,
 }
 
 struct Work {
@@ -112,19 +113,18 @@ impl Default for Work {
 /// Titles an interactive root session from its first prompt, once, in the background.
 #[derive(Default)]
 pub(crate) struct TitleService {
-    /// Host runtime and this bundle's Tokio handle, while started.
-    started: Mutex<Option<(Arc<dyn HostRuntime>, Handle)>>,
+    /// Owns the conduit reader and its pending title calls.
+    started: Mutex<Option<ServiceTask>>,
     work: Mutex<Work>,
     idle: Notify,
+    model_stream: Option<ModelStream>,
 }
 
 impl TitleService {
-    #[cfg(test)]
-    pub(crate) fn with_cap(cap: usize) -> Self {
+    pub(super) fn new(model_stream: Option<ModelStream>) -> Self {
         Self {
-            started: Mutex::new(None),
-            work: Mutex::new(Work::with_cap(cap)),
-            idle: Notify::new(),
+            model_stream,
+            ..Self::default()
         }
     }
 
@@ -166,231 +166,237 @@ impl TitleService {
         work.suppressed.remove(&session);
     }
 
-    #[cfg(test)]
-    pub(crate) fn settled_len(&self) -> usize {
-        self.work().settled.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_settled(&self, session: SessionId) -> bool {
-        self.work().settled.contains(&session)
-    }
-
-    /// Queue a title call for `session`, whose first model turn requested
-    /// `model`. Synchronous, so the session reads busy from the moment the
-    /// event is published.
-    pub(crate) fn enqueue(self: &Arc<Self>, session: SessionId, model: ModelRef) {
-        let Some((runtime, handle)) = self
-            .started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        else {
-            return;
-        };
+    fn queue(&self, session: SessionId) -> Option<CancellationToken> {
         let mut work = self.work();
         if work.known_children.contains(&session)
             || work.suppressed.contains(&session)
             || !work.settled.insert(session)
         {
-            return;
+            return None;
         }
         let token = CancellationToken::new();
-        let service = Arc::clone(self);
-        let task_token = token.clone();
-        let join = handle.spawn(async move {
-            let result =
-                title_session(runtime.as_ref(), &service, session, model, &task_token).await;
-            if let Err(error) = result
-                && !matches!(error, HostError::Cancelled)
-            {
-                tracing::warn!(%session, "automatic session title failed: {error}");
-            }
-            service.work().pending.remove(&session);
-            service.idle.notify_waiters();
-        });
         work.pending.insert(
             session,
             PendingTask {
-                token,
-                handle: Some(join),
+                token: token.clone(),
             },
         );
-    }
-}
-
-#[async_trait]
-impl NativeService for TitleService {
-    fn id(&self) -> &str {
-        "session-title"
+        Some(token)
     }
 
-    async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-        // Polled on this bundle's runtime, so title calls run there.
-        *self.started.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((runtime, Handle::current()));
-        Ok(())
-    }
-
-    async fn stop(&self) -> Result<(), HostError> {
-        self.started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let handles: Vec<JoinHandle<()>> = {
-            let mut work = self.work();
-            work.pending
-                .values_mut()
-                .filter_map(|task| {
-                    task.token.cancel();
-                    task.handle.take()
-                })
-                .collect()
+    async fn observe(&self, host: &CallContext<'_>, id: u64) -> Result<(), CallError> {
+        let conduit = host.conduit(id)?;
+        let mut tasks = FuturesUnordered::new();
+        let result = loop {
+            let records = tokio::select! {
+                biased;
+                () = host.cancellation().cancelled() => break Ok(()),
+                Some(()) = tasks.next() => continue,
+                records = conduit.read(0, 32) => match records {
+                    Ok(records) => records,
+                    Err(err) => break Err(err),
+                },
+            };
+            for record in records {
+                let result = self.observation(host, &record.payload);
+                match result {
+                    Ok(Some((session, model))) => {
+                        if let Some(token) = self.queue(session) {
+                            tasks.push(self.title_with_lease(host, session, model, token).map(move |result| {
+                                if let Err(err) = result
+                                    && err.code != STATUS_CANCELLED
+                                {
+                                    tracing::warn!(%session, "automatic session title failed: {err}");
+                                }
+                                self.work().pending.remove(&session);
+                                self.idle.notify_waiters();
+                            }));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => tracing::warn!("invalid title hook observation: {err}"),
+                }
+            }
         };
-        for handle in handles {
-            let _ = handle.await;
+        for task in self.work().pending.values() {
+            task.token.cancel();
         }
-        Ok(())
+        while tasks.next().await.is_some() {}
+        result
     }
 
-    async fn health(&self) -> ServiceHealth {
-        if self
-            .started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-        {
-            ServiceHealth::healthy("ready")
-        } else {
-            ServiceHealth::unhealthy("stopped")
+    fn observation(
+        &self,
+        host: &CallContext<'_>,
+        payload: &[u8],
+    ) -> Result<Option<(SessionId, ModelRef)>, CallError> {
+        let row = hya_native_v3_wire::rpc::decode_message::<HookObservation>(
+            payload,
+            host.encoding() as u32,
+        )?;
+        if row.hook_point_id == "session.end" {
+            if let Some(session) = row.session {
+                self.evict_session(parse_session(&session)?);
+            }
+            return Ok(None);
         }
+        let Envelope { event, .. } = serde_json::from_slice(&row.payload_json)
+            .map_err(|err| hya_bundle_native_v3::error(STATUS_INVALID_ARGUMENT, err.to_string()))?;
+        match event {
+            Event::SessionCreated {
+                session,
+                parent: Some(_),
+                ..
+            } => self.mark_child(session),
+            Event::SessionTitled { session, title } if !is_default_or_fallback_title(&title) => {
+                self.mark_settled(session)
+            }
+            Event::MessageStarted {
+                session,
+                role: Role::Assistant,
+                model: Some(model),
+                ..
+            } => return Ok(Some((session, model))),
+            _ => {}
+        }
+        Ok(None)
     }
 
-    fn is_session_busy(&self, session: SessionId) -> bool {
-        self.work().pending.contains_key(&session)
+    async fn title_with_lease(
+        &self,
+        host: &CallContext<'_>,
+        session: SessionId,
+        turn_model: ModelRef,
+        token: CancellationToken,
+    ) -> Result<(), CallError> {
+        let lease = host
+            .host()
+            .call(
+                busy_leases::ACQUIRE,
+                Packet::new(h::AcquireRequest {
+                    service_handle: TITLE_SERVICE,
+                    session: session.to_string(),
+                }),
+            )
+            .await?
+            .message
+            .lease;
+        let result = self.title_session(host, session, turn_model, &token).await;
+        let release = host
+            .host()
+            .call(
+                busy_leases::RELEASE,
+                Packet::new(h::ReleaseRequest { lease }),
+            )
+            .await;
+        result.and(release.map(|_| ()))
     }
 
-    fn cancel_session(&self, session: SessionId) -> bool {
-        let mut work = self.work();
-        work.settled.insert(session);
-        work.pending
-            .get(&session)
-            .map(|task| task.token.cancel())
-            .is_some()
-    }
-
-    async fn wait_session_idle(&self, session: SessionId) -> Result<(), HostError> {
+    async fn title_session(
+        &self,
+        host: &CallContext<'_>,
+        session: SessionId,
+        turn_model: ModelRef,
+        token: &CancellationToken,
+    ) -> Result<(), CallError> {
+        let Some(meta) = session_metadata(host, session).await? else {
+            return Ok(());
+        };
+        if meta.parent.is_some() {
+            self.mark_child(session);
+            return Ok(());
+        }
+        if has_chosen_title(meta.title.as_deref()) {
+            return Ok(());
+        }
+        let mut cursor = Vec::new();
+        let mut user_text = None;
         loop {
-            let notified = self.idle.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.work().pending.contains_key(&session) {
-                return Ok(());
+            let reply = host
+                .host()
+                .call(
+                    session_store::READ_PROJECTION,
+                    Packet::new(h::ReadProjectionRequest {
+                        session: session.to_string(),
+                        field_mask: Some(w::FieldMask {
+                            paths: vec!["messages.text".into()],
+                        }),
+                        page: Some(w::Page { cursor, limit: 32 }),
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+            let view = reply.message.projection.clone().ok_or(STATUS_INTERNAL)?;
+            cursor = view.next_cursor.clone();
+            let projection = decode_projection(&reply, view, host.encoding())?;
+            for message in projection
+                .session
+                .messages
+                .iter()
+                .filter(|msg| msg.role == Role::User)
+            {
+                if user_text.is_some() {
+                    return Ok(());
+                }
+                user_text = only_user_text(std::slice::from_ref(message));
             }
-            notified.await;
+            if cursor.is_empty() {
+                break;
+            }
         }
+        let Some(user_text) = user_text else {
+            return Ok(());
+        };
+        let clients = host.host();
+        let options = match clients
+            .call(
+                catalog_reader::AGENT_CALL_OPTIONS,
+                Packet::new(h::AgentCallOptionsRequest {
+                    session: session.to_string(),
+                    agent: TITLE_AGENT.into(),
+                }),
+            )
+            .await
+        {
+            Ok(reply) => reply.message,
+            Err(err) if err.code == STATUS_NOT_FOUND => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let target_model = options.model.as_ref().map(model_ref).unwrap_or(turn_model);
+        let mut request = model_prompt(
+            Some(&target_model),
+            options.system,
+            user_text,
+            128,
+            w::UsagePurpose::Title,
+        )?;
+        request.message.reasoning_effort = options.reasoning;
+        let mut reply = TitleReply::default();
+        let result = match self.model_stream {
+            Some(stream) => {
+                stream
+                    .call(host.encoding() as u32, request, token, &mut reply)
+                    .await
+            }
+            #[cfg(test)]
+            None => test_model_call(host, request, token, &mut reply).await,
+            #[cfg(not(test))]
+            None => Err(STATUS_FAILED_PRECONDITION.into()),
+        };
+        finish_title(host, session, target_model, token, reply, result).await
     }
 }
 
-/// Title `session` when it is an interactive root whose transcript holds
-/// exactly one user message and whose title is unset or a default. A title set
-/// while the call ran (a manual rename) wins. Partial token usage is always
-/// recorded even when the title stream errors or is cancelled.
-async fn title_session(
-    runtime: &dyn HostRuntime,
-    service: &TitleService,
+pub(super) async fn finish_title(
+    host: &CallContext<'_>,
     session: SessionId,
-    turn_model: ModelRef,
+    target_model: ModelRef,
     token: &CancellationToken,
-) -> Result<(), HostError> {
-    if token.is_cancelled() {
-        return Err(HostError::Cancelled);
-    }
-    let store = runtime.session_store();
-    let projection = tokio::select! {
-        biased;
-        () = token.cancelled() => return Err(HostError::Cancelled),
-        result = store.read_projection(session) => result?,
-    };
-    if projection.session.id != Some(session) {
-        return Ok(());
-    }
-    if projection.session.parent.is_some() {
-        let mut work = service.work();
-        work.settled.remove(&session);
-        work.known_children.insert(session);
-        return Ok(());
-    }
-    if has_chosen_title(projection.session.title.as_deref()) {
-        return Ok(());
-    }
-    let Some(user_text) = only_user_text(&projection.session.messages) else {
-        return Ok(());
-    };
-    drop(projection);
-    let title_agent = AgentName::new(TITLE_AGENT);
-    let options = tokio::select! {
-        biased;
-        () = token.cancelled() => return Err(HostError::Cancelled),
-        result = runtime.catalog_reader().agent_call_options(session, &title_agent) => result?,
-    };
-    let Some(options) = options else {
-        return Ok(());
-    };
-    let target_model = options.model.unwrap_or(turn_model);
-    let request = ModelCallRequest {
-        model: Some(target_model.clone()),
-        system: options.system,
-        messages: vec![Message::User {
-            id: MessageId::new(),
-            parts: vec![Part::Text {
-                id: PartId::new(),
-                text: user_text,
-            }],
-        }],
-        tools: Vec::new(),
-        temperature: Some(0.0),
-        max_tokens: Some(128),
-        reasoning_effort: options.reasoning,
-        json_schema: None,
-        purpose: Some(UsagePurpose::Title),
-    };
-    let mut rx = runtime
-        .model_caller()
-        .stream(request, token.clone())
-        .await?;
-    let mut text = String::new();
-    let mut usage: Option<TokenUsage> = None;
-    let mut stream_err: Option<HostError> = None;
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                stream_err = Some(HostError::Cancelled);
-                break;
-            }
-            item = rx.recv() => item,
-        };
-        let Some(item) = next else {
-            break;
-        };
-        match item {
-            Ok(ModelStreamChunk::TextDelta(delta)) => text.push_str(&delta),
-            Ok(ModelStreamChunk::Usage(tokens)) => usage = Some(tokens),
-            Ok(
-                ModelStreamChunk::ReasoningDelta(_)
-                | ModelStreamChunk::ToolCall(_)
-                | ModelStreamChunk::Finished(_),
-            ) => {}
-            Err(error) => {
-                stream_err = Some(error);
-                break;
-            }
-        }
-    }
-    // Always bill partial token usage even when the stream errored or was cancelled.
-    if let Some(tokens) = usage.filter(|tokens| !tokens.is_zero()) {
-        let usage_event = Event::UsageRecorded {
+    reply: TitleReply,
+    result: Result<(), CallError>,
+) -> Result<(), CallError> {
+    if let Some(tokens) = reply.usage.filter(|usage| !usage.is_zero()) {
+        let event = Event::UsageRecorded {
             session,
             message: None,
             step: None,
@@ -398,34 +404,145 @@ async fn title_session(
             purpose: UsagePurpose::Title,
             tokens,
         };
-        // Accounting never fails the work it describes.
-        if let Err(error) = store.append_events(session, None, vec![usage_event]).await {
-            tracing::warn!(%session, "title usage record was not appended: {error}");
+        if let Err(err) = append_events(host, session, &[event]).await {
+            tracing::warn!(%session, "title usage record was not appended: {err}");
         }
     }
-    if let Some(error) = stream_err {
-        return Err(error);
-    }
-    let Some(title) = clean_title_output(&text) else {
+    result?;
+    let Some(title) = clean_title_output(&reply.text) else {
         return Ok(());
     };
     if token.is_cancelled() {
-        return Err(HostError::Cancelled);
+        return Err(STATUS_CANCELLED.into());
     }
-    if has_chosen_title(
-        store
-            .read_projection(session)
-            .await?
-            .session
-            .title
-            .as_deref(),
-    ) {
-        return Ok(());
+    if let Some(meta) = session_metadata(host, session).await?
+        && !has_chosen_title(meta.title.as_deref())
+        && !token.is_cancelled()
+    {
+        append_events(host, session, &[Event::SessionTitled { session, title }]).await?;
     }
-    store
-        .append_events(session, None, vec![Event::SessionTitled { session, title }])
-        .await?;
     Ok(())
+}
+
+#[cfg(test)]
+async fn test_model_call(
+    host: &CallContext<'_>,
+    request: Packet<h::ModelCall, AttachmentData>,
+    token: &CancellationToken,
+    reply: &mut TitleReply,
+) -> Result<(), CallError> {
+    let clients = host.host();
+    let response = tokio::select! {
+        biased;
+        () = token.cancelled() => return Err(STATUS_CANCELLED.into()),
+        response = clients.call(hya_bundle_sdk::dispatch::host::model_caller::COMPLETE, request) => response?,
+    };
+    reply.usage = response
+        .message
+        .usage
+        .map(hya_bundle_sdk::conversion::decode_usage);
+    reply.text = match response.message.text_body {
+        Some(reference) => std::str::from_utf8(&response.attachment(&reference)?.bytes)
+            .map_err(|_| STATUS_INTERNAL)?
+            .into(),
+        None => response.message.text,
+    };
+    Ok(())
+}
+
+impl service::Handler<CallContext<'_>, AttachmentData> for SessionTitle {
+    async fn start(
+        &self,
+        host: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        let id = *self.observe.get().ok_or(STATUS_FAILED_PRECONDITION)?;
+        let service = self.service.clone();
+        let task = host
+            .spawn_service(move |host| Box::pin(async move { service.observe(host, id).await }))?;
+        *self
+            .service
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(task);
+        Ok(Packet::default())
+    }
+
+    async fn stop(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::StopRequest, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        let task = self
+            .service
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.stop().await?;
+        }
+        Ok(Packet::default())
+    }
+
+    async fn health(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<b::HealthResponse, AttachmentData>, CallError> {
+        let healthy = self
+            .service
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|task| !task.is_finished());
+        Ok(Packet::new(b::HealthResponse {
+            healthy,
+            status: if healthy { "ready" } else { "stopped" }.into(),
+            details: None,
+        }))
+    }
+
+    async fn cancel_session(
+        &self,
+        _: &CallContext<'_>,
+        request: Packet<b::ServiceSession, AttachmentData>,
+    ) -> Result<Packet<b::CancelSessionResponse, AttachmentData>, CallError> {
+        let session = parse_session(&request.message.session)?;
+        let mut work = self.service.work();
+        work.settled.insert(session);
+        let signalled = if let Some(task) = work.pending.get(&session) {
+            task.token.cancel();
+            true
+        } else {
+            false
+        };
+        Ok(Packet::new(b::CancelSessionResponse { signalled }))
+    }
+
+    async fn wait_session_idle(
+        &self,
+        _: &CallContext<'_>,
+        request: Packet<b::ServiceSession, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        let session = parse_session(&request.message.session)?;
+        loop {
+            let notified = self.service.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.service.work().pending.contains_key(&session) {
+                return Ok(Packet::default());
+            }
+            notified.await;
+        }
+    }
+}
+
+fn parse_session(session: &str) -> Result<SessionId, CallError> {
+    session
+        .parse::<SessionId>()
+        .map_err(|err| hya_bundle_native_v3::error(STATUS_INVALID_ARGUMENT, err.to_string()))
 }
 
 fn has_chosen_title(title: Option<&str>) -> bool {

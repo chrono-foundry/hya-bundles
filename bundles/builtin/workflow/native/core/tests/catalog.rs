@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_bundle::{Bundle, BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
-use hya_bundle_prepare::prepare_package;
+use hya_bundle_sdk::bundle::Bundle;
 use hya_workflow_core::{
     WorkflowCatalog, WorkflowCatalogOwner, WorkflowCatalogRoots, WorkflowControlError,
 };
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn temp_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -36,8 +37,8 @@ fn write_workflow(dir: &Path, stem: &str, name: &str, directive: &str) {
     .unwrap();
 }
 
-fn workflow_bundle(bundle_id: &str, workflow_id: &str, prompt: &str) -> BundleSource {
-    asset_bundle(
+fn workflow_bundle(bundle_id: &str, workflow_id: &str, prompt: &str) -> Bundle {
+    let mut bundle = asset_bundle(
         bundle_id,
         "catalog-worker",
         "",
@@ -46,11 +47,23 @@ fn workflow_bundle(bundle_id: &str, workflow_id: &str, prompt: &str) -> BundleSo
         &format!(
             "---\nkind: Workflow\nname: {workflow_id}\ndescription: Installed.\nnodes:\n  run: {{ agent: catalog-worker, directive: Run. }}\n---\nflowchart TD\n  run\n"
         ),
-    )
-    .with_file("prompts/w.md", prompt)
+    );
+    bundle.agents[0].prompt = Some(prompt.into());
+    bundle.agents[0].prompt_digest = Some(format!("{:x}", Sha256::digest(prompt)));
+    bundle.digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{prompt}", bundle.digest))
+    );
+    bundle
 }
 
-/// A bundle with Agent `agent`, which can spawn `spawns`, and one asset.
+fn prepared_agent(agent: &str, spawns: &[&str]) -> Value {
+    json!({
+        "id": agent, "role":"subagent", "model_policy": {}, "resource_view": {},
+        "can_spawn": spawns, "hook_refs": [],
+    })
+}
+
 fn asset_bundle(
     bundle_id: &str,
     agent: &str,
@@ -58,33 +71,44 @@ fn asset_bundle(
     asset_id: &str,
     asset_path: &str,
     source: &str,
-) -> BundleSource {
-    BundleSource::new(
-        bundle_id,
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: {bundle_id}, version: 1.0.0, publisher: hya }}\nagents: [{{ id: {agent}, role: subagent, prompt: prompts/w.md, can_spawn: [{spawns}] }}]\nassets: [{{ id: {asset_id}, path: {asset_path} }}]\n"
-                ),
-            ),
-            SourceFile::new(asset_path, source),
-            SourceFile::new("prompts/w.md", "Work."),
-        ],
-    )
+) -> Bundle {
+    let spawns = if spawns.is_empty() {
+        vec![]
+    } else {
+        vec![spawns]
+    };
+    serde_json::from_value(json!({
+        "format_version":5,
+        "identity":{"id":bundle_id,"version":"1.0.0","publisher":"hya"},
+        "digest": format!("{:x}", Sha256::digest(source)),
+        "agents":[prepared_agent(agent, &spawns)],
+        "tools":[], "skills":[], "mcp":[], "hooks":[], "schemas":[], "apis":[],
+        "permission_modes":[],
+        "extensions":[{
+            "local_id":asset_id, "stable_id":format!("bundle:{bundle_id}/extension/{asset_id}"),
+            "source_path":asset_path, "digest":format!("{:x}", Sha256::digest(source)),
+            "content":source, "aliases":[],
+        }],
+    }))
+    .unwrap()
 }
 
-/// The bundles of `installed` over the first-party `hya/workflow`, in
-/// catalog order.
-fn bundles(installed: &PreparedCatalog) -> Vec<Bundle> {
-    hya_bundle_prepare::install_source_preparer();
-    let first_party = hya_bundle::first_party_bundle("hya/workflow").unwrap();
-    BundleCatalog::from_verified_catalogs(&[installed, first_party])
-        .unwrap()
-        .bundles()
-        .iter()
-        .map(|bundle| (**bundle).clone())
-        .collect()
+fn bundles(installed: Bundle) -> Vec<Bundle> {
+    let source = include_str!("../../../workflows/plan-impl-review.hya.md");
+    let mut first_party = asset_bundle(
+        "hya/workflow",
+        "hya-pir-planner",
+        "",
+        "plan-impl-review",
+        "workflows/plan-impl-review.hya.md",
+        source,
+    );
+    for agent in ["hya-pir-implementer", "hya-pir-reviewer"] {
+        first_party
+            .agents
+            .push(serde_json::from_value(prepared_agent(agent, &[])).unwrap());
+    }
+    vec![installed, first_party]
 }
 
 #[test]
@@ -94,8 +118,7 @@ fn catalog_precedence_and_folded_bundle_revisions() {
     let user_wf = temp_dir("prec-user");
     write_workflow(&proj_wf, "collision", "collision", "PROJECT");
     write_workflow(&user_wf, "collision", "collision", "USER");
-    let old_bundles =
-        bundles(&prepare_package(workflow_bundle("hya/cat-inst", "collision", "OLD")).unwrap());
+    let old_bundles = bundles(workflow_bundle("hya/cat-inst", "collision", "OLD"));
     let roots = || WorkflowCatalogRoots::new(vec![proj_wf.clone()], Some(user_wf.clone()));
 
     // Precedence: Project > User > Installed, while qualified refs bypass bare shadowing.
@@ -132,8 +155,7 @@ fn catalog_precedence_and_folded_bundle_revisions() {
     ));
 
     // A bundle agent prompt change folds into the revision.
-    let new_bundles =
-        bundles(&prepare_package(workflow_bundle("hya/cat-inst", "collision", "NEW")).unwrap());
+    let new_bundles = bundles(workflow_bundle("hya/cat-inst", "collision", "NEW"));
     let revision = |bundles: &[Bundle]| {
         WorkflowCatalog::from_bundles(roots(), bundles)
             .resolve(inst_ref)
@@ -196,7 +218,7 @@ fn stage(agent: &str) -> String {
 
 #[test]
 fn bad_bundle_workflow_sources_are_invalid_rows_beside_valid_ones() {
-    let valid = prepare_package(workflow_bundle("acme/valid", "fine", "Work.")).unwrap();
+    let valid = workflow_bundle("acme/valid", "fine", "Work.");
     let cases = [
         (
             "acme/syntax",
@@ -245,9 +267,8 @@ fn bad_bundle_workflow_sources_are_invalid_rows_beside_valid_ones() {
         } else {
             ""
         };
-        let bad =
-            prepare_package(asset_bundle(bundle_id, agent, spawns, id, path, &source)).unwrap();
-        let bundles = [bad.bundles(), valid.bundles()].concat();
+        let bad = asset_bundle(bundle_id, agent, spawns, id, path, &source);
+        let bundles = [bad, valid.clone()];
         let catalog =
             WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles);
         let summaries = catalog.summaries();
@@ -269,17 +290,16 @@ fn bad_bundle_workflow_sources_are_invalid_rows_beside_valid_ones() {
 
 #[test]
 fn a_bare_name_two_bundles_ship_reports_ambiguity_and_resolves_qualified() {
-    let one = prepare_package(workflow_bundle("acme/one", "demo", "One.")).unwrap();
-    let two = prepare_package(asset_bundle(
+    let one = workflow_bundle("acme/one", "demo", "One.");
+    let two = asset_bundle(
         "acme/two",
         "other-worker",
         "",
         "demo",
         "workflows/demo.hya.md",
         &stage("other-worker"),
-    ))
-    .unwrap();
-    let bundles = [one.bundles(), two.bundles()].concat();
+    );
+    let bundles = [one, two];
     let catalog =
         WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles);
     let summaries = catalog.summaries();
@@ -317,59 +337,29 @@ fn a_bare_name_two_bundles_ship_reports_ambiguity_and_resolves_qualified() {
 
 #[test]
 fn bundle_workflow_accepts_stage_agent_with_wildcard_can_spawn() {
-    let pkg = prepare_package(BundleSource::new(
+    let mut pkg = asset_bundle(
         "acme/wildcard",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                concat!(
-                    "kind: Bundle\n",
-                    "schema_version: 2\n",
-                    "identity: { id: acme/wildcard, version: 1.0.0, publisher: acme }\n",
-                    "agents:\n",
-                    "  - { id: lead, role: subagent, prompt: prompts/p.md, can_spawn: [\"*\"] }\n",
-                    "  - { id: helper, role: subagent, prompt: prompts/p.md }\n",
-                    "assets:\n",
-                    "  - { id: demo, path: workflows/demo.hya.md }\n",
-                ),
-            ),
-            SourceFile::new("workflows/demo.hya.md", stage("lead")),
-            SourceFile::new("prompts/p.md", "Work."),
-        ],
-    ))
-    .unwrap();
-    let catalog =
-        WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), pkg.bundles());
+        "lead",
+        "*",
+        "demo",
+        "workflows/demo.hya.md",
+        &stage("lead"),
+    );
+    pkg.agents
+        .push(serde_json::from_value(prepared_agent("helper", &[])).unwrap());
+    let catalog = WorkflowCatalog::from_bundles(
+        WorkflowCatalogRoots::new(Vec::new(), None),
+        std::slice::from_ref(&pkg),
+    );
     let [summary] = catalog.summaries().try_into().unwrap();
     assert_eq!(summary.error, None, "{summary:?}");
     assert!(catalog.resolve("demo").is_ok());
 
     // Wildcard still traverses non-private bundle agents' transitive `can_spawn` targets.
-    let broken = prepare_package(BundleSource::new(
-        "acme/wildcard-bad",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                concat!(
-                    "kind: Bundle\n",
-                    "schema_version: 2\n",
-                    "identity: { id: acme/wildcard-bad, version: 1.0.0, publisher: acme }\n",
-                    "agents:\n",
-                    "  - { id: lead, role: subagent, prompt: prompts/p.md, can_spawn: [\"*\"] }\n",
-                    "  - { id: helper, role: subagent, prompt: prompts/p.md, can_spawn: [ghost] }\n",
-                    "assets:\n",
-                    "  - { id: demo, path: workflows/demo.hya.md }\n",
-                ),
-            ),
-            SourceFile::new("workflows/demo.hya.md", stage("lead")),
-            SourceFile::new("prompts/p.md", "Work."),
-        ],
-    ))
-    .unwrap();
-    let bad_catalog = WorkflowCatalog::from_bundles(
-        WorkflowCatalogRoots::new(Vec::new(), None),
-        broken.bundles(),
-    );
+    let mut broken = pkg;
+    broken.agents[1] = serde_json::from_value(prepared_agent("helper", &["ghost"])).unwrap();
+    let bad_catalog =
+        WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &[broken]);
     let [bad_summary] = bad_catalog.summaries().try_into().unwrap();
     assert!(
         bad_summary

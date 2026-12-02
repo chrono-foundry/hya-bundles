@@ -1,10 +1,10 @@
-//! Managed ABI v2 [`NativeService`] backing the `hya/goal` native bundle.
+//! Managed ABI v3 service backing the `hya/goal` native bundle.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use async_trait::async_trait;
-use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+use hya_bundle_sdk::dispatch::bundle::service;
+use hya_bundle_sdk::wire::{self as w, bundle as b};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
 
 /// Stable bundle identity for the built-in goal-mode bundle.
 pub const BUNDLE_ID: &str = "hya/goal";
@@ -32,27 +32,37 @@ impl GoalDriverService {
     }
 }
 
-#[async_trait]
-impl NativeService for GoalDriverService {
-    fn id(&self) -> &str {
-        GOAL_SERVICE_ID
-    }
-
-    async fn start(&self, _runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+impl service::Handler<CallContext<'_>, AttachmentData> for GoalDriverService {
+    async fn start(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
         self.started.store(true, Ordering::Release);
-        Ok(())
+        Ok(Packet::default())
     }
 
-    async fn stop(&self) -> Result<(), HostError> {
+    async fn stop(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::StopRequest, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
         self.started.store(false, Ordering::Release);
-        Ok(())
+        Ok(Packet::default())
     }
 
-    async fn health(&self) -> ServiceHealth {
-        if self.is_started() {
-            ServiceHealth::healthy("ready")
-        } else {
-            ServiceHealth::unhealthy("stopped")
-        }
+    async fn health(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<b::HealthResponse, AttachmentData>, CallError> {
+        let healthy = self.started.load(Ordering::Acquire);
+        let reply = Packet::new(b::HealthResponse {
+            healthy,
+            status: if healthy { "ready" } else { "stopped" }.into(),
+            details: None,
+        });
+
+        Ok(reply)
     }
 }

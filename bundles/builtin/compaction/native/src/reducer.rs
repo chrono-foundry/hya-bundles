@@ -1,18 +1,17 @@
-//! ABI v2 [`ProjectionReducer`] for `hya/compaction` `Event::Extension` records.
+//! Immutable reducer for `hya/compaction` `Event::Extension` records.
 
 use std::collections::BTreeMap;
 
-use hya_runtime_abi::{
-    ExtensionEventContext, HostError, ProjectionReducer, StateEdit, ToolOutputOverride,
-};
+use std::sync::Arc;
+
+use hya_bundle_native_v3::error;
+use hya_bundle_sdk::reducer::{Fold, Reducer, ToolOutputOverride};
+use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bundle_sdk::{CallError, Envelope, Event, SessionId, wire};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::events::{
-    BUNDLE_COMPACTION, CompactionEvent, ContextEvicted, ContextStatusProjection, EvictedPart,
-};
-
-const STATE_FIELDS: &[&str] = &["context_status", "evicted_parts", "last_eviction"];
+use crate::events::{CompactionEvent, ContextStatusProjection, EvictedPart};
 
 /// Compact, deterministic state folded under `Projection::extensions["hya/compaction"]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,11 +20,15 @@ pub struct CompactionReducerState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_status: Option<ContextStatusProjection>,
     /// Evicted tool part notices keyed by `PartId` string.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub evicted_parts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "notices_empty")]
+    pub evicted_parts: Arc<BTreeMap<String, String>>,
     /// Latest `context_evicted` pass summary, when any eviction occurred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_eviction: Option<LastEvictionSummary>,
+}
+
+fn notices_empty(map: &BTreeMap<String, String>) -> bool {
+    map.is_empty()
 }
 
 /// Summary metrics of the most recent `context_evicted` event.
@@ -41,220 +44,113 @@ pub struct LastEvictionSummary {
     pub threshold: u64,
 }
 
-/// ABI v2 [`ProjectionReducer`] folding `hya/compaction` `Event::Extension` records.
+/// Immutable reducer folding `hya/compaction` `Event::Extension` records.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompactionProjectionReducer;
 
-impl ProjectionReducer for CompactionProjectionReducer {
-    fn bundle_id(&self) -> &str {
-        BUNDLE_COMPACTION
+impl Reducer for CompactionProjectionReducer {
+    type State = CompactionReducerState;
+
+    fn init(
+        &self,
+        _: u64,
+        _: SessionId,
+        snapshot: Option<Value>,
+    ) -> Result<Self::State, CallError> {
+        snapshot
+            .map(serde_json::from_value)
+            .transpose()
+            .map(|state| state.unwrap_or_default())
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))
     }
 
-    fn initial_state(&self) -> Value {
-        json!({})
-    }
-
-    fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
-        let Some(ext) = CompactionEvent::from_parts(&event.bundle, &event.kind, &event.payload)
-        else {
-            return Ok(());
-        };
-
-        let mut edit = StateEdit::new(state)?;
-        match ext {
-            CompactionEvent::ContextStatus(status) => {
-                edit.set_field("context_status", &status)?;
-            }
-            CompactionEvent::ContextEvicted(ContextEvicted {
-                evicted_parts,
-                parts,
-                tokens_before,
-                tokens_after,
-                threshold,
-            }) => {
-                for EvictedPart { part, notice } in parts {
-                    edit.put("evicted_parts", &part.to_string(), &notice)?;
+    fn apply(
+        &self,
+        _: u64,
+        base: Arc<Self::State>,
+        events: &[Envelope],
+    ) -> Result<Fold<Self::State>, CallError> {
+        let mut next = None;
+        let mut tool_output_overrides = Vec::new();
+        for envelope in events {
+            let Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } = &envelope.event
+            else {
+                continue;
+            };
+            let Some(event) = CompactionEvent::from_parts(bundle, kind, payload) else {
+                continue;
+            };
+            let state = next.get_or_insert_with(|| (*base).clone());
+            match event {
+                CompactionEvent::ContextStatus(status) => state.context_status = Some(status),
+                CompactionEvent::ContextEvicted(evicted) => {
+                    if !evicted.parts.is_empty() {
+                        let notices = Arc::make_mut(&mut state.evicted_parts);
+                        for EvictedPart { part, notice } in evicted.parts {
+                            let part_id = part.to_string();
+                            notices.insert(part_id.clone(), notice.clone());
+                            tool_output_overrides.push(ToolOutputOverride {
+                                part_id,
+                                output: notice,
+                            });
+                        }
+                    }
+                    state.last_eviction = Some(LastEvictionSummary {
+                        evicted_parts: evicted.evicted_parts,
+                        tokens_before: evicted.tokens_before,
+                        tokens_after: evicted.tokens_after,
+                        threshold: evicted.threshold,
+                    });
                 }
-                edit.set_field(
-                    "last_eviction",
-                    &LastEvictionSummary {
-                        evicted_parts,
-                        tokens_before,
-                        tokens_after,
-                        threshold,
-                    },
-                )?;
             }
         }
-        edit.finish(STATE_FIELDS);
-        Ok(())
+        Ok(Fold {
+            state: next.filter(|state| state != base.as_ref()),
+            tool_output_overrides,
+        })
     }
 
-    /// Every `context_evicted` notice replaces its tool part's output in later
-    /// requests.
-    fn tool_output_overrides(&self, event: &ExtensionEventContext) -> Vec<ToolOutputOverride> {
-        match CompactionEvent::from_parts(&event.bundle, &event.kind, &event.payload) {
-            Some(CompactionEvent::ContextEvicted(evicted)) => evicted
-                .parts
-                .into_iter()
-                .map(|EvictedPart { part, notice }| ToolOutputOverride {
-                    part,
-                    output: notice,
+    fn retained_bytes(&self, state: &Self::State) -> u64 {
+        (std::mem::size_of::<Self::State>()
+            + std::mem::size_of::<BTreeMap<String, String>>()
+            + state
+                .evicted_parts
+                .iter()
+                .map(|(id, notice)| {
+                    std::mem::size_of::<(String, String)>() + id.capacity() + notice.capacity()
                 })
-                .collect(),
-            _ => Vec::new(),
+                .sum::<usize>()) as u64
+    }
+
+    fn read(
+        &self,
+        state: &Self::State,
+        fields: Option<&wire::FieldMask>,
+    ) -> Result<Value, CallError> {
+        let mut view =
+            serde_json::to_value(state).map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
+        if let Some(fields) = fields
+            && !fields.paths.is_empty()
+            && let Some(object) = view.as_object_mut()
+        {
+            object.retain(|key, _| fields.paths.contains(key));
         }
+        Ok(view)
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use hya_proto::context_tokens::{TokenAccountingMode, TokenSource};
-    use hya_proto::{EventSeq, PartId, SessionId};
-
-    use super::*;
-
-    fn ext_ctx(session: SessionId, seq: u64, event: CompactionEvent) -> ExtensionEventContext {
-        let hya_proto::Event::Extension {
-            bundle,
-            kind,
-            payload,
-            ..
-        } = event.into_event(session)
-        else {
-            unreachable!("CompactionEvent always produces Event::Extension");
-        };
-        ExtensionEventContext {
-            session,
-            seq: EventSeq(seq),
-            ts_millis: 0,
-            bundle,
-            kind,
-            payload,
-        }
-    }
-
-    #[test]
-    fn in_place_reducer_matches_typed_state_across_evictions_and_status_updates() {
-        let reducer = CompactionProjectionReducer;
-        let session = SessionId::new();
-        let mut state = reducer.initial_state();
-        let mut typed = CompactionReducerState::default();
-
-        let p1 = PartId::new();
-        let p2 = PartId::new();
-        let p3 = PartId::new();
-
-        // 1. Initial status update on empty state.
-        let s1 = ContextStatusProjection {
-            tokens: 1_200,
-            source: TokenSource::Estimate,
-            mode: TokenAccountingMode::Auto,
-            threshold: 8_000,
-        };
-        reducer
-            .apply(
-                &mut state,
-                &ext_ctx(session, 1, CompactionEvent::ContextStatus(s1)),
-            )
-            .unwrap();
-        typed.context_status = Some(s1);
-        assert_eq!(
-            serde_json::to_string(&state).unwrap(),
-            serde_json::to_string(&typed).unwrap()
-        );
-
-        // 2. Eviction adds multiple parts + last_eviction.
-        let ev1 = ContextEvicted {
-            evicted_parts: 2,
-            parts: vec![
-                EvictedPart {
-                    part: p2,
-                    notice: "notice-2".into(),
-                },
-                EvictedPart {
-                    part: p1,
-                    notice: "notice-1".into(),
-                },
-            ],
-            tokens_before: 9_000,
-            tokens_after: 5_000,
-            threshold: 8_000,
-        };
-        reducer
-            .apply(
-                &mut state,
-                &ext_ctx(session, 2, CompactionEvent::ContextEvicted(ev1)),
-            )
-            .unwrap();
-        typed
-            .evicted_parts
-            .insert(p2.to_string(), "notice-2".into());
-        typed
-            .evicted_parts
-            .insert(p1.to_string(), "notice-1".into());
-        typed.last_eviction = Some(LastEvictionSummary {
-            evicted_parts: 2,
-            tokens_before: 9_000,
-            tokens_after: 5_000,
-            threshold: 8_000,
-        });
-        assert_eq!(
-            serde_json::to_string(&state).unwrap(),
-            serde_json::to_string(&typed).unwrap()
-        );
-
-        // 3. Subsequent status updates mutate `context_status` in place while preserving sorted `evicted_parts`.
-        for round in 3..=10u64 {
-            let status = ContextStatusProjection {
-                tokens: 5_000 + round * 100,
-                source: TokenSource::Provider,
-                mode: TokenAccountingMode::Provider,
-                threshold: 8_000,
-            };
-            reducer
-                .apply(
-                    &mut state,
-                    &ext_ctx(session, round, CompactionEvent::ContextStatus(status)),
-                )
-                .unwrap();
-            typed.context_status = Some(status);
-            assert_eq!(
-                serde_json::to_string(&state).unwrap(),
-                serde_json::to_string(&typed).unwrap()
-            );
-        }
-
-        // 4. Second eviction merges another part in sorted order.
-        let ev2 = ContextEvicted {
-            evicted_parts: 1,
-            parts: vec![EvictedPart {
-                part: p3,
-                notice: "notice-3".into(),
-            }],
-            tokens_before: 8_500,
-            tokens_after: 6_200,
-            threshold: 8_000,
-        };
-        reducer
-            .apply(
-                &mut state,
-                &ext_ctx(session, 11, CompactionEvent::ContextEvicted(ev2)),
-            )
-            .unwrap();
-        typed
-            .evicted_parts
-            .insert(p3.to_string(), "notice-3".into());
-        typed.last_eviction = Some(LastEvictionSummary {
-            evicted_parts: 1,
-            tokens_before: 8_500,
-            tokens_after: 6_200,
-            threshold: 8_000,
-        });
-        assert_eq!(
-            serde_json::to_string(&state).unwrap(),
-            serde_json::to_string(&typed).unwrap()
-        );
-    }
+#[tokio::test]
+async fn replay_matches_v2_snapshot_and_override_bytes() -> Result<(), CallError> {
+    hya_bundle_native_v3::replay::assert_v2_replay(
+        "hya/compaction",
+        CompactionProjectionReducer,
+        include_str!("../tests/fixtures/v2_replay.json"),
+    )
+    .await
 }

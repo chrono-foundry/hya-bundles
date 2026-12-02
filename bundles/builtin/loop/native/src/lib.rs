@@ -1,12 +1,8 @@
-//! Native implementation of the `hya/loop` built-in bundle (`hya/loop:loop` driver and
-//! `LoopService`) exported via Lockstep Native ABI v2.
-//!
-//! All host interactions flow exclusively through `Arc<dyn HostRuntime>`:
-//! `HostTurnRunner`, `HostModelCaller`, `HostSessionStore`, `HostCatalogReader`,
-//! `HostEventBus`, `HostBundleStorage`, and `HostExtensionRegistry`.
+//! Native ABI v3 implementation of `hya/loop`.
 
-use std::sync::Arc;
-
+use hya_bundle_sdk::dispatch::bundle::{driver as driver_api, service as service_api};
+use hya_bundle_sdk::wire::handshake::{Concurrency, DescribeResponse, Export};
+use hya_bundle_sdk::{BundleAuthor, Router};
 /// Loop driver, worker session executor, and iteration runner.
 pub mod driver;
 /// Model-backed and hook-backed verifiers, planners, and stop hooks.
@@ -41,15 +37,89 @@ pub use types::{
     validate_budget, wrap_up_directive,
 };
 
-hya_runtime_abi::export_native_bundle_v2!(|out| {
-    let service = Arc::new(LoopService::new());
-    out.services
-        .push(Arc::clone(&service) as Arc<dyn hya_runtime_abi::NativeService>);
-    out.hook_points
-        .extend(types::LOOP_HOOK_POINTS.map(str::to_string));
-    out.drivers
-        .push(Arc::new(NativeLoopDriver::new(service)) as Arc<dyn hya_runtime_abi::NativeDriver>);
-});
+struct Loop {
+    service: std::sync::Arc<LoopService>,
+    driver: NativeLoopDriver,
+}
+
+impl BundleAuthor for Loop {
+    fn new() -> Self {
+        let service = std::sync::Arc::new(LoopService::new());
+        Self {
+            driver: NativeLoopDriver::new(service.clone()),
+            service: service,
+        }
+    }
+
+    fn describe(&self) -> DescribeResponse {
+        DescribeResponse {
+            concurrency: Concurrency::Concurrent as i32,
+            requires: [
+                "SessionStore",
+                "CatalogReader",
+                "TurnRunner",
+                "ModelCaller",
+                "ExtensionRegistry",
+                "EventBus",
+            ]
+            .map(
+                |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
+                    interface: format!("hya.native.v3.host.{name}"),
+                    min_revision: 1,
+                    min_host_release: None,
+                },
+            )
+            .into(),
+            exports: vec![
+                Export {
+                    interface: "hya.native.v3.bundle.Driver".into(),
+                    interface_id: driver_api::ID,
+                    revision: driver_api::REVISION,
+                    handle: 1,
+                    name: LOOP_DRIVER_ID.into(),
+                    ..Default::default()
+                },
+                Export {
+                    interface: "hya.native.v3.bundle.Service".into(),
+                    interface_id: service_api::ID,
+                    revision: service_api::REVISION,
+                    handle: 2,
+                    name: "loop".into(),
+                    ..Default::default()
+                },
+            ],
+            declared_points: types::LOOP_HOOK_POINTS
+                .map(|point| format!("hya/loop:{point}"))
+                .into(),
+            ..Default::default()
+        }
+    }
+
+    fn route(router: &mut Router<Self>) {
+        router.register(driver_api::ID, |bundle, ctx, req, packet| {
+            Box::pin(driver_api::dispatch(
+                &bundle.driver,
+                ctx,
+                driver_api::REVISION,
+                req.method,
+                req.context.encoding,
+                packet,
+            ))
+        });
+        router.register(service_api::ID, |bundle, ctx, req, packet| {
+            Box::pin(service_api::dispatch(
+                bundle.service.as_ref(),
+                ctx,
+                service_api::REVISION,
+                req.method,
+                req.context.encoding,
+                packet,
+            ))
+        });
+    }
+}
+
+hya_bundle_sdk::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.0");
 
 #[cfg(test)]
 mod tests;

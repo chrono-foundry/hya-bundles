@@ -11,6 +11,11 @@ use serde_json::{Value, json};
 
 /// Lexical workspace paths and LSP URI spelling.
 pub mod path;
+/// Recorded reducer tests for the native state handle protocol.
+#[cfg(feature = "test-support")]
+pub mod replay;
+/// Scoped native session and model calls.
+pub mod session;
 
 mod patterns;
 mod project_scope;
@@ -134,7 +139,8 @@ pub async fn permission(
     check_permission(context, action, resource, true).await
 }
 
-async fn check_permission(
+/// Ask the host to authorize one scoped tool action.
+pub async fn check_permission(
     context: &CallContext<'_>,
     action: Action,
     resource: Resource,

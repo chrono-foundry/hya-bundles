@@ -1,15 +1,14 @@
 //! Workflow DAG preflight, topological scheduling, loop verification, and durable event emission.
-//!
-//! All host interactions flow exclusively through `Arc<dyn HostRuntime>`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use hya_proto::{ActorClaim, AgentName, ModelRef, SessionId};
-use hya_runtime_abi::{
-    HostError, HostRuntime, ModelRouteEntry, ResolvedModelRoute, TurnRouteFailureClass,
-    TurnRouteOutcome,
-};
+use futures::{StreamExt, stream::FuturesUnordered};
+use hya_bundle_sdk::conversion::{model, model_ref};
+use hya_bundle_sdk::dispatch::host::{catalog_reader, model_caller};
+use hya_bundle_sdk::status::*;
+use hya_bundle_sdk::wire::{self as w, host as h};
+use hya_bundle_sdk::{AgentName, CallContext, CallError, ModelRef, Packet, SessionId};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -101,9 +100,64 @@ pub struct WorkflowRunReport {
     pub stages: Vec<StageReport>,
 }
 
-/// Fully preflighted Workflow execution running exclusively over [`HostRuntime`].
+/// One configured route candidate in the multi-agent API's JSON format.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ResolvedModelRouteCandidate {
+    /// Candidate model.
+    pub model: ModelRef,
+    /// Canonical reasoning effort.
+    pub reasoning: String,
+}
+
+/// Selected route with fallback candidates in declaration order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ResolvedModelRoute {
+    /// All candidates.
+    pub candidates: Vec<ResolvedModelRouteCandidate>,
+    /// Index of the selected candidate.
+    pub selected_index: usize,
+}
+
+impl ResolvedModelRoute {
+    /// The selected candidate, when the host selected an in-range index.
+    #[must_use]
+    pub fn selected(&self) -> Option<&ResolvedModelRouteCandidate> {
+        self.candidates.get(self.selected_index)
+    }
+}
+
+impl TryFrom<h::ResolvedModelRoute> for ResolvedModelRoute {
+    type Error = CallError;
+
+    fn try_from(route: h::ResolvedModelRoute) -> Result<Self, Self::Error> {
+        Ok(Self {
+            selected_index: usize::try_from(route.selected_index).map_err(|_| STATUS_INTERNAL)?,
+            candidates: route
+                .candidates
+                .into_iter()
+                .map(|entry| {
+                    Ok(ResolvedModelRouteCandidate {
+                        model: model_ref(&entry.model.ok_or(STATUS_INTERNAL)?),
+                        reasoning: entry.reasoning.ok_or(STATUS_INTERNAL)?,
+                    })
+                })
+                .collect::<Result<_, CallError>>()?,
+        })
+    }
+}
+
+// This response is JSON from the v2 supervisor and uses the durable failure enum.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct TurnRouteOutcome {
+    step: u32,
+    candidate_index: u32,
+    model: ModelRef,
+    reasoning: String,
+    failure_class: WorkflowRouteFailureClass,
+}
+
+/// Fully preflighted Workflow execution.
 pub struct PreparedWorkflowRun {
-    runtime: Arc<dyn HostRuntime>,
     lead: SessionId,
     caller: AgentName,
     workflow: CompiledWorkflow,
@@ -111,7 +165,7 @@ pub struct PreparedWorkflowRun {
     worker_routes: Vec<Option<ResolvedModelRoute>>,
     verifier_routes: Vec<Option<ResolvedModelRoute>>,
     durable_run: Option<WorkflowRunId>,
-    actor_claim: Option<ActorClaim>,
+    actor_claim: Option<w::SessionFence>,
 }
 
 impl PreparedWorkflowRun {
@@ -140,10 +194,10 @@ impl PreparedWorkflowRun {
     /// Returns rendering or governed Stage execution failures.
     pub async fn execute(
         self,
+        runtime: &CallContext<'_>,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunReport, WorkflowError> {
         let Self {
-            runtime,
             lead,
             caller,
             workflow,
@@ -158,7 +212,7 @@ impl PreparedWorkflowRun {
         let worker_routes: Arc<[Option<ResolvedModelRoute>]> = Arc::from(worker_routes);
         let verifier_routes: Arc<[Option<ResolvedModelRoute>]> = Arc::from(verifier_routes);
 
-        let activity = members::root_activity(&runtime, lead).await?;
+        let actor_claim = actor_claim.as_ref();
 
         let plan = workflow.plan();
         let name = workflow.definition().name();
@@ -166,7 +220,7 @@ impl PreparedWorkflowRun {
         let mut actors: BTreeMap<String, Member> = BTreeMap::new();
         let mut registered: Vec<Member> = Vec::new();
         let run_cancel = cancel.child_token();
-        let mut running = tokio::task::JoinSet::new();
+        let mut running = FuturesUnordered::new();
 
         let result = async {
             let mut remaining = plan
@@ -214,7 +268,7 @@ impl PreparedWorkflowRun {
                             reports[index].status = StageStatus::Skipped;
                             if let Some(run) = durable_run {
                                 append_workflow_event(
-                                    runtime.as_ref(),
+                                    runtime,
                                     actor_claim,
                                     WorkflowEvent::WorkflowStageFinished {
                                         session: lead,
@@ -239,7 +293,7 @@ impl PreparedWorkflowRun {
                         let rendered = workflow.render_stage(index, &inputs, &stage_evidence)?;
                         if let Some(run) = durable_run {
                             append_workflow_event(
-                                runtime.as_ref(),
+                                runtime,
                                 actor_claim,
                                 WorkflowEvent::WorkflowStageStarted {
                                     session: lead,
@@ -259,7 +313,7 @@ impl PreparedWorkflowRun {
                                 None => format!("Workflow {name} / stage {}", stage.id()),
                             };
                             let spawned = members::spawn(
-                                runtime.as_ref(),
+                                runtime,
                                 MemberSpawn {
                                     parent: lead,
                                     caller: caller.clone(),
@@ -280,7 +334,7 @@ impl PreparedWorkflowRun {
 
                         if let Some(run) = durable_run {
                             append_workflow_event(
-                                runtime.as_ref(),
+                                runtime,
                                 actor_claim,
                                 WorkflowEvent::WorkflowStageMemberLinked {
                                     session: lead,
@@ -301,19 +355,18 @@ impl PreparedWorkflowRun {
                     }
 
                     for (index, member_handle, rendered) in pending_spawns {
-                        let runtime = Arc::clone(&runtime);
                         let workflow = Arc::clone(&workflow);
                         let caller = caller.clone();
                         let worker_route = worker_routes[index].clone();
                         let verifier_route = verifier_routes[index].clone();
                         let stage_cancel = run_cancel.child_token();
 
-                        running.spawn(async move {
+                        running.push(async move {
                             let name = workflow.definition().name();
                             let stage = &workflow.plan().stages()[index];
                             let result = async {
                                 let mut report = activate_stage(
-                                    runtime.as_ref(),
+                                    runtime,
                                     lead,
                                     stage,
                                     &member_handle,
@@ -330,7 +383,7 @@ impl PreparedWorkflowRun {
                                     && report.status == StageStatus::Done
                                 {
                                     match drive_loop_stage(
-                                        runtime.as_ref(),
+                                        runtime,
                                         lead,
                                         &caller,
                                         name,
@@ -352,13 +405,16 @@ impl PreparedWorkflowRun {
                                     .await
                                     {
                                         Ok(completed) => report = completed,
-                                        Err(
-                                            error @ (WorkflowError::CapacityExceeded(_)
-                                            | WorkflowError::Host(
-                                                HostError::Storage(_) | HostError::Unavailable(_),
-                                            )),
-                                        ) => {
+                                        Err(error @ WorkflowError::CapacityExceeded(_)) => {
                                             return Err(error);
+                                        }
+                                        Err(WorkflowError::Host(err))
+                                            if matches!(
+                                                err.code,
+                                                STATUS_INTERNAL | STATUS_UNAVAILABLE
+                                            ) =>
+                                        {
+                                            return Err(WorkflowError::Host(err));
                                         }
                                         Err(error) => {
                                             report.status = if stage_cancel.is_cancelled() {
@@ -376,23 +432,20 @@ impl PreparedWorkflowRun {
                             .await;
 
                             if stage.actor().is_none() {
-                                members::end(runtime.as_ref(), lead, &member_handle).await?;
+                                members::end(runtime, lead, &member_handle).await?;
                             }
                             result
                         });
                     }
                 }
 
-                let Some(joined) = running.join_next().await else {
+                let Some(joined) = running.next().await else {
                     if admit && !ready.is_empty() {
                         continue;
                     }
                     break;
                 };
-                let (index, report) = joined.map_err(|error| WorkflowError::Invalid {
-                    workflow: name.to_string(),
-                    detail: format!("workflow stage task failed: {error}"),
-                })??;
+                let (index, report) = joined?;
                 if let Some(key) = plan.stages()[index].actor() {
                     busy_actors.remove(key);
                 }
@@ -400,7 +453,7 @@ impl PreparedWorkflowRun {
 
                 if let Some(run) = durable_run {
                     append_workflow_event(
-                        runtime.as_ref(),
+                        runtime,
                         actor_claim,
                         WorkflowEvent::WorkflowStageFinished {
                             session: lead,
@@ -425,7 +478,7 @@ impl PreparedWorkflowRun {
                     report.status = StageStatus::Skipped;
                     if let Some(run) = durable_run {
                         append_workflow_event(
-                            runtime.as_ref(),
+                            runtime,
                             actor_claim,
                             WorkflowEvent::WorkflowStageFinished {
                                 session: lead,
@@ -461,27 +514,26 @@ impl PreparedWorkflowRun {
 
         if result.is_err() {
             run_cancel.cancel();
-            while running.join_next().await.is_some() {}
+            while running.next().await.is_some() {}
         }
         let settled = if matches!(&result, Ok(report) if report.status == WorkflowStatus::Completed)
         {
             // Resident actors stay parked for reuse; the run no longer waits on them.
             let mut released = Ok(());
             for member in actors.values() {
-                released = released.and(members::release(runtime.as_ref(), lead, member).await);
+                released = released.and(members::release(runtime, lead, member).await);
             }
             released
         } else {
             futures::future::join_all(
                 registered
                     .iter()
-                    .map(|member| members::end(runtime.as_ref(), lead, member)),
+                    .map(|member| members::end(runtime, lead, member)),
             )
             .await
             .into_iter()
-            .collect::<Result<(), HostError>>()
+            .collect::<Result<(), CallError>>()
         };
-        activity.end().await;
         settled?;
         result
     }
@@ -492,13 +544,13 @@ impl PreparedWorkflowRun {
 /// # Errors
 /// Returns validation, authorization, route, capacity, or host failures.
 pub async fn prepare_workflow_run(
-    runtime: Arc<dyn HostRuntime>,
+    runtime: &CallContext<'_>,
     lead: SessionId,
     caller: AgentName,
     workflow: &CompiledWorkflow,
     inputs: BTreeMap<String, String>,
     durable_run: Option<WorkflowRunId>,
-    actor_claim: Option<ActorClaim>,
+    actor_claim: Option<w::SessionFence>,
 ) -> Result<PreparedWorkflowRun, WorkflowError> {
     workflow.validate_inputs(&inputs)?;
     let plan = workflow.plan();
@@ -509,27 +561,15 @@ pub async fn prepare_workflow_run(
     let mut verifier_routes = Vec::with_capacity(plan.stages().len());
 
     for stage in plan.stages() {
-        authorize_stage_agent(runtime.as_ref(), lead, &caller, stage.agent()).await?;
-        let worker_route = resolve_optional_route(
-            runtime.as_ref(),
-            name,
-            stage.agent(),
-            "worker",
-            stage.model(),
-        )
-        .await?;
+        authorize_stage_agent(runtime, lead, &caller, stage.agent()).await?;
+        let worker_route =
+            resolve_optional_route(runtime, name, stage.agent(), "worker", stage.model()).await?;
         worker_routes.push(worker_route);
 
         let verifier_route = if let Some(verify) = stage.verify() {
-            authorize_stage_agent(runtime.as_ref(), lead, &caller, verify.agent()).await?;
-            resolve_optional_route(
-                runtime.as_ref(),
-                name,
-                verify.agent(),
-                "verifier",
-                verify.model(),
-            )
-            .await?
+            authorize_stage_agent(runtime, lead, &caller, verify.agent()).await?;
+            resolve_optional_route(runtime, name, verify.agent(), "verifier", verify.model())
+                .await?
         } else {
             None
         };
@@ -537,12 +577,11 @@ pub async fn prepare_workflow_run(
     }
 
     validate_resolved_semantics(name, plan.stages(), &worker_routes)?;
-    members::preflight(runtime.as_ref(), lead, wanted)
+    members::preflight(runtime, lead, wanted)
         .await
         .map_err(|error| map_preflight_capacity_error(name, error))?;
 
     Ok(PreparedWorkflowRun {
-        runtime,
         lead,
         caller,
         workflow: workflow.clone(),
@@ -555,29 +594,35 @@ pub async fn prepare_workflow_run(
 }
 
 async fn authorize_stage_agent(
-    runtime: &dyn HostRuntime,
+    runtime: &CallContext<'_>,
     lead: SessionId,
     caller: &AgentName,
     agent_id: &str,
 ) -> Result<(), WorkflowError> {
     runtime
-        .catalog_reader()
-        .authorize_agent_run(lead, caller, &AgentName::new(agent_id))
+        .host()
+        .call(
+            catalog_reader::AUTHORIZE_AGENT_RUN,
+            Packet::new(h::AuthorizeAgentRunRequest {
+                session: lead.to_string(),
+                caller: caller.to_string(),
+                agent: agent_id.into(),
+            }),
+        )
         .await
-        .map_err(|error| match error {
-            HostError::PermissionDenied(detail) | HostError::NotFound(detail) => {
-                WorkflowError::Unauthorized {
-                    caller: caller.to_string(),
-                    agent_id: agent_id.to_string(),
-                    detail,
-                }
-            }
-            other => WorkflowError::Host(other),
+        .map(drop)
+        .map_err(|error| match error.code {
+            STATUS_PERMISSION_DENIED | STATUS_NOT_FOUND => WorkflowError::Unauthorized {
+                caller: caller.to_string(),
+                agent_id: agent_id.to_string(),
+                detail: error.message,
+            },
+            _ => WorkflowError::Host(error),
         })
 }
 
 async fn resolve_optional_route(
-    runtime: &dyn HostRuntime,
+    runtime: &CallContext<'_>,
     workflow: &str,
     stage: &str,
     role: &str,
@@ -587,18 +632,19 @@ async fn resolve_optional_route(
         return Ok(None);
     };
     let mut entries = Vec::with_capacity(1 + assignment.fallback().len());
-    entries.push(ModelRouteEntry {
-        model: ModelRef::new(assignment.id()),
+    entries.push(h::ModelRouteEntry {
+        model: Some(model(&ModelRef::new(assignment.id()))),
         reasoning: assignment.reasoning().map(str::to_string),
     });
     for candidate in assignment.fallback() {
-        entries.push(ModelRouteEntry {
-            model: ModelRef::new(candidate.id()),
+        entries.push(h::ModelRouteEntry {
+            model: Some(model(&ModelRef::new(candidate.id()))),
             reasoning: candidate.reasoning().map(str::to_string),
         });
     }
     for (index, entry) in entries.iter().enumerate() {
-        if entry.model.as_str().contains('#') || entry.model.as_str().trim().is_empty() {
+        let id = entry.model.as_ref().map(model_ref).unwrap_or_default();
+        if id.as_str().contains('#') || id.as_str().trim().is_empty() {
             return Err(WorkflowError::Invalid {
                 workflow: workflow.to_string(),
                 detail: format!(
@@ -608,18 +654,23 @@ async fn resolve_optional_route(
         }
     }
     let resolved = runtime
-        .model_caller()
-        .resolve_model_route(&entries)
+        .host()
+        .call(
+            model_caller::RESOLVE_MODEL_ROUTE,
+            Packet::new(h::ResolveModelRouteRequest {
+                candidates: entries,
+            }),
+        )
         .await
-        .map_err(|error| match error {
-            HostError::InvalidInput(detail) | HostError::NotFound(detail) => {
-                WorkflowError::Invalid {
-                    workflow: workflow.to_string(),
-                    detail: format!("Stage `{stage}` {role} route: {detail}"),
-                }
-            }
-            other => WorkflowError::Host(other),
-        })?;
+        .map_err(|error| match error.code {
+            STATUS_INVALID_ARGUMENT | STATUS_NOT_FOUND => WorkflowError::Invalid {
+                workflow: workflow.to_string(),
+                detail: format!("Stage `{stage}` {role} route: {}", error.message),
+            },
+            _ => WorkflowError::Host(error),
+        })?
+        .message;
+    let resolved = ResolvedModelRoute::try_from(resolved)?;
     if resolved.selected().is_none() {
         return Err(WorkflowError::Invalid {
             workflow: workflow.to_string(),
@@ -670,37 +721,28 @@ fn worst_case_admission_units(stages: &[WorkflowStage]) -> u64 {
     })
 }
 
-fn map_preflight_capacity_error(workflow: &str, error: HostError) -> WorkflowError {
-    match error {
-        HostError::InvalidInput(detail) => {
-            if detail.contains("depth") {
-                WorkflowError::MaxDepth
-            } else {
-                WorkflowError::Invalid {
-                    workflow: workflow.to_string(),
-                    detail,
-                }
-            }
-        }
-        HostError::Unavailable(detail) | HostError::Conflict(detail) => {
-            WorkflowError::CapacityExceeded(detail)
-        }
-        other => WorkflowError::Host(other),
+fn map_preflight_capacity_error(workflow: &str, error: CallError) -> WorkflowError {
+    match error.code {
+        STATUS_INVALID_ARGUMENT if error.message.contains("depth") => WorkflowError::MaxDepth,
+        STATUS_INVALID_ARGUMENT => WorkflowError::Invalid {
+            workflow: workflow.to_string(),
+            detail: error.message,
+        },
+        STATUS_UNAVAILABLE | STATUS_ABORTED => WorkflowError::CapacityExceeded(error.message),
+        _ => WorkflowError::Host(error),
     }
 }
 
-fn map_spawn_host_error(error: HostError) -> WorkflowError {
-    match error {
-        HostError::Unavailable(detail) | HostError::Conflict(detail) => {
-            WorkflowError::CapacityExceeded(detail)
-        }
-        other => WorkflowError::Host(other),
+fn map_spawn_host_error(error: CallError) -> WorkflowError {
+    match error.code {
+        STATUS_UNAVAILABLE | STATUS_ABORTED => WorkflowError::CapacityExceeded(error.message),
+        _ => WorkflowError::Host(error),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn activate_stage(
-    runtime: &dyn HostRuntime,
+    runtime: &CallContext<'_>,
     lead: SessionId,
     stage: &WorkflowStage,
     member: &Member,
@@ -708,7 +750,7 @@ async fn activate_stage(
     system_context: String,
     route: Option<ResolvedModelRoute>,
     durable_run: Option<WorkflowRunId>,
-    actor_claim: Option<ActorClaim>,
+    actor_claim: Option<&w::SessionFence>,
     cancel: CancellationToken,
 ) -> Result<StageReport, WorkflowError> {
     if cancel.is_cancelled() {
@@ -766,14 +808,14 @@ async fn activate_stage(
                 output,
             })
         }
-        Err(HostError::Cancelled) => Ok(StageReport {
+        Err(err) if err.code == STATUS_CANCELLED => Ok(StageReport {
             stage: stage.id().to_string(),
             agent: stage.agent().to_string(),
             status: StageStatus::Cancelled,
             session: Some(member.session.to_string()),
             output: "Workflow activation cancelled".into(),
         }),
-        Err(error @ (HostError::Storage(_) | HostError::Unavailable(_))) => {
+        Err(error) if matches!(error.code, STATUS_INTERNAL | STATUS_UNAVAILABLE) => {
             Err(WorkflowError::Host(error))
         }
         Err(error) => Ok(StageReport {
@@ -788,7 +830,7 @@ async fn activate_stage(
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_loop_stage(
-    runtime: &dyn HostRuntime,
+    runtime: &CallContext<'_>,
     lead: SessionId,
     caller: &AgentName,
     workflow_name: &str,
@@ -802,7 +844,7 @@ async fn drive_loop_stage(
     verifier_route: Option<ResolvedModelRoute>,
     mut report: StageReport,
     durable_run: Option<WorkflowRunId>,
-    actor_claim: Option<ActorClaim>,
+    actor_claim: Option<&w::SessionFence>,
     cancel: CancellationToken,
 ) -> Result<StageReport, WorkflowError> {
     let max_iterations = verify.max_iterations().max(1);
@@ -989,12 +1031,12 @@ async fn drive_loop_stage(
 
 #[allow(clippy::too_many_arguments)]
 async fn persist_route_outcomes(
-    runtime: &dyn HostRuntime,
-    actor_claim: Option<ActorClaim>,
+    runtime: &CallContext<'_>,
+    actor_claim: Option<&w::SessionFence>,
     session: SessionId,
     run: WorkflowRunId,
     stage: &str,
-    member: hya_proto::MemberId,
+    member: hya_bundle_sdk::MemberId,
     role: WorkflowMemberRole,
     iteration: u32,
     outcomes: &[TurnRouteOutcome],
@@ -1014,7 +1056,7 @@ async fn persist_route_outcomes(
                 candidate_index: outcome.candidate_index,
                 model: outcome.model.clone(),
                 reasoning: outcome.reasoning.clone(),
-                failure_class: map_route_failure_class(outcome.failure_class),
+                failure_class: outcome.failure_class,
             },
         )
         .await?;
@@ -1023,33 +1065,13 @@ async fn persist_route_outcomes(
 }
 
 async fn append_workflow_event(
-    runtime: &dyn HostRuntime,
-    actor_claim: Option<ActorClaim>,
+    runtime: &CallContext<'_>,
+    actor_claim: Option<&w::SessionFence>,
     event: WorkflowEvent,
 ) -> Result<(), WorkflowError> {
     let (session, bundle, kind, payload) = extension_event_parts(event)?;
-    runtime
-        .session_store()
-        .append_extension_event(session, &bundle, &kind, payload, actor_claim)
-        .await?;
+    crate::rpc::append_workflow(runtime, session, bundle, kind, payload, actor_claim).await?;
     Ok(())
-}
-
-const fn map_route_failure_class(class: TurnRouteFailureClass) -> WorkflowRouteFailureClass {
-    match class {
-        TurnRouteFailureClass::None => WorkflowRouteFailureClass::None,
-        TurnRouteFailureClass::Transport => WorkflowRouteFailureClass::Transport,
-        TurnRouteFailureClass::RateLimited => WorkflowRouteFailureClass::RateLimited,
-        TurnRouteFailureClass::Server => WorkflowRouteFailureClass::Server,
-        TurnRouteFailureClass::UnknownModel => WorkflowRouteFailureClass::UnknownModel,
-        TurnRouteFailureClass::Auth => WorkflowRouteFailureClass::Auth,
-        TurnRouteFailureClass::Incompatible => WorkflowRouteFailureClass::Incompatible,
-        TurnRouteFailureClass::Http => WorkflowRouteFailureClass::Http,
-        TurnRouteFailureClass::Decode => WorkflowRouteFailureClass::Decode,
-        TurnRouteFailureClass::Internal => WorkflowRouteFailureClass::Internal,
-        TurnRouteFailureClass::Aborted => WorkflowRouteFailureClass::Aborted,
-        TurnRouteFailureClass::Cancelled => WorkflowRouteFailureClass::Cancelled,
-    }
 }
 
 const fn protocol_stage_status(status: StageStatus) -> WorkflowStageStatus {
@@ -1127,15 +1149,11 @@ fn parse_verdict(text: &str) -> Verdict {
 /// The `hya/multi-agent` member endpoints Workflow drives its stages
 /// through (session scope = the lead; the lead's fence is its own claim).
 pub(crate) mod members {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    use hya_bundle::ApiMethod;
-    use hya_proto::SessionId;
-    use hya_proto::{AgentName, MemberId};
-    use hya_runtime_abi::{
-        BundleApiInvocation, HostError, HostRuntime, ResolvedModelRoute, TurnRouteOutcome,
-    };
+    use super::{ResolvedModelRoute, TurnRouteOutcome};
+    use hya_bundle_native_v3::{error, session::invoke_bundle_api};
+    use hya_bundle_sdk::status::*;
+    use hya_bundle_sdk::wire::HttpMethod;
+    use hya_bundle_sdk::{AgentName, CallContext, CallError, MemberId, SessionId};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
@@ -1190,58 +1208,52 @@ pub(crate) mod members {
     }
 
     async fn call(
-        runtime: &dyn HostRuntime,
+        runtime: &CallContext<'_>,
         lead: SessionId,
-        method: ApiMethod,
+        method: HttpMethod,
         path: String,
         body: Value,
-    ) -> Result<Value, HostError> {
-        let reply = runtime
-            .extension_registry()
-            .invoke_bundle_api(BundleApiInvocation {
-                bundle: MULTI_AGENT.to_owned(),
-                method,
-                session: Some(lead),
-                path,
-                query: BTreeMap::new(),
-                body,
-            })
-            .await?;
-        if (200..300).contains(&reply.status) {
-            return Ok(reply.body);
+    ) -> Result<Value, CallError> {
+        let (status, body) =
+            invoke_bundle_api(runtime, MULTI_AGENT, method, lead, path, body).await?;
+        if (200..300).contains(&status) {
+            return Ok(body);
         }
-        let message = reply
-            .body
+        let message = body
             .pointer("/error/message")
             .and_then(Value::as_str)
-            .unwrap_or("hya/multi-agent refused the request")
-            .to_owned();
-        Err(match reply.status {
-            400 => HostError::InvalidInput(message),
-            403 => HostError::PermissionDenied(message),
-            404 => HostError::NotFound(message),
-            409 => HostError::Conflict(message),
-            499 => HostError::Cancelled,
-            503 => HostError::Unavailable(message),
-            _ => HostError::Internal(message),
-        })
+            .unwrap_or("hya/multi-agent refused the request");
+        let code = match status {
+            400 => STATUS_INVALID_ARGUMENT,
+            403 => STATUS_PERMISSION_DENIED,
+            404 => STATUS_NOT_FOUND,
+            409 => STATUS_ABORTED,
+            499 => STATUS_CANCELLED,
+            503 => STATUS_UNAVAILABLE,
+            _ => STATUS_INTERNAL,
+        };
+        Err(error(code, message))
     }
 
-    fn decode<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, HostError> {
-        serde_json::from_value(body)
-            .map_err(|error| HostError::Internal(format!("hya/multi-agent member reply: {error}")))
+    fn decode<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, CallError> {
+        serde_json::from_value(body).map_err(|err| {
+            error(
+                STATUS_INTERNAL,
+                format!("hya/multi-agent member reply: {err}"),
+            )
+        })
     }
 
     /// `POST /members/preflight`: depth and capacity for `wanted` members.
     pub(crate) async fn preflight(
-        runtime: &dyn HostRuntime,
+        runtime: &CallContext<'_>,
         lead: SessionId,
         wanted: u64,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), CallError> {
         call(
             runtime,
             lead,
-            ApiMethod::Post,
+            HttpMethod::Post,
             "/members/preflight".into(),
             json!({ "wanted": wanted }),
         )
@@ -1249,76 +1261,47 @@ pub(crate) mod members {
         .map(drop)
     }
 
-    /// A root-activity lease; [`RootActivity::end`] releases it, and so does
-    /// dropping it (a cancelled run's future is dropped mid-await).
-    pub(crate) struct RootActivity {
-        runtime: Arc<dyn HostRuntime>,
+    pub(crate) async fn release_root_activity(
+        runtime: &CallContext<'_>,
         lead: SessionId,
-        id: Option<String>,
-        spawner: tokio::runtime::Handle,
-    }
-
-    async fn release_root_activity(runtime: &dyn HostRuntime, lead: SessionId, id: &str) {
-        let path = format!("/members/root-activity/{id}");
-        if let Err(error) = call(runtime, lead, ApiMethod::Delete, path, Value::Null).await {
-            tracing::warn!(%lead, %error, "Workflow root activity not released");
-        }
-    }
-
-    impl RootActivity {
-        /// `DELETE /members/root-activity/{id}`.
-        pub(crate) async fn end(mut self) {
-            if let Some(id) = self.id.take() {
-                release_root_activity(self.runtime.as_ref(), self.lead, &id).await;
-            }
-        }
-    }
-
-    impl Drop for RootActivity {
-        fn drop(&mut self) {
-            if let Some(id) = self.id.take() {
-                let runtime = Arc::clone(&self.runtime);
-                let lead = self.lead;
-                // A handle spawns without a runtime context: the drop may
-                // run on a host thread outside this library's bridge.
-                self.spawner.spawn(async move {
-                    release_root_activity(runtime.as_ref(), lead, &id).await;
-                });
-            }
-        }
-    }
-
-    /// `POST /members/root-activity`: hold root progress while a run drives it.
-    pub(crate) async fn root_activity(
-        runtime: &Arc<dyn HostRuntime>,
-        lead: SessionId,
-    ) -> Result<RootActivity, HostError> {
-        let reply = call(
-            runtime.as_ref(),
+        id: &str,
+    ) -> Result<(), CallError> {
+        call(
+            runtime,
             lead,
-            ApiMethod::Post,
+            HttpMethod::Delete,
+            format!("/members/root-activity/{id}"),
+            Value::Null,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Reserve root progress until all workflow events and members settle.
+    pub(crate) async fn root_activity(
+        runtime: &CallContext<'_>,
+        lead: SessionId,
+    ) -> Result<String, CallError> {
+        let reply = call(
+            runtime,
+            lead,
+            HttpMethod::Post,
             "/members/root-activity".into(),
             Value::Null,
         )
         .await?;
-        let id = reply
+        reply
             .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(|| HostError::Internal("root-activity reply without `id`".into()))?
-            .to_owned();
-        Ok(RootActivity {
-            runtime: Arc::clone(runtime),
-            lead,
-            id: Some(id),
-            spawner: tokio::runtime::Handle::current(),
-        })
+            .map(str::to_owned)
+            .ok_or_else(|| error(STATUS_INTERNAL, "root-activity reply without `id`"))
     }
 
     /// `POST /members/spawn`: a parked member under the lead.
     pub(crate) async fn spawn(
-        runtime: &dyn HostRuntime,
+        runtime: &CallContext<'_>,
         request: MemberSpawn,
-    ) -> Result<Member, HostError> {
+    ) -> Result<Member, CallError> {
         let body = json!({
             "caller": request.caller,
             "agent": request.agent,
@@ -1330,7 +1313,7 @@ pub(crate) mod members {
             call(
                 runtime,
                 request.parent,
-                ApiMethod::Post,
+                HttpMethod::Post,
                 "/members/spawn".into(),
                 body,
             )
@@ -1341,10 +1324,10 @@ pub(crate) mod members {
     /// `POST /members/{member}/activate`: run one episode and wait for its
     /// result; a cancel ends the member.
     pub(crate) async fn activate(
-        runtime: &dyn HostRuntime,
+        runtime: &CallContext<'_>,
         request: MemberActivation,
         cancel: CancellationToken,
-    ) -> Result<ActivationOutcome, HostError> {
+    ) -> Result<ActivationOutcome, CallError> {
         let cancelled = || ActivationOutcome {
             status: ActivationStatus::Cancelled,
             output_text: String::new(),
@@ -1365,20 +1348,20 @@ pub(crate) mod members {
                 end(runtime, request.parent, &request.member).await?;
                 Ok(cancelled())
             }
-            reply = call(runtime, request.parent, ApiMethod::Post, path, body) => decode(reply?),
+            reply = call(runtime, request.parent, HttpMethod::Post, path, body) => decode(reply?),
         }
     }
 
     /// `DELETE /members/{member}`: end a member and its descendants.
     pub(crate) async fn end(
-        runtime: &dyn HostRuntime,
+        runtime: &CallContext<'_>,
         lead: SessionId,
         member: &Member,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), CallError> {
         call(
             runtime,
             lead,
-            ApiMethod::Delete,
+            HttpMethod::Delete,
             format!("/members/{}", member.session),
             Value::Null,
         )
@@ -1389,14 +1372,14 @@ pub(crate) mod members {
     /// `POST /members/{member}/release`: a finished run no longer needs the
     /// parked member, so a headless lead does not wait on it.
     pub(crate) async fn release(
-        runtime: &dyn HostRuntime,
+        runtime: &CallContext<'_>,
         lead: SessionId,
         member: &Member,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), CallError> {
         call(
             runtime,
             lead,
-            ApiMethod::Post,
+            HttpMethod::Post,
             format!("/members/{}/release", member.session),
             Value::Null,
         )

@@ -67,6 +67,9 @@ jobs:
             -p hya-hashline -p hya-coding-extras -p hya-coding-extras-core \
             -p hya-network -p hya-plan -p hya-workspace-files -p hya-direct-shell \
             -p hya-mini-agents-example -p hya-cli-driver-example \
+            -p hya-goal -p hya-loop -p hya-session-title -p hya-compaction \
+            -p hya-agent-channels -p hya-agent-channels-core \
+            -p hya-workflow -p hya-workflow-core -p hya-bundle-iteration-driver \
             -p hya-bundle-file-diff -p hya-bundle-native-v3 \
             --features hya-bundle-native-v3/test-support
           python3 scripts/package.py "$xtask" portable dist
@@ -74,6 +77,7 @@ jobs:
           cargo build --manifest-path .abi-sdk-v3/Cargo.toml -p hya-bundle-sdk --example native_v3
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist
+          python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
   javascript:
     needs: pin
     runs-on: ubuntu-22.04

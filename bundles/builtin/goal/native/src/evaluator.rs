@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{Message, MessageId, ModelRef, Part, PartId, SessionId};
-use hya_runtime_abi::{HostError, HostRuntime, ModelCallRequest};
+use hya_bundle_native_v3::session::{complete_prompt, invoke_hook};
+use hya_bundle_sdk::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -63,29 +63,29 @@ pub trait GoalEvaluator: Send + Sync {
     /// Return whether the goal is met.
     ///
     /// # Errors
-    /// Propagates host/provider failures or [`HostError::Cancelled`].
+    /// Propagates host/provider failures or cancellation.
     async fn evaluate(
         &self,
         condition: &str,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<Verdict, HostError>;
+    ) -> Result<Verdict, CallError>;
 }
 
 /// Production evaluator: a separate tool-free model call routed through
 /// [`HostRuntime::model_caller`] that judges the transcript and returns strict
 /// `{ "met": bool, "reason": str }`. Malformed output degrades to not-met.
-pub struct ModelGoalEvaluator {
-    runtime: Arc<dyn HostRuntime>,
+pub struct ModelGoalEvaluator<'a> {
+    runtime: &'a CallContext<'a>,
     model: Option<ModelRef>,
     system_prompt: String,
 }
 
-impl ModelGoalEvaluator {
+impl<'a> ModelGoalEvaluator<'a> {
     /// Build an evaluator that routes to `model` (or the host default when `None`)
     /// through `runtime.model_caller()`.
     #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>, model: Option<ModelRef>) -> Self {
+    pub fn new(runtime: &'a CallContext<'a>, model: Option<ModelRef>) -> Self {
         Self {
             runtime,
             model,
@@ -121,44 +121,27 @@ struct VerdictJson {
 }
 
 #[async_trait]
-impl GoalEvaluator for ModelGoalEvaluator {
+impl GoalEvaluator for ModelGoalEvaluator<'_> {
     async fn evaluate(
         &self,
         condition: &str,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<Verdict, HostError> {
+    ) -> Result<Verdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
+            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
         let prompt = format!(
             "## CONDITION\n{condition}\n\n## TRANSCRIPT\n{transcript}\n\nReply with ONLY \
              a JSON object: {{\"met\": true|false, \"reason\": \"...\"}}. Judge only from the \
              transcript; if you cannot see evidence the work was done, answer met=false."
         );
-        let request = ModelCallRequest {
-            model: self.model.clone(),
-            system: Some(self.system_prompt.clone()),
-            messages: vec![Message::User {
-                id: MessageId::new(),
-                parts: vec![Part::Text {
-                    id: PartId::new(),
-                    text: prompt,
-                }],
-            }],
-            tools: Vec::new(),
-            temperature: Some(0.0),
-            max_tokens: Some(256),
-            reasoning_effort: None,
-            json_schema: None,
-            purpose: None,
-        };
         let response = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            reply = self.runtime.model_caller().complete(request, cancel.clone()) => reply?,
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            reply = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 256, UsagePurpose::Unspecified) => reply?,
         };
-        match serde_json::from_str::<VerdictJson>(response.text.trim()) {
+        match serde_json::from_str::<VerdictJson>(response.0.trim()) {
             Ok(v) => Ok(Verdict {
                 met: v.met,
                 reason: v.reason,
@@ -178,16 +161,16 @@ impl GoalEvaluator for ModelGoalEvaluator {
 /// failing provider chain degrades to a fallback evaluator (when configured) or
 /// a not-met [`Verdict`], so a broken evaluator consumes an iteration of the cap
 /// instead of aborting or looping forever.
-pub struct PluginGoalEvaluator {
-    runtime: Arc<dyn HostRuntime>,
+pub struct PluginGoalEvaluator<'a> {
+    runtime: &'a CallContext<'a>,
     session: Option<SessionId>,
-    fallback: Option<Arc<dyn GoalEvaluator>>,
+    fallback: Option<Arc<dyn GoalEvaluator + 'a>>,
 }
 
-impl PluginGoalEvaluator {
+impl<'a> PluginGoalEvaluator<'a> {
     /// Build an evaluator that dispatches `goal.evaluate` hooks through `runtime`.
     #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>, session: Option<SessionId>) -> Self {
+    pub fn new(runtime: &'a CallContext<'a>, session: Option<SessionId>) -> Self {
         Self {
             runtime,
             session,
@@ -198,27 +181,27 @@ impl PluginGoalEvaluator {
     /// Fall back to another [`GoalEvaluator`] (typically [`ModelGoalEvaluator`])
     /// when the hook provider fails, is absent, or returns a malformed verdict.
     #[must_use]
-    pub fn with_fallback(mut self, fallback: Arc<dyn GoalEvaluator>) -> Self {
+    pub fn with_fallback(mut self, fallback: Arc<dyn GoalEvaluator + 'a>) -> Self {
         self.fallback = Some(fallback);
         self
     }
 }
 
 #[async_trait]
-impl GoalEvaluator for PluginGoalEvaluator {
+impl GoalEvaluator for PluginGoalEvaluator<'_> {
     async fn evaluate(
         &self,
         condition: &str,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<Verdict, HostError> {
+    ) -> Result<Verdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
+            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
         let hook_result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            res = self.runtime.extension_registry().invoke_hook(
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            res = invoke_hook(self.runtime,
                 self.session,
                 EVALUATE_HOOK,
                 serde_json::json!(EvaluateHookInput { condition, transcript }),
@@ -236,7 +219,9 @@ impl GoalEvaluator for PluginGoalEvaluator {
                     reason: MALFORMED_VERDICT_REASON.to_string(),
                 }),
             },
-            Err(HostError::Cancelled) => Err(HostError::Cancelled),
+            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
+                Err(hya_bundle_sdk::status::STATUS_CANCELLED.into())
+            }
             Err(error) => {
                 tracing::warn!(
                     %error,

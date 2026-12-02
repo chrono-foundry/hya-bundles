@@ -7,7 +7,7 @@ pub use hya_bundle_iteration_driver::{
     DEFAULT_MAX_WALL_CLOCK_SECS, GateOutcome, IterationExecutor, IterationGate, SafetyCaps,
     render_transcript, skill_prompt_body, wrap_up_directive,
 };
-use hya_runtime_abi::HostError;
+use hya_bundle_sdk::CallError;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -194,13 +194,13 @@ pub trait LoopVerifier: Send + Sync {
     /// Produce a structured verdict for the current transcript.
     ///
     /// # Errors
-    /// Propagates host/runtime failures or [`HostError::Cancelled`].
+    /// Propagates host/runtime failures or cancellation.
     async fn grade(
         &self,
         target: &str,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<VerifierVerdict, HostError>;
+    ) -> Result<VerifierVerdict, CallError>;
 }
 
 /// Planner output for the next worker directive.
@@ -228,7 +228,7 @@ pub trait LoopPlanner: Send + Sync {
     /// Plan the next directive.
     ///
     /// # Errors
-    /// Propagates host/runtime failures or [`HostError::Cancelled`].
+    /// Propagates host/runtime failures or cancellation.
     async fn plan_next(
         &self,
         target: &str,
@@ -236,7 +236,7 @@ pub trait LoopPlanner: Send + Sync {
         last: &VerifierVerdict,
         planner_notes: &str,
         cancel: &CancellationToken,
-    ) -> Result<PlannerOutput, HostError>;
+    ) -> Result<PlannerOutput, CallError>;
 }
 
 /// Consulted after each iteration (after any deterministic predicate, before
@@ -291,14 +291,17 @@ pub fn clamp_budget(requested: u32) -> u32 {
 /// `1..=HARD_MAX_ITERATIONS`.
 ///
 /// # Errors
-/// Returns [`HostError::InvalidInput`] if `config.budget` is `0` or exceeds
+/// Returns [`CallError`] if `config.budget` is `0` or exceeds
 /// [`HARD_MAX_ITERATIONS`].
-pub fn validate_budget(config: &LoopConfig) -> Result<(), HostError> {
+pub fn validate_budget(config: &LoopConfig) -> Result<(), CallError> {
     if config.budget == 0 || config.budget > HARD_MAX_ITERATIONS {
-        return Err(HostError::InvalidInput(format!(
-            "loop budget must be 1..={HARD_MAX_ITERATIONS}, got {}",
-            config.budget
-        )));
+        return Err(hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            format!(
+                "loop budget must be 1..={HARD_MAX_ITERATIONS}, got {}",
+                config.budget
+            ),
+        ));
     }
     Ok(())
 }

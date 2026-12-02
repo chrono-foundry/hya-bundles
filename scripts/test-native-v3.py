@@ -31,13 +31,13 @@ MIGRATED = [
 READ_COUNT = 2560
 
 
-def request(url, body=None):
+def request(url, body=None, method=None):
     args = {} if body is None else {
         "data": json.dumps(body).encode(),
         "headers": {"Content-Type": "application/json"},
     }
     try:
-        with urlopen(Request(url, **args), timeout=330) as response:
+        with urlopen(Request(url, method=method, **args), timeout=330) as response:
             return json.load(response)
     except HTTPError as error:
         raise AssertionError(f"{url}: HTTP {error.code} {error.read().decode()}") from error
@@ -57,7 +57,7 @@ def tool_frames(calls, prefix="call"):
 
 
 @contextmanager
-def model_server(script):
+def model_server(script, responses=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -81,15 +81,20 @@ def model_server(script):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             try:
-                frames = list(script(body))
+                result = responses(self.path, body) if responses and self.path.startswith("/v1/responses") else script(body)
+                if isinstance(result, dict):
+                    data = json.dumps(result).encode()
+                    media = "application/json"
+                else:
+                    data = "".join(f"data: {json.dumps(frame)}\n\n" for frame in result)
+                    data = (data + "data: [DONE]\n\n").encode()
+                    media = "text/event-stream"
             except BaseException as error:
                 self.server.errors.append(error)
                 self.send_error(400, "model script assertion failed")
                 return
-            data = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
-            data = (data + "data: [DONE]\n\n").encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", media)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -381,11 +386,236 @@ def test(hya, dist, count):
                 assert not errors
                 print("Disabling the network bundle removes its tools.", flush=True)
 
+STATEFUL = ["hya/goal", "hya/loop", "hya/workflow", "hya/compaction",
+            "hya/session-title", "hya/agent-channels"]
+
+
+def test_stateful(hya, dist):
+    inventory = [
+        row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
+    ]
+    archives = {row["id"]: dist / row["filename"] for row in inventory}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 12}
+    assert all(row["version"] == "0.2.0" for row in inventory if row["id"] in STATEFUL)
+
+    with tempfile.TemporaryDirectory(prefix="hya-stateful-v3-") as scratch:
+        root = Path(scratch)
+        workdir = root / "project"
+        workdir.mkdir()
+        cfg = root / "config" / "hya"
+        cfg.mkdir(parents=True)
+        (root / "home").mkdir()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("HYA_")}
+        env.update(
+            HOME=str(root / "home"),
+            XDG_CONFIG_HOME=str(cfg.parent),
+            XDG_DATA_HOME=str(root / "data"),
+            XDG_STATE_HOME=str(root / "state"),
+            XDG_CACHE_HOME=str(root / "cache"),
+            HYA_DISABLE_LOCAL_DISCOVERY="1",
+            HYA_DISABLE_MODELS_FETCH="1",
+            HYA_COMPACTION_KEEP_RECENT="0",
+        )
+
+        def cli(*args):
+            proc = subprocess.run([hya, *args], cwd=workdir, env=env, text=True,
+                                  capture_output=True, timeout=90)
+            assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+            return proc.stdout
+
+        (cfg / "permissions.toml").write_text(
+            f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(workdir))}]\ntrust = "all"\n'
+        )
+        for bundle in [*STATEFUL, "hya/provider-openai", "hya/core-agents", "hya/hashline", "hya/multi-agent"]:
+            output = cli("bundle", "install", "-y", str(archives[bundle]))
+            assert f"installed {bundle} " in output, output
+
+        (cfg / "config.toml").write_text(
+            'schema_version = 3\ndefault_model = "fake/model"\n[tools.code]\nmode = "normal"\n'
+        )
+        workflows = workdir / ".hya" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "stateful-check.hya.md").write_text(
+            "---\nkind: Workflow\nname: stateful-check\ndescription: Run one worker.\nnodes:\n"
+            "  check:\n    agent: hya-task\n    directive: Workflow worker marker\n"
+            "---\nflowchart TD\n  check\n"
+        )
+        mail_footer = "--- [NEW MAIL · answer or acknowledge via dm] --- [mail from scout] keep this result"
+        lines = [f"{i:04d}: alpha beta gamma delta {i * 28377}\n" for i in range(2000)]
+        lines[499] = mail_footer + "\n"
+        (workdir / "large.txt").write_text("".join(lines))
+        rounds = Counter()
+        revived = {}
+        compact_item = {"role": "system", "content": "native compacted context"}
+
+        def responses(path, body):
+            assert body["input"], body
+            seen_marker = compact_item in body["input"]
+            if path == "/v1/responses/compact":
+                rounds["native compact"] += 1
+                assert "native compaction test prompt" in json.dumps(body["input"])
+                return {"output": [compact_item]}
+            assert path == "/v1/responses", path
+            rounds["native replay"] += int(seen_marker)
+            return [
+                {"type": "response.output_text.delta", "delta": "Native route turn complete"},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            ]
+
+        def script(body):
+            messages = body["messages"]
+            joined = json.dumps(messages)
+            def done(text):
+                return [chunk({"role": "assistant", "content": text}, "stop")]
+
+            if "## CONDITION" in joined:
+                rounds["judge"] += 1
+                assert "goal worker complete" in joined, joined
+                return done('{"met":true,"reason":"goal evidence"}')
+            if "## TRANSCRIPT" in joined and "loop worker" in joined:
+                rounds["loop judge"] += 1
+                return done('{"score":100,"satisfied":true,"evidence_quality":"verified","critical_gaps":[],"iteration_summary":"loop","reason":"loop evidence"}')
+            prompts = [message.get("content", "") for message in messages if message["role"] == "user"]
+            if not body.get("tools"):
+                if "title test prompt" in prompts:
+                    rounds["title"] += 1
+                    return done("Stateful title")
+                return done("Interactive session")
+            if "compaction test prompt" in prompts:
+                rounds["compaction"] += 1
+                if rounds["compaction"] == 1:
+                    return tool_frames([("read", {"path": "large.txt", "offset": 1 + n * 500, "limit": 500}) for n in range(4)])
+                overrides = [message["content"] for message in messages if message["role"] == "tool"]
+                rounds["overrides"] += int(any("[tool output moved to artifact://" in str(output) and mail_footer in str(output)
+                                                for output in overrides))
+                return done("spill handled")
+            if "send to the archived child" in prompts and not any(message["role"] == "tool" for message in messages):
+                return tool_frames([("send", {"channel": revived["handle"], "body": "wake from the v3 mailbox"})])
+            if "wake from the v3 mailbox" in joined:
+                rounds["revived mail"] += 1
+                return done("Archived member received mail")
+            if "goal test prompt" in prompts:
+                rounds["goal worker"] += 1
+                return done("goal worker complete")
+            if any(isinstance(prompt, str) and "loop test target" in prompt for prompt in prompts):
+                rounds["loop worker"] += 1
+                return done("loop worker complete")
+            if "Workflow worker marker" in joined:
+                rounds["workflow"] += 1
+                if not any(message["role"] == "tool" for message in messages):
+                    return tool_frames([("send", {"channel": "^parent", "body": "mail from workflow worker"})])
+                return done("Workflow worker complete")
+            return done("interactive turn complete")
+
+        with model_server(script, responses) as (model, errors):
+            (cfg / "models.toml").write_text(
+                'schema_version = 1\n[providers.fake]\nkind = "openai-compatible"\n'
+                f'base_url = "{model}/v1"\napi_key = "local-test-key"\n'
+                '[[providers.fake.models]]\nid = "model"\nlimit = { context = 12000, output = 1024 }\n'
+                '[providers.responses]\nkind = "openai-response"\n'
+                f'base_url = "{model}/v1"\napi_key = "local-test-key"\n'
+                '[[providers.responses.models]]\nid = "model"\nlimit = { context = 12000, output = 1024 }\n'
+            )
+            (root / "data" / "hya" / "auth.json").write_text(
+                json.dumps({key: {"type": "api", "token": "local-test-key"} for key in ("fake", "responses")})
+            )
+
+            output = cli("--bundles", "full", "--yolo", "goal", "goal test prompt")
+            assert "Achieved" in output and "goal evidence" in output, output
+            assert rounds["goal worker"] == rounds["judge"] == 1, rounds
+            print("Goal driver reached a verified result through hya goal.", flush=True)
+
+            output = cli("--bundles", "full", "--yolo", "loop", "--target", "loop test target", "--until", "true")
+            assert "Achieved" in output and rounds["loop worker"] == 1, (output, rounds)
+            print("Loop driver ran a child session and reached its deterministic condition.", flush=True)
+
+            output = cli("--bundles", "full", "--yolo", "workflow", "run", "stateful-check")
+            assert "completed" in output and rounds["workflow"] == 2, (output, rounds)
+            print("Workflow CLI completed a v2 multi-agent member with v3 mail delivery.", flush=True)
+
+            with host_server(hya, env, workdir, root / "server.log") as base:
+                project = request(f"{base}/v2/projects", {"name": "Stateful acceptance", "roots": [str(workdir)]})["id"]
+
+                def session(model="fake/model"):
+                    body = {"agent": "hya-main", "model": model, "workdir": str(workdir), "projectId": project}
+                    return request(f"{base}/v2/sessions", body)["session"]["id"]
+
+                def turn(sid, prompt):
+                    started = request(f"{base}/v2/sessions/{sid}/turns", {"prompt": {"text": prompt}})["turn"]
+                    reply = request(f"{base}/v2/sessions/{sid}/turns/{started['id']}/wait", {"timeoutMs": "30000"})
+                    assert reply["state"] == "TURN_STATE_FINISHED", reply
+
+                def events(sid):
+                    reply = request(f"{base}/v2/sessions/{sid}/events?includeRaw=true")
+                    return [json.loads(line)["event"] for line in reply["rawEnvelopes"]]
+
+                def bundle_api(sid, bundle, path, body=None, method=None):
+                    return request(f"{base}/v2/sessions/{sid}/bundles/{quote(bundle, safe='')}{path}", body, method)
+
+                titled = session()
+                turn(titled, "title test prompt")
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    info = request(f"{base}/v2/sessions/{titled}")
+                    if info.get("title") == "Stateful title":
+                        break
+                    time.sleep(0.05)
+                assert info.get("title") == "Stateful title", (info, rounds)
+                assert rounds["title"] == 1, rounds
+                print("Session-title observed, titled, and persisted an interactive root turn.", flush=True)
+
+                compacted = session()
+                turn(compacted, "compaction test prompt")
+                log = events(compacted)
+                eviction = next((row for row in log if row.get("kind") == "context_evicted"), None)
+                assert eviction, (rounds, [(row.get("kind", row["type"])) for row in log])
+                notice = next(part["notice"] for part in eviction["payload"]["parts"]
+                              if mail_footer in part["notice"])
+                artifact = re.search(r"artifact://([^ ]+)", notice)[1]
+                assert mail_footer in (workdir / ".hya" / "tool-output" / artifact).read_text(), artifact
+                assert rounds["overrides"] == 1, (notice, rounds)
+                assert any(row.get("kind") == "context_status" for row in log), log
+                print("Compaction spilled the output and preserved its mail footer in the next model request.", flush=True)
+
+                native = session("responses/model")
+                turn(native, "native compaction test prompt\n" + "alpha beta gamma delta " * 4000)
+                assert rounds["native compact"] == rounds["native replay"] == 1, rounds
+                assert any(row["type"] == "context_compacted" and row["strategy"] == "native"
+                           for row in events(native)), events(native)
+                print("Compaction called the active route's native compact endpoint and replayed the result.", flush=True)
+
+                root_session = session()
+                supervisor = "hya/multi-agent"
+                activity = bundle_api(root_session, supervisor, "/members/root-activity", {})["id"]
+                revived.update(bundle_api(root_session, supervisor, "/members/spawn", {"agent": "hya-task", "label": "revival"}))
+                child, handle = revived["session"], revived["handle"]
+                bundle_api(root_session, supervisor, f"/members/{child}/activate", {"directive": "Revival setup"})
+                assert bundle_api(child, supervisor, "/archive", {})["handle"] == handle
+                turn(root_session, "send to the archived child")
+                roster = bundle_api(root_session, supervisor, "/members")
+                assert handle in {row["handle"] for row in roster["roster"]}, roster
+                assert handle not in {row["handle"] for row in roster["archived"]}, roster
+                log = events(root_session)
+                restart = next(i for i, row in enumerate(log) if row.get("kind") == "agent_restarted")
+                mail = [i for i, row in enumerate(log) if row.get("kind") == "mail_sent"
+                        and row["payload"]["body"] == "wake from the v3 mailbox"]
+                assert len(mail) == 1 and restart < mail[0], log
+                inbox = bundle_api(child, "hya/agent-channels", "/inbox")
+                assert inbox["handle"] == handle and inbox["total"] == 2, inbox
+                bundle_api(root_session, supervisor, f"/members/root-activity/{activity}", method="DELETE")
+                print("V3 mail revived a v2 member and the v2 transaction committed the v3 prepared mail.", flush=True)
+
+            assert not errors
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hya", type=Path)
     parser.add_argument("dist", type=Path)
     parser.add_argument("--reads", type=int, default=READ_COUNT)
+    parser.add_argument("--stateful", action="store_true")
     args = parser.parse_args()
-    test(str(args.hya.resolve()), args.dist.resolve(), args.reads)
+    if args.stateful:
+        test_stateful(str(args.hya.resolve()), args.dist.resolve())
+    else:
+        test(str(args.hya.resolve()), args.dist.resolve(), args.reads)

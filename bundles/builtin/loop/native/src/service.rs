@@ -1,14 +1,13 @@
-//! Managed [`hya_runtime_abi::NativeService`] tracking `hya/loop` driver
+//! Managed ABI v3 service tracking `hya/loop` driver
 //! lifecycle and run statistics.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use async_trait::async_trait;
-use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+use hya_bundle_sdk::dispatch::bundle::service;
+use hya_bundle_sdk::wire::{self as w, bundle as b};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::json;
-
-use crate::types::LOOP_SERVICE_ID;
 
 /// Lifecycle and health service for `hya/loop`.
 #[derive(Default)]
@@ -58,33 +57,41 @@ impl LoopService {
     }
 }
 
-#[async_trait]
-impl NativeService for LoopService {
-    fn id(&self) -> &str {
-        LOOP_SERVICE_ID
-    }
-
-    async fn start(&self, _runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+impl service::Handler<CallContext<'_>, AttachmentData> for LoopService {
+    async fn start(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
         self.running.store(true, Ordering::Release);
-        Ok(())
+        Ok(Packet::default())
     }
 
-    async fn stop(&self) -> Result<(), HostError> {
+    async fn stop(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::StopRequest, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
         self.running.store(false, Ordering::Release);
-        Ok(())
+        Ok(Packet::default())
     }
 
-    async fn health(&self) -> ServiceHealth {
-        let running = self.running.load(Ordering::Acquire);
-        let mut health = if running {
-            ServiceHealth::healthy("ready")
-        } else {
-            ServiceHealth::unhealthy("stopped")
-        };
-        health.details = Some(json!({
-            "active_runs": self.active_runs(),
-            "completed_runs": self.completed_runs(),
-        }));
-        health
+    async fn health(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<b::HealthResponse, AttachmentData>, CallError> {
+        let healthy = self.running.load(Ordering::Acquire);
+        let reply = Packet::new(b::HealthResponse {
+            healthy,
+            status: if healthy { "ready" } else { "stopped" }.into(),
+            details: None,
+        });
+        let mut reply = reply;
+        reply.message.details = Some(hya_bundle_sdk::conversion::json(
+            &mut reply,
+            &json!({ "active_runs": self.active_runs(), "completed_runs": self.completed_runs() }),
+        )?);
+        Ok(reply)
     }
 }

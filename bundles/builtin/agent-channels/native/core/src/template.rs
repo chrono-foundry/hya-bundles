@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use hya_bundle::Bundle;
+use hya_bundle_sdk::bundle::Bundle;
 use serde::{Deserialize, Serialize};
 
 /// Runtime channel topology represented by a declarative template.
