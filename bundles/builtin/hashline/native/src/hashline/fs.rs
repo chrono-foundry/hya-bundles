@@ -12,7 +12,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_tool::path::{absolutize, normalize};
+use hya_bundle_native_v3::path::{absolutize, normalize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";

@@ -1,103 +1,113 @@
-//! `hya/direct-shell`: the `!` command, over Lockstep Native ABI v2.
-//!
-//! A `/v2` shell turn reaches `command.execute.before` as the command
-//! [`SHELL_COMMAND`] whose text is the user's command line. [`DirectShellHook`]
-//! claims it declaratively with [`NativeCommandBeforeOutcome::ExecuteUserTool`],
-//! instructing the host engine to run the text as the user's own `bash` call
-//! bound strictly to that inbound `/v2` shell request. Without this bundle the
-//! host has no runner for `!` and refuses shell turns.
+//! Claims inbound `!` commands as user-owned Bash calls. The host executes
+//! these calls and owns their background-job supervision and shutdown drain.
 
-use std::sync::Arc;
+use hya_bundle_sdk::conversion::json as attach_json;
+use hya_bundle_sdk::dispatch::bundle::hook;
+use hya_bundle_sdk::serde_json::json;
+use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs};
+use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
-use async_trait::async_trait;
-use hya_runtime_abi::{
-    HookPoint, HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeHook,
-    SHELL_COMMAND,
-};
-use serde_json::json;
+struct DirectShell;
 
-/// Claims [`SHELL_COMMAND`] declaratively as a user `bash` tool call.
-#[derive(Debug, Default)]
-pub struct DirectShellHook;
-
-impl DirectShellHook {
-    /// Create a direct-shell command hook.
-    #[must_use]
-    pub const fn new() -> Self {
+impl BundleAuthor for DirectShell {
+    fn new() -> Self {
         Self
     }
-}
 
-#[async_trait]
-impl NativeHook for DirectShellHook {
-    fn id(&self) -> &str {
-        "direct-shell"
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::CommandExecuteBefore]
-    }
-
-    async fn command_execute_before(
-        &self,
-        input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        Ok(claim(input))
-    }
-}
-
-/// Claim `input` as a declarative `bash` call when `input.command` is `!`;
-/// pass any other command through unchanged.
-fn claim(input: NativeCommandBeforeInput) -> NativeCommandBeforeOutcome {
-    if input.command != SHELL_COMMAND {
-        return NativeCommandBeforeOutcome::Continue { text: input.text };
-    }
-    NativeCommandBeforeOutcome::ExecuteUserTool {
-        tool: "bash".into(),
-        input: json!({ "command": input.text }),
-    }
-}
-
-hya_runtime_abi::export_native_bundle_v2!(|out| {
-    out.hooks.push(Arc::new(DirectShellHook::new()));
-});
-
-#[cfg(test)]
-mod tests {
-    use hya_proto::SessionId;
-
-    use super::*;
-
-    fn input(session: SessionId, command: &str, text: &str) -> NativeCommandBeforeInput {
-        NativeCommandBeforeInput {
-            session,
-            command: command.into(),
-            arguments: "unused".into(),
-            text: text.into(),
+    fn describe(&self) -> hs::DescribeResponse {
+        hs::DescribeResponse {
+            concurrency: hs::Concurrency::Concurrent as i32,
+            registrations: vec![hs::Registration {
+                handle: 1,
+                interface_id: hook::ID,
+                descriptor: Some(hs::registration::Descriptor::Hook(b::HookRegistration {
+                    interests: vec![b::HookInterest {
+                        point: b::HookPoint::CommandExecuteBefore as i32,
+                        mode: b::HookMode::Intercept as i32,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
         }
     }
 
-    #[test]
-    fn claims_bang_declaratively_as_bash_and_passes_other_commands() {
-        let session = SessionId::new();
+    fn route(router: &mut Router<Self>) {
+        hya_bundle_sdk::register_interface!(router, hook);
+    }
+}
 
-        let review = claim(input(session, "review", "Review the diff"));
-        assert_eq!(
-            review,
-            NativeCommandBeforeOutcome::Continue {
-                text: "Review the diff".into()
-            }
-        );
+impl hook::Handler<CallContext<'_>, AttachmentData> for DirectShell {
+    async fn intercept(
+        &self,
+        _: &CallContext<'_>,
+        request: Packet<b::InterceptRequest, AttachmentData>,
+    ) -> Result<Packet<b::InterceptResponse, AttachmentData>, CallError> {
+        let mut reply = Packet::default();
+        if let Some(b::intercept_request::Input::Command(input)) = request.message.input
+            && input.command == "!"
+        {
+            let arguments = attach_json(&mut reply, &json!({"command": input.text}))?;
+            reply.message = b::InterceptResponse {
+                outcome: Some(b::intercept_response::Outcome::Command(b::CommandOutcome {
+                    decision: Some(b::command_outcome::Decision::ExecuteUserTool(
+                        w::ToolInvocation {
+                            tool: "bash".into(),
+                            arguments: Some(arguments),
+                            ..Default::default()
+                        },
+                    )),
+                })),
+                ..Default::default()
+            };
+        }
+        Ok(reply)
+    }
+}
 
-        // The text, possibly rewritten by an earlier hook, is returned as the
-        // declarative `bash` input for the host to execute under user approval.
-        let shell = claim(input(session, SHELL_COMMAND, "git status"));
-        assert_eq!(
-            shell,
-            NativeCommandBeforeOutcome::ExecuteUserTool {
-                tool: "bash".into(),
-                input: json!({ "command": "git status" }),
+hya_bundle_sdk::export_native_bundle_v3!(DirectShell, id = "hya/direct-shell", version = "0.2.0");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hook::Handler;
+    use hya_bundle_sdk::conversion::decode_body;
+    use hya_bundle_sdk::test_host::TestHost;
+
+    #[tokio::test]
+    async fn only_bang_claims_a_bash_call() -> Result<(), CallError> {
+        let host = TestHost::new("hya/direct-shell");
+        for command in ["review", "!"] {
+            let reply = DirectShell
+                .intercept(
+                    &host.context(),
+                    Packet::new(b::InterceptRequest {
+                        input: Some(b::intercept_request::Input::Command(b::CommandInput {
+                            command: command.into(),
+                            text: "git status".into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+            if command == "!" {
+                let Some(b::intercept_response::Outcome::Command(b::CommandOutcome {
+                    decision: Some(b::command_outcome::Decision::ExecuteUserTool(call)),
+                })) = &reply.message.outcome
+                else {
+                    panic!("expected a user tool call");
+                };
+                assert_eq!(call.tool, "bash");
+                assert_eq!(
+                    decode_body(&reply, &call.arguments)?,
+                    Some(json!({"command": "git status"}))
+                );
+            } else {
+                assert!(reply.message.outcome.is_none());
             }
-        );
+        }
+        Ok(())
     }
 }

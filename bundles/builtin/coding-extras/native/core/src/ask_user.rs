@@ -1,16 +1,17 @@
 //! Merged `ask_user` tool: batch structured questions over the
-//! [`crate::interaction::InteractionPlane`], with structured per-question
+//! the native host's interaction plane, with structured per-question
 //! answers and explicit cancellation. The legacy `question` spelling stays
 //! dispatchable as a hidden registry alias (same batch input shape).
 
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_tool::tool::obj_schema;
+use hya_bundle_native_v3::obj_schema;
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use hya_tool::{QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt};
-use hya_tool::{Tool, ToolCtx, ToolError};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::{apply_effect, effect_request};
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::wire::host::{self as h, question_answer::Answer as QuestionAnswer};
 
 pub(crate) struct AskUserTool;
 
@@ -42,13 +43,8 @@ struct QuestionOptionInput {
     description: String,
 }
 
-#[async_trait]
-impl Tool for AskUserTool {
-    fn name(&self) -> &str {
-        "ask_user"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl AskUserTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "ask_user",
             "Ask the user one or more questions and wait for their answers. Each question needs a short header; give options with label+description for a choice (multiple for multi-select, allow_custom to permit write-ins), or omit options for free text.",
@@ -84,7 +80,11 @@ impl Tool for AskUserTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         let input: AskUserInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         let prompts = input
@@ -92,16 +92,28 @@ impl Tool for AskUserTool {
             .iter()
             .map(question_prompt)
             .collect::<Vec<_>>();
-        let raw_answers = ctx
-            .interaction
-            .ask_many(prompts)
-            .await
-            .map_err(|e| ToolError::Other(format!("ask_user unavailable: {e}")))?;
+        let reply = apply_effect(
+            ctx.host,
+            effect_request(h::tool_effect::Effect::Ask(h::AskQuestions {
+                questions: prompts,
+            })),
+        )
+        .await
+        .map_err(|err| {
+            if err.code == hya_bundle_sdk::status::STATUS_CANCELLED {
+                ToolError::Cancelled
+            } else {
+                ToolError::Other(format!("ask_user unavailable: {}", err.message))
+            }
+        })?;
+        let h::effect_completion::Outcome::Answers(raw_answers) = reply.message else {
+            return Err(ToolError::Other("host returned an invalid answer".into()));
+        };
         let answers = input
             .questions
             .iter()
-            .zip(raw_answers)
-            .map(|(question, answer)| answer_entry(question, answer))
+            .zip(raw_answers.answers)
+            .map(|(question, answer)| answer_entry(question, answer.answer))
             .collect::<Vec<_>>();
         if answers.iter().any(|answer| answer.cancelled) {
             return Err(ToolError::Cancelled);
@@ -151,26 +163,19 @@ struct AnswerEntry {
     cancelled: bool,
 }
 
-fn answer_entry(question: &QuestionInput, answer: QuestionAnswer) -> AnswerEntry {
+fn answer_entry(question: &QuestionInput, answer: Option<QuestionAnswer>) -> AnswerEntry {
     let labels = option_labels(question);
     let (answer, cancelled) = match answer {
-        QuestionAnswer::Selected(index) => (
-            labels
-                .get(index)
-                .cloned()
-                .map_or_else(Vec::new, |label| vec![label]),
-            false,
-        ),
-        QuestionAnswer::SelectedMany(indices) => (
-            indices
+        Some(QuestionAnswer::Selected(options)) => (
+            options
+                .indices
                 .into_iter()
-                .filter_map(|index| labels.get(index).cloned())
+                .filter_map(|index| labels.get(index as usize).cloned())
                 .collect(),
             false,
         ),
-        QuestionAnswer::FreeText(text) if text.is_empty() => (Vec::new(), true),
-        QuestionAnswer::FreeText(text) => (vec![text], false),
-        QuestionAnswer::Cancelled => (Vec::new(), true),
+        Some(QuestionAnswer::FreeText(text)) if !text.is_empty() => (vec![text], false),
+        _ => (Vec::new(), true),
     };
     AnswerEntry {
         question: question.question.clone(),
@@ -179,33 +184,22 @@ fn answer_entry(question: &QuestionInput, answer: QuestionAnswer) -> AnswerEntry
     }
 }
 
-fn question_prompt(question: &QuestionInput) -> QuestionPrompt {
-    let labels = option_labels(question);
-    let kind = if labels.is_empty() {
-        QuestionKind::FreeText {
-            default: question.default.clone(),
-        }
-    } else {
-        QuestionKind::Select {
-            options: labels.clone(),
-            allow_custom: question.allow_custom.unwrap_or(true),
-        }
-    };
-    let info = QuestionInfo {
+fn question_prompt(question: &QuestionInput) -> h::Question {
+    h::Question {
         question: question.question.clone(),
         header: question.header.clone(),
         options: question
             .options
             .iter()
-            .map(|option| QuestionOption {
+            .map(|option| h::QuestionOption {
                 label: option.label.clone(),
                 description: option.description.clone(),
             })
             .collect(),
         multiple: question.multiple,
-        custom: question.allow_custom,
-    };
-    QuestionPrompt::new(info, kind)
+        allow_custom: Some(question.allow_custom.unwrap_or(true)),
+        default_text: question.default.clone(),
+    }
 }
 
 fn option_labels(question: &QuestionInput) -> Vec<String> {
@@ -214,41 +208,4 @@ fn option_labels(question: &QuestionInput) -> Vec<String> {
         .iter()
         .map(|option| option.label.clone())
         .collect()
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use hya_proto::SessionId;
-    use hya_tool::{InteractionPlane, PermissionPlane, PermissionRules};
-    use std::path::PathBuf;
-    use tokio_util::sync::CancellationToken;
-    fn ctx_with(interaction: InteractionPlane, session: SessionId) -> ToolCtx {
-        let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
-        let mut ctx = ToolCtx::new(PathBuf::from("."), permission, CancellationToken::new());
-        ctx.interaction = interaction.for_session(session);
-        ctx.session = Some(session);
-        ctx
-    }
-    #[tokio::test]
-    async fn cancelled_question_is_an_error() {
-        let (interaction, mut rx) = InteractionPlane::new();
-        let ctx = ctx_with(interaction, SessionId::new());
-        let task = tokio::spawn(async move {
-            AskUserTool
-                .execute(
-                    &ctx,
-                    json!({"questions": [{"question":"Ship?", "header":"confirm", "options":[]}]}),
-                )
-                .await
-        });
-        rx.recv()
-            .await
-            .unwrap()
-            .reply
-            .send(QuestionAnswer::Cancelled)
-            .unwrap();
-        assert!(matches!(task.await.unwrap(), Err(ToolError::Cancelled)));
-    }
 }

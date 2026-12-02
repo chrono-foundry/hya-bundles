@@ -1,9 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::closed_obj_schema;
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -12,10 +11,9 @@ use crate::hashline::{
     DEFAULT_READ_LIMIT, HashlineRuntime, MAX_READ_BYTES, ReadOptions, ReadResult, ReadRuntimeError,
 };
 use crate::read_media::{ReadFileKind, attachment_value, classify_file};
-use hya_tool::handle::{HandleError, HandleRef, ResolvedHandle, SchemeRegistry};
-use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
-use hya_tool::{Action, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
+use hya_bundle_sdk::{Action, Resource, ToolError};
 
 /// Accepted Read arguments, including the hidden legacy path spelling.
 #[derive(Deserialize)]
@@ -56,13 +54,8 @@ impl ReadTool {
     }
 }
 
-#[async_trait]
-impl Tool for ReadTool {
-    fn name(&self) -> &str {
-        "read"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl ReadTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "read",
             concat!(
@@ -86,11 +79,12 @@ impl Tool for ReadTool {
             &["path"],
         )
     }
-    fn result_policy(&self) -> ToolResultPolicy {
-        ToolResultPolicy::Coding
-    }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         check_cancel(ctx)?;
         reject_null_fields(&input)?;
         let input: ReadInput =
@@ -104,36 +98,26 @@ impl Tool for ReadTool {
             ));
         }
 
-        // Delegate non-internal URI schemes generically through `HandleRouter`
-        // (`DynamicUriHandler` / `UriSchemaHandler`); internal schemes
-        // (`artifact://`, `skill://`, `local://`) flow through `resolve_read_target`
-        // so they receive full hashline formatting and paging.
-        if let Some((scheme, _)) = file_path.split_once("://")
-            && !SchemeRegistry::is_internal_scheme(scheme)
-        {
-            let resolved = ctx
-                .handles()
-                .resolve_uri(ctx.session, file_path)
-                .await
-                .map_err(crate::map_handle_error)?;
-            check_cancel(ctx)?;
-            ctx.permission
-                .assert(Action::Read, Resource::Path(file_path.to_string()))
-                .await?;
-            check_cancel(ctx)?;
-            return dynamic_handle_value(file_path, resolved, input.offset, input.limit);
+        if let Some((scheme, _)) = file_path.split_once("://") {
+            let body = crate::read_uri(ctx, file_path).await?;
+            return dynamic_handle_value(
+                file_path,
+                body,
+                input.offset,
+                input.limit,
+                matches!(scheme, "artifact" | "skill" | "local") && !input.raw,
+            );
         }
 
         let workdir = normalize(&absolutize(&ctx.workdir));
-        let path = resolve_read_target(ctx, &workdir, file_path)?;
+        let path = resolve_file(&workdir, file_path);
         check_cancel(ctx)?;
         let external_result = crate::assert_external_directory(ctx, &path, false).await;
         check_cancel(ctx)?;
         external_result?;
         check_cancel(ctx)?;
         let permission_result = ctx
-            .permission
-            .assert(Action::Read, Resource::Path(display_path(&path)))
+            .permission(Action::Read, Resource::Path(display_path(&path)))
             .await;
         check_cancel(ctx)?;
         permission_result?;
@@ -212,34 +196,6 @@ impl Tool for ReadTool {
         }
         Ok(file_value(&result, &workdir, input.raw, legacy_display))
     }
-}
-
-/// Resolve what a Read call should open: an internal handle, or a workspace path.
-///
-/// A handle resolves to the file holding its body, so the rest of Read —
-/// permission checks, line numbering, paging, truncation notices — runs
-/// unchanged over it. That is why this returns a path and not a body: an
-/// `artifact://` result is presented by exactly the code that presents a file,
-/// and so cannot drift away from it.
-///
-/// Anything without a `scheme://` prefix is a filesystem path and takes the
-/// original route untouched, which is every ordinary Read.
-fn resolve_read_target(
-    ctx: &ToolCtx,
-    workdir: &Path,
-    requested: &str,
-) -> Result<PathBuf, ToolError> {
-    let reference = match requested.parse::<HandleRef>() {
-        Ok(reference) => reference,
-        Err(HandleError::NotAHandle(_)) => return Ok(resolve_file(workdir, requested)),
-        Err(error) => return Err(ToolError::Input(error.to_string())),
-    };
-    ctx.handles()
-        .resolve_to_path(&reference)
-        .map_err(|error| match error {
-            HandleError::NotFound(handle) => ToolError::Other(format!("{handle} does not exist")),
-            other => ToolError::Input(other.to_string()),
-        })
 }
 
 /// Resolve canonical and legacy path spellings without trimming filenames.
@@ -347,7 +303,7 @@ struct FittedDirectory {
 ///
 /// # Returns
 /// `Ok(())` when the call is active, otherwise [`ToolError::Cancelled`].
-fn check_cancel(ctx: &ToolCtx) -> Result<(), ToolError> {
+fn check_cancel(ctx: &ToolContext<'_, '_>) -> Result<(), ToolError> {
     if ctx.cancel.is_cancelled() {
         Err(ToolError::Cancelled)
     } else {
@@ -1116,15 +1072,16 @@ fn directory_footer(shown: usize, total: usize, offset: usize, truncated: bool) 
 /// into a bounded coding envelope.
 fn dynamic_handle_value(
     uri: &str,
-    resolved: ResolvedHandle,
+    body: String,
     offset: Option<usize>,
     limit: Option<usize>,
+    anchored: bool,
 ) -> Result<Value, ToolError> {
-    let lines: Vec<&str> = if resolved.body.is_empty() {
+    let lines: Vec<&str> = if body.is_empty() {
         Vec::new()
     } else {
-        let mut split: Vec<&str> = resolved.body.split('\n').collect();
-        if resolved.body.ends_with('\n') {
+        let mut split: Vec<&str> = body.split('\n').collect();
+        if body.ends_with('\n') {
             split.pop();
         }
         split
@@ -1150,8 +1107,10 @@ fn dynamic_handle_value(
     };
     let truncated = line_end < total_lines;
     let next_offset = truncated.then(|| line_end.saturating_add(1));
-    let body = if offset.is_none() && limit.is_none() {
-        resolved.body
+    let body = if anchored {
+        crate::hashline::format_handle_lines(&lines, line_start, line_end)?
+    } else if offset.is_none() && limit.is_none() {
+        body
     } else {
         selected.join("\n")
     };

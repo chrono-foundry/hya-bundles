@@ -5,19 +5,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::formatter::{FormatterError, FormatterPlane, FormatterProvider, FormatterStatus};
+use crate::lsp_service::{LspError, LspOperation, LspPlane, LspProvider, LspRequest};
 use async_trait::async_trait;
-use hya_coding_extras_core::formatter::{
-    FormatterError, FormatterPlane, FormatterProvider, FormatterStatus,
-};
-use hya_coding_extras_core::lsp_service::{
-    LspError, LspOperation, LspPlane, LspProvider, LspRequest,
-};
-use hya_proto::SessionId;
-use hya_tool::{Action, ToolError};
+use hya_bundle_sdk::Action;
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::ToolError;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::common::{
+use super::common::{
     RecordingLsp, RewritingFormatter, TempDirGuard, allow, ctx_in_session, ctx_with, deny,
     error_diagnostics, tempdir,
 };
@@ -34,7 +31,7 @@ async fn apply_patch_add_update_move_delete_permission_and_missing_context() {
         .await
         .unwrap();
 
-    let tool = crate::coding_extras_registry().get("apply_patch").unwrap();
+    let tool = super::coding_extras_registry().get("apply_patch").unwrap();
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
     let patch = "*** Begin Patch\n\
 *** Add File: notes/todo.txt\n\
@@ -106,7 +103,7 @@ async fn apply_patch_accepts_a_second_root_and_rejects_outside_traversal_and_sym
     let _guards = [&one, &two, &outside].map(|dir| TempDirGuard::new(dir));
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, one.join("escape")).unwrap();
-    let tool = crate::coding_extras_registry().get("apply_patch").unwrap();
+    let tool = super::coding_extras_registry().get("apply_patch").unwrap();
     let mut ctx = ctx_with(vec![allow(Action::Edit, "*")], one.clone());
     ctx.roots = vec![one.clone(), two.clone()];
     let patch_for = |path: &str| json!({ "patchText": format!("*** Begin Patch\n*** Add File: {path}\n+added\n*** End Patch") });
@@ -146,7 +143,7 @@ async fn apply_patch_formats_before_lsp_and_preserves_bom() {
     let diagnostics = error_diagnostics(&target, "bad patch");
     let touches = Arc::new(Mutex::new(Vec::new()));
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir);
-    let output = crate::registry_with_planes(
+    let output = super::registry_with_planes(
         FormatterPlane::new(Arc::new(RewritingFormatter)),
         LspPlane::new(Arc::new(RecordingLsp {
             touches: Arc::clone(&touches),
@@ -182,7 +179,7 @@ async fn apply_patch_formats_and_diagnoses_the_files_the_whole_patch_leaves() {
     tokio::fs::write(dir.join("gone.txt"), "x\n").await.unwrap();
     let touches = Arc::new(Mutex::new(Vec::new()));
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
-    crate::registry_with_planes(
+    super::registry_with_planes(
         FormatterPlane::new(Arc::new(RewritingFormatter)),
         LspPlane::new(Arc::new(RecordingLsp {
             touches: Arc::clone(&touches),
@@ -234,7 +231,7 @@ impl LspProvider for FakeLsp {
 
 #[tokio::test]
 async fn lsp_schema_execution_no_server_and_permission_gate() {
-    let unconfigured = crate::coding_extras_registry().get("lsp").unwrap();
+    let unconfigured = super::coding_extras_registry().get("lsp").unwrap();
     let schema = unconfigured.schema();
     assert!(schema.description.contains("Supported operations"));
     assert_eq!(
@@ -257,7 +254,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
         result: expected.clone(),
         requests: requests.clone(),
     }));
-    let tool = crate::registry_with_planes(FormatterPlane::default(), lsp)
+    let tool = super::registry_with_planes(FormatterPlane::default(), lsp)
         .get("lsp")
         .unwrap();
     let ctx = ctx_in_session(
@@ -285,7 +282,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
 
     // Permission denied blocks before calling provider.
     let denied_reqs = Arc::new(Mutex::new(Vec::new()));
-    let denied_tool = crate::registry_with_planes(
+    let denied_tool = super::registry_with_planes(
         FormatterPlane::default(),
         LspPlane::new(Arc::new(FakeLsp {
             available: true,
@@ -320,7 +317,7 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "patch_hooks::lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir",
+                "contracts::patch_hooks::lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir",
                 "--nocapture",
             ])
             .current_dir(&dir)
@@ -351,7 +348,7 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
     lsp.workspace_symbols(&dot.join("."), "symbol".into())
         .await
         .unwrap();
-    let tool = crate::registry_with_planes(FormatterPlane::default(), lsp)
+    let tool = super::registry_with_planes(FormatterPlane::default(), lsp)
         .get("lsp")
         .unwrap();
     let ctx = ctx_in_session(
@@ -399,7 +396,7 @@ async fn apply_patch_preserves_mutated_files_and_diagnostics_on_formatter_failur
     let diagnostics = error_diagnostics(&target, "expected brace");
     let touches = Arc::new(Mutex::new(Vec::new()));
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
-    let result = crate::registry_with_planes(
+    let result = super::registry_with_planes(
         FormatterPlane::new(Arc::new(FailingPatchFormatter)),
         LspPlane::new(Arc::new(RecordingLsp {
             touches: Arc::clone(&touches),

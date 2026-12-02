@@ -2,8 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::closed_obj_schema;
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_bundle_sdk::ToolSchema;
 use serde_json::{Value, json};
 
 use crate::hashline::{
@@ -13,9 +12,9 @@ use crate::hashline::{
 };
 use crate::read_media::{ReadFileKind, classify_file};
 use hya_bundle_file_diff as file_diff;
-use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
-use hya_tool::{Action, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
+use hya_bundle_sdk::{Action, Resource, ToolError};
 
 /// Public Edit adapter backed by one registry-owned native runtime.
 pub(crate) struct EditTool {
@@ -35,7 +34,7 @@ impl EditTool {
     }
     async fn bad_ref_error(
         &self,
-        ctx: &ToolCtx,
+        ctx: &ToolContext<'_, '_>,
         workdir: &Path,
         input: &Value,
         error: HashlineError,
@@ -75,8 +74,7 @@ impl EditTool {
         let path = resolve_file(workdir, path);
         let read = async {
             crate::assert_external_directory(ctx, &path, false).await?;
-            ctx.permission
-                .assert(Action::Read, Resource::Path(display_path(&path)))
+            ctx.permission(Action::Read, Resource::Path(display_path(&path)))
                 .await?;
             let metadata = tokio::fs::metadata(&path).await?;
             if !metadata.is_file()
@@ -108,13 +106,8 @@ impl EditTool {
     }
 }
 
-#[async_trait]
-impl Tool for EditTool {
-    fn name(&self) -> &str {
-        "edit"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl EditTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "edit",
             "Apply strict hashline edits to a file. Each edit uses exactly one op: \
@@ -182,11 +175,12 @@ against the current file. Shell sed/grep output carries no hashes; call read fir
             &["path", "edits"],
         )
     }
-    fn result_policy(&self) -> ToolResultPolicy {
-        ToolResultPolicy::CodingWithDiff
-    }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -200,10 +194,7 @@ against the current file. Shell sed/grep output carries no hashes; call read fir
         };
         let requested_path = resolve_file(&workdir, request.path());
 
-        crate::assert_external_directory(ctx, &requested_path, false).await?;
-        ctx.permission
-            .assert(Action::Edit, Resource::Path(display_path(&requested_path)))
-            .await?;
+        let reservation = crate::reserve_file(ctx, &requested_path).await?;
 
         let mut mutation = self
             .runtime
@@ -279,22 +270,27 @@ against the current file. Shell sed/grep output carries no hashes; call read fir
             );
         }
 
-        let mut post_write_warnings = Vec::new();
-        let mut post_write_normalized = false;
-        if let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
-            && !plane.is_empty()
-        {
-            let outcome = plane.normalize(&workdir, mutation.target_path()).await;
-            post_write_warnings = outcome.warnings;
-            post_write_normalized = true;
-            if ctx.cancel.is_cancelled() {
+        let outcome = match crate::post_write(ctx, reservation, mutation.target_path()).await {
+            Ok(outcome) => outcome,
+            Err(_) if ctx.cancel.is_cancelled() => {
                 return Err(reconcile_cancelled_after_commit(
                     &mut mutation,
                     prepared.payload_digest,
                 )
                 .await);
             }
-        }
+            Err(error) => {
+                return Err(reconcile_after_commit(
+                    &mut mutation,
+                    prepared.payload_digest,
+                    "post-write normalization",
+                    error.to_string(),
+                )
+                .await);
+            }
+        };
+        let post_write_normalized = outcome.is_some();
+        let post_write_warnings = outcome.map_or_else(Vec::new, |outcome| outcome.warnings);
 
         let final_text = match mutation.reload().await {
             Ok(final_text) => final_text,

@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_tool::tool::obj_schema;
+use hya_bundle_native_v3::obj_schema;
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lsp_service::{LspOperation, LspRequest};
 use crate::service::CodingExtrasState;
-use hya_tool::path::{absolutize, display_path, file_uri, normalize, resolve_file};
-use hya_tool::{Action, ProjectScope, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::path::{absolutize, display_path, file_uri, normalize, resolve_file};
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::{Action, Resource};
 
 /// Read-only LSP code-intelligence tool (`lsp`).
 pub struct LspTool {
@@ -36,13 +36,8 @@ struct LspInput {
     query: Option<String>,
 }
 
-#[async_trait]
-impl Tool for LspTool {
-    fn name(&self) -> &str {
-        "lsp"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl LspTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "lsp",
             include_str!("lsp.txt"),
@@ -61,7 +56,11 @@ impl Tool for LspTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         let input: LspInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         if input.line == 0 || input.character == 0 {
@@ -72,13 +71,8 @@ impl Tool for LspTool {
 
         let workdir = normalize(&absolutize(&ctx.workdir));
         let file = resolve_file(&workdir, &input.file_path);
-        ProjectScope::for_ctx(ctx)
-            .authorize(&ctx.permission, &file, |scope| {
-                scope.outside_dir_pattern(&file)
-            })
-            .await?;
-        ctx.permission
-            .assert(Action::custom("lsp"), Resource::Path(display_path(&file)))
+        crate::fs_tools::assert_external_directory(ctx, &file, false).await?;
+        ctx.permission(Action::custom("lsp"), Resource::Path(display_path(&file)))
             .await?;
 
         if tokio::fs::metadata(&file).await.is_err() {

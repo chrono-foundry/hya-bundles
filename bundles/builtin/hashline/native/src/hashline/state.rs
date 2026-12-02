@@ -11,17 +11,17 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use hya_proto::SessionId;
+use hya_bundle_sdk::SessionId;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum number of `(session, workdir, target)` entries retained globally.
-pub(super) const MAX_TARGETS: usize = 8;
+pub(super) const MAX_TARGETS: usize = 4096;
 /// Maximum number of newest-first versions retained for one target entry.
 pub(super) const MAX_VERSIONS_PER_TARGET: usize = 4;
 /// Maximum UTF-8 bytes retained by all snapshot versions globally.
-pub(super) const MAX_TOTAL_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_TOTAL_SNAPSHOT_BYTES: usize = 2560 * super::paged::SNAPSHOT_FILE_BYTES;
 /// Number of fixed async mutation-lock shards.
 pub(super) const MUTATION_LOCK_SHARD_COUNT: usize = 64;
 
@@ -129,8 +129,31 @@ struct NoOpSequence {
 }
 
 /// One retained content version for a target.
-struct SnapshotVersion {
-    content: Arc<str>,
+#[derive(Clone)]
+pub(super) enum SnapshotVersion {
+    Memory(Arc<str>),
+    Disk {
+        file: Arc<tempfile::TempPath>,
+        bytes: usize,
+        digest: [u8; 32],
+    },
+}
+
+impl SnapshotVersion {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(content) => content.len(),
+            Self::Disk { bytes, .. } => *bytes,
+        }
+    }
+
+    /// Load a historical version only when the edit needs to replay it.
+    pub(super) fn load(self) -> std::io::Result<Arc<str>> {
+        match self {
+            Self::Memory(content) => Ok(content),
+            Self::Disk { file, .. } => std::fs::read_to_string(file.as_ref()).map(Arc::from),
+        }
+    }
 }
 
 /// State associated with one isolated target key.
@@ -244,54 +267,80 @@ impl SnapshotState {
         }
 
         self.touch_target(&key);
-        if let Some(front) = self.targets[0].versions.front()
-            && front.content.as_ref() == borrowed
+        if let Some(SnapshotVersion::Memory(front)) = self.targets[0].versions.front()
+            && front.as_ref() == borrowed
         {
-            return Arc::clone(&front.content);
+            return Arc::clone(front);
         }
 
         let content = content.into_arc();
-        let byte_len = content.len();
-        self.total_bytes += byte_len;
-        self.targets[0].bytes += byte_len;
-        self.targets[0].versions.push_front(SnapshotVersion {
-            content: Arc::clone(&content),
-        });
-        while self.targets[0].versions.len() > MAX_VERSIONS_PER_TARGET {
-            if let Some(evicted) = self.targets[0].versions.pop_back() {
-                let evicted_len = evicted.content.len();
-                self.total_bytes -= evicted_len;
-                self.targets[0].bytes -= evicted_len;
-            }
-        }
-        self.evict_to_budget();
+        self.push_version(SnapshotVersion::Memory(Arc::clone(&content)));
         content
     }
 
-    /// Return retained snapshots for a key in newest-first order.
-    ///
-    /// Returned arcs keep the snapshot bytes alive without copying their
-    /// contents. Lookup does not change the global target LRU position.
-    pub(super) fn snapshots(&self, key: &StateKey) -> Vec<Arc<str>> {
+    /// Account for a streaming snapshot using the same LRU and byte budget.
+    pub(super) fn remember_spooled(
+        &mut self,
+        key: StateKey,
+        file: tempfile::TempPath,
+        bytes: usize,
+        digest: [u8; 32],
+    ) {
+        self.touch_target(&key);
+        if let Some(SnapshotVersion::Disk {
+            digest: previous, ..
+        }) = self.targets[0].versions.front()
+            && *previous == digest
+        {
+            return;
+        }
+        self.push_version(SnapshotVersion::Disk {
+            file: Arc::new(file),
+            bytes,
+            digest,
+        });
+    }
+
+    fn push_version(&mut self, version: SnapshotVersion) {
+        let bytes = version.len();
+        self.total_bytes += bytes;
+        self.targets[0].bytes += bytes;
+        self.targets[0].versions.push_front(version);
+        if self.targets[0].versions.len() > MAX_VERSIONS_PER_TARGET
+            && let Some(evicted) = self.targets[0].versions.pop_back()
+        {
+            self.total_bytes -= evicted.len();
+            self.targets[0].bytes -= evicted.len();
+        }
+        self.evict_to_budget();
+    }
+
+    /// Capture newest-first handles without doing disk I/O under the cache mutex.
+    pub(super) fn versions(&self, key: &StateKey) -> Vec<SnapshotVersion> {
         let Some(index) = self.find_target(key) else {
             return Vec::new();
         };
-        self.targets[index]
-            .versions
-            .iter()
-            .map(|version| Arc::clone(&version.content))
+        self.targets[index].versions.iter().cloned().collect()
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    fn snapshots(&self, key: &StateKey) -> Vec<Arc<str>> {
+        self.versions(key)
+            .into_iter()
+            .map(|version| version.load().unwrap())
             .collect()
     }
 
     #[cfg(test)]
-    /// Return the newest retained snapshot for a key, if any.
-    #[must_use]
-    pub(super) fn latest(&self, key: &StateKey) -> Option<Arc<str>> {
+    #[allow(clippy::unwrap_used)]
+    fn latest(&self, key: &StateKey) -> Option<Arc<str>> {
         let index = self.find_target(key)?;
         self.targets[index]
             .versions
             .front()
-            .map(|version| Arc::clone(&version.content))
+            .cloned()
+            .map(|version| version.load().unwrap())
     }
 
     #[cfg(test)]
@@ -459,7 +508,7 @@ impl SnapshotState {
             let mut evicted = false;
             for index in (0..self.targets.len()).rev() {
                 if let Some(version) = self.targets[index].versions.pop_back() {
-                    let version_len = version.content.len();
+                    let version_len = version.len();
                     self.total_bytes -= version_len;
                     self.targets[index].bytes -= version_len;
                     self.remove_if_empty(index);

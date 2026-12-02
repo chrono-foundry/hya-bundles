@@ -2,7 +2,8 @@
 
 use serde_json::json;
 
-use hya_tool::MAX_CODING_ATTACHMENT_BYTES;
+/// Maximum serialized size of the coding tool's attachment array.
+pub(crate) const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Identify a supported image by its file signature and return its MIME type.
 #[must_use]

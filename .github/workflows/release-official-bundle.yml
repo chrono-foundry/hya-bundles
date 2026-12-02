@@ -81,10 +81,10 @@ jobs:
               --out sdk \
               --xtask "$xtask" \
               --allow-build-fallback
-            bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
+            bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz
             python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
             cp sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
-            cp sdk/hya-abi-sdk-*.tar.gz dist/
+            cp sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz dist/
           else
             python3 scripts/package.py "$xtask" portable dist
           fi
@@ -125,7 +125,7 @@ jobs:
         run: |
           notes="$(mktemp)"
           {
-            printf "Built against Native Runtime ABI \`v%s\` (\`%s\`, contract \`%s\`).\n\n" \
+            printf "Includes Native ABI v3 bundles and lockstep bundles built against ABI \`v%s\` (\`%s\`, contract \`%s\`).\n\n" \
               "$ABI_SEMVER" "$ABI_RELEASE_TAG" "${ABI_CONTRACT_DIGEST:0:16}"
             printf "| Target | ABI ID | Rustc |\n| --- | --- | --- |\n"
             for manifest in dist/abi-manifest-*.json; do

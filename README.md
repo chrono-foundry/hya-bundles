@@ -4,28 +4,33 @@ This repository publishes the first-party, extra, and example bundles indexed
 by the official Hya registry. Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
-## Decoupled Native ABI pin (`abi-pin.json`)
+## Building the ABI v2 and v3 workspace
 
-Native bundles target the independently versioned Native Runtime ABI pinned in
-[`abi-pin.json`](abi-pin.json) (`abi_semver`, `abi_contract_digest`,
-`abi_release_tag`, and `rust_toolchain`), rather than rebuilding on every `hya`
-host release:
+`abi-pin.json` records the lockstep v2 release and digest and the host revision
+that supplies the v3 SDK. The sync workflow updates the v2 pin independently
+of the v3 host revision.
 
-- **Automatic sync:** When `chrono-foundry/hya` publishes a changed ABI
-  (`abi-v<semver>` or a `v<hya>` release whose ABI changed) and dispatches
-  `hya-abi-changed`, [`.github/workflows/sync-abi.yml`](.github/workflows/sync-abi.yml)
-  reads `abi-contract.lock` from that tag, updates `abi-pin.json` (and
-  `rust-toolchain.toml` if needed), and opens a PR for CI verification.
-- **Local native build:** Fetch or build the matching ABI SDK, patch Cargo, and
-  build:
-  ```sh
-  bash scripts/fetch-abi-sdk.sh --target "$(rustc -vV | sed -n 's/^host: //p')" --out sdk
-  bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
-  cargo build --release --lib
-  ```
-  When testing against an unreleased local `hya` checkout, pass
-  `--xtask /path/to/hya/target/debug/xtask --allow-build-fallback` to
-  `scripts/fetch-abi-sdk.sh` (or run `xtask package-abi-sdk --out sdk` directly).
+Build `xtask` and `hya` from the pinned host revision, then run:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+export HYA_BIN=/path/to/hya/target/debug/hya
+XTASK=/path/to/hya/target/debug/xtask
+bash scripts/fetch-abi-sdk.sh --target "$(rustc -vV | sed -n 's/^host: //p')" \
+  --out sdk --xtask "$XTASK" --allow-build-fallback
+bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz
+python3 scripts/package.py "$XTASK" portable dist
+python3 scripts/package.py "$XTASK" native dist sdk/abi-manifest.json
+python3 scripts/test-native-v3.py "$HYA_BIN" dist
+```
+
+Packaging checks the v2 export's digest and the v3 entry symbol, and verifies
+installability of the v3 archives when `HYA_BIN` is set. The real-host suite
+uses isolated configuration, a local model, and the same archives it installs.
+The pinned host's `bundle verify --conformance` exercises its dedicated ABI
+fixture, which exports a tool named `conformance`, a service, a diagnostic
+stream, and the SessionStore grant. The shipped bundles use package verification
+and the real-host suite to exercise their own interfaces.
 
 ## Releasing official bundles
 

@@ -1,11 +1,15 @@
-//! Long-lived [`hya_runtime_abi::NativeService`] managing LSP servers and
+//! Long-lived native service managing LSP servers and
 //! code formatters for `hya/coding-extras`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use async_trait::async_trait;
-use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+use hya_bundle_native_v3::{bundle_config, error};
+use hya_bundle_sdk::conversion::json as attach_json;
+use hya_bundle_sdk::dispatch::bundle::service;
+use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
+use hya_bundle_sdk::wire::{self as w, bundle as b};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,7 +20,7 @@ use crate::lsp_service::{self, LspPlane, ProcessLspProvider};
 /// Bundle identity owning the coding-extras service and hooks.
 pub const BUNDLE_ID: &str = "hya/coding-extras";
 
-/// Stable [`NativeService::id`] for the LSP and formatter background service.
+/// Stable service ID for the LSP and formatter background service.
 pub const SERVICE_ID: &str = "lsp-formatter";
 
 /// Parsed `config.yml` shape for `hya/coding-extras`.
@@ -31,7 +35,7 @@ pub struct CodingExtrasConfig {
 }
 
 /// Shared runtime state holding the active [`FormatterPlane`] and [`LspPlane`]
-/// configured by [`CodingExtrasService`].
+/// configured by the native service.
 #[derive(Default)]
 pub struct CodingExtrasState {
     formatter: RwLock<FormatterPlane>,
@@ -76,7 +80,7 @@ impl CodingExtrasState {
             .clone()
     }
 
-    /// Whether [`CodingExtrasService::start`] has succeeded and not yet stopped.
+    /// Whether the service start has succeeded and not yet stopped.
     #[must_use]
     pub fn is_started(&self) -> bool {
         self.started.load(Ordering::Acquire)
@@ -85,21 +89,24 @@ impl CodingExtrasState {
     /// Configure formatter and LSP planes from a decoded bundle configuration JSON value.
     ///
     /// # Errors
-    /// Returns [`HostError::InvalidInput`] if the configuration cannot be parsed
+    /// Returns an invalid-argument error if the configuration cannot be parsed
     /// or declares an invalid LSP server entry.
-    pub fn configure_from_value(&self, value: &Value) -> Result<(), HostError> {
+    pub fn configure_from_value(&self, value: &Value) -> Result<(), CallError> {
         let config: CodingExtrasConfig = if value.is_null() {
             CodingExtrasConfig::default()
         } else {
-            serde_json::from_value(value.clone()).map_err(|error| {
-                HostError::InvalidInput(format!("invalid {BUNDLE_ID} bundle config: {error}"))
+            serde_json::from_value(value.clone()).map_err(|err| {
+                error(
+                    STATUS_INVALID_ARGUMENT,
+                    format!("invalid {BUNDLE_ID} bundle config: {err}"),
+                )
             })?
         };
         let formatter_plane = FormatterPlane::new(Arc::new(BuiltinFormatterProvider::new(
             config.formatter.into(),
         )));
-        let (lsp_plane, lsp_provider) =
-            lsp_service::from_selection(config.lsp).map_err(HostError::InvalidInput)?;
+        let (lsp_plane, lsp_provider) = lsp_service::from_selection(config.lsp)
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err))?;
 
         *self
             .formatter
@@ -139,49 +146,46 @@ impl CodingExtrasState {
     }
 }
 
-/// Long-lived [`NativeService`] owning the LSP and formatter lifecycle for
-/// `hya/coding-extras`.
-pub struct CodingExtrasService {
-    state: Arc<CodingExtrasState>,
-}
-
-impl CodingExtrasService {
-    /// Wrap shared [`CodingExtrasState`] in a managed [`NativeService`].
-    #[must_use]
-    pub fn new(state: Arc<CodingExtrasState>) -> Self {
-        Self { state }
-    }
-}
-
-#[async_trait]
-impl NativeService for CodingExtrasService {
-    fn id(&self) -> &str {
-        SERVICE_ID
+impl service::Handler<CallContext<'_>, AttachmentData> for crate::CodingExtras {
+    async fn start(
+        &self,
+        context: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        let config = bundle_config(context, BUNDLE_ID).await?;
+        self.state.configure_from_value(&config)?;
+        Ok(Packet::default())
     }
 
-    async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-        let config_value = match runtime.catalog_reader().bundle_config(BUNDLE_ID).await {
-            Ok(value) => value,
-            Err(HostError::NotFound(_) | HostError::Unavailable(_)) => Value::Null,
-            Err(error) => return Err(error),
-        };
-        self.state.configure_from_value(&config_value)
-    }
-
-    async fn stop(&self) -> Result<(), HostError> {
+    async fn stop(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::StopRequest, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
         self.state.shutdown().await;
-        Ok(())
+        Ok(Packet::default())
     }
 
-    async fn health(&self) -> ServiceHealth {
-        if !self.state.is_started() {
-            return ServiceHealth::unhealthy("stopped");
+    async fn health(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<b::HealthResponse, AttachmentData>, CallError> {
+        let healthy = self.state.is_started();
+        let mut reply = Packet::new(b::HealthResponse {
+            healthy,
+            status: if healthy { "ready" } else { "stopped" }.into(),
+            details: None,
+        });
+        if healthy {
+            reply.message.details = Some(attach_json(
+                &mut reply,
+                &json!({
+                    "lsp_configured": self.state.lsp().is_configured(),
+                    "formatter_configured": self.state.formatter().is_configured(),
+                }),
+            )?);
         }
-        let mut health = ServiceHealth::healthy("ready");
-        health.details = Some(json!({
-            "lsp_configured": self.state.lsp().is_configured(),
-            "formatter_configured": self.state.formatter().is_configured(),
-        }));
-        health
+        Ok(reply)
     }
 }

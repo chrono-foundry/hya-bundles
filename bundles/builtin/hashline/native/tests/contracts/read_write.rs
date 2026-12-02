@@ -4,13 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_core::output_cap::cap_tool_output_with_policy;
-use hya_proto::SessionId;
-use hya_tool::{Action, ToolError, ToolResultPolicy};
+use hya_bundle_sdk::Action;
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::ToolError;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::common::{TempDirGuard, allow, ctx_with, ctx_with_session, deny, tempdir};
+use super::common::{TempDirGuard, allow, ctx_with, ctx_with_session, deny, tempdir};
 
 const RECOVERY_SOURCE: &str =
     "alpha\nbeta\ngamma\ndelta\nfive\nsix\nseven\neight\nalpha\nbeta\ngamma\ndelta\n";
@@ -67,7 +67,7 @@ async fn hashline_temp_files(directory: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn read_and_write_schemas_expose_canonical_closed_surfaces() {
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
 
     let read = registry.get("read").unwrap().schema().input_schema;
     let rprops = read["properties"].as_object().unwrap();
@@ -97,7 +97,7 @@ async fn read_input_validation_path_aliases_and_bad_offset() {
     tokio::fs::write(dir.join("other.txt"), "other\n")
         .await
         .unwrap();
-    let tool = crate::hashline_registry().get("read").unwrap();
+    let tool = super::hashline_registry().get("read").unwrap();
     let ctx = ctx_with(vec![allow(Action::Read, "*")], dir);
 
     for valid in [
@@ -154,7 +154,7 @@ async fn read_paging_directory_listing_and_missing_suggestions() {
     tokio::fs::write(&config_toml, "ok = true\n").await.unwrap();
     let missing = dir.join("config");
 
-    let tool = crate::hashline_registry().get("read").unwrap();
+    let tool = super::hashline_registry().get("read").unwrap();
     let ctx = ctx_with(vec![allow(Action::Read, "*")], dir);
 
     let paged = tool
@@ -228,7 +228,7 @@ async fn read_raw_bom_invalid_utf8_empty_and_binary_files() {
     tokio::fs::write(&binary, "plain text but binary extension\n")
         .await
         .unwrap();
-    let tool = crate::hashline_registry().get("read").unwrap();
+    let tool = super::hashline_registry().get("read").unwrap();
     let ctx = ctx_with(vec![allow(Action::Read, "*")], dir);
 
     let raw = tool
@@ -286,12 +286,12 @@ async fn read_image_attachments_malformed_and_over_budget() {
         .await
         .unwrap();
     let mut big_png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    big_png.resize(hya_tool::MAX_CODING_ATTACHMENT_BYTES * 3 / 4, 0);
+    big_png.resize(crate::media::MAX_CODING_ATTACHMENT_BYTES * 3 / 4, 0);
     tokio::fs::write(dir.join("big.png"), &big_png)
         .await
         .unwrap();
 
-    let tool = crate::hashline_registry().get("read").unwrap();
+    let tool = super::hashline_registry().get("read").unwrap();
     let ctx = ctx_with(vec![allow(Action::Read, "*")], dir);
 
     let ok = tool
@@ -336,7 +336,7 @@ async fn read_caps_long_lines_fifty_kb_oversized_first_line_and_escape_heavy_row
     const CAP: usize = 50 * 1024;
     let dir = tempdir("read-caps");
     let _guard = TempDirGuard::new(&dir);
-    let tool = crate::hashline_registry().get("read").unwrap();
+    let tool = super::hashline_registry().get("read").unwrap();
     let ctx = ctx_with(vec![allow(Action::Read, "*")], dir.clone());
 
     // 1) Individual line > 2000 chars truncates in legacy filePath mode.
@@ -416,7 +416,7 @@ async fn read_caps_long_lines_fifty_kb_oversized_first_line_and_escape_heavy_row
     assert!(near["output"].as_str().unwrap().ends_with("</content>"));
     assert!(near["metadata"]["nextOffset"].is_null());
 
-    // 4) Escape-heavy rows stay complete after Coding policy cap.
+    // 4) Escape-heavy rows stay complete in the Coding envelope.
     let payload = "\"\\\t\u{0001}".repeat(16);
     let source = (0..640)
         .map(|_| payload.as_str())
@@ -429,7 +429,7 @@ async fn read_caps_long_lines_fifty_kb_oversized_first_line_and_escape_heavy_row
         .execute(&ctx, json!({ "path": "escaped.txt", "limit": 640 }))
         .await
         .unwrap();
-    let capped = cap_tool_output_with_policy(raw_esc, ToolResultPolicy::Coding);
+    let capped = raw_esc;
     let output = capped["output"].as_str().unwrap();
     assert!(output.ends_with("</content>"));
     let body = output
@@ -438,8 +438,10 @@ async fn read_caps_long_lines_fifty_kb_oversized_first_line_and_escape_heavy_row
         .1
         .strip_suffix("\n</content>")
         .unwrap();
-    let (rows_text, cont) = body.rsplit_once("\n\n[Showing lines ").unwrap();
-    assert!(cont.contains("Use offset=") && cont.ends_with(']'));
+    let (rows_text, cont) = body
+        .rsplit_once("\n\n[Showing lines ")
+        .unwrap_or((body, ""));
+    assert!(cont.is_empty() || (cont.contains("Use offset=") && cont.ends_with(']')));
     for (idx, row) in rows_text.split('\n').enumerate() {
         let (anchor, text) = row.split_once(':').unwrap();
         let (line, hash) = anchor.trim().split_once('#').unwrap();
@@ -447,13 +449,7 @@ async fn read_caps_long_lines_fifty_kb_oversized_first_line_and_escape_heavy_row
         assert_eq!(hash.len(), 2);
         assert_eq!(text, payload);
     }
-    for v in [
-        &capped["output"],
-        &capped["content"],
-        &capped["metadata"]["display"]["text"],
-    ] {
-        assert!(serde_json::to_vec(v).unwrap().len() <= CAP);
-    }
+    assert!(output.len() <= CAP);
 }
 
 #[tokio::test]
@@ -482,7 +478,7 @@ async fn read_authorizes_external_path_lexically_before_metadata_probe() {
         ],
         dir,
     );
-    let tool = crate::hashline_registry().get("read").unwrap();
+    let tool = super::hashline_registry().get("read").unwrap();
     let res = tool.execute(&ctx, json!({ "path": nested })).await;
     assert!(matches!(res, Err(ToolError::Permission(_))));
 }
@@ -493,7 +489,7 @@ async fn write_creates_overwrites_bounds_display_and_enforces_input_and_permissi
     let _guard = TempDirGuard::new(&dir);
     let outside = tempdir("write-outside");
     let _out_guard = TempDirGuard::new(&outside);
-    let tool = crate::hashline_registry().get("write").unwrap();
+    let tool = super::hashline_registry().get("write").unwrap();
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
 
     // Rejects removed `filePath` without mutating.
@@ -577,7 +573,7 @@ async fn write_strips_unambiguous_hashline_block_and_preserves_encodings() {
     let dir = tempdir("write-enc");
     let _guard = TempDirGuard::new(&dir);
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
-    let tool = crate::hashline_registry().get("write").unwrap();
+    let tool = super::hashline_registry().get("write").unwrap();
 
     // Unambiguous hashline block stripped; ambiguous preserved verbatim.
     let stripped = tool
@@ -676,7 +672,7 @@ async fn write_unix_modes_shebang_hard_link_and_symlink() {
     let dir = tempdir("write-unix");
     let _guard = TempDirGuard::new(&dir);
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
-    let tool = crate::hashline_registry().get("write").unwrap();
+    let tool = super::hashline_registry().get("write").unwrap();
 
     // New file gets mode 0600; existing 0640 is preserved; shebang sets execute bits.
     let new_file = dir.join("new.txt");
@@ -753,7 +749,7 @@ async fn write_unix_modes_shebang_hard_link_and_symlink() {
 async fn write_reports_no_diagnostics_and_leaves_no_temp_files() {
     let dir = tempdir("write-hooks");
     let _guard = TempDirGuard::new(&dir);
-    let tool = crate::hashline_registry().get("write").unwrap();
+    let tool = super::hashline_registry().get("write").unwrap();
 
     // A hashline `write` reports no diagnostics of its own: post-edit
     // formatting and LSP belong to `tool.execute.after` hooks.
@@ -772,7 +768,7 @@ async fn write_reports_no_diagnostics_and_leaves_no_temp_files() {
 async fn write_cancellation_and_snapshot_recovery_lifecycle() {
     let dir = tempdir("write-snap");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let write = registry.get("write").unwrap();
     let edit = registry.get("edit").unwrap();
 

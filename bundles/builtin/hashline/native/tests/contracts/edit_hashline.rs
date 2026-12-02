@@ -6,12 +6,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_proto::SessionId;
-use hya_tool::{Action, Tool, ToolCtx, ToolError, ToolRegistry};
+use super::{Registry as ToolRegistry, Tool};
+use hya_bundle_native_v3::testing::TestToolContext as ToolCtx;
+use hya_bundle_sdk::Action;
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::ToolError;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::common::{TempDirGuard, allow, ctx_with, ctx_with_session, deny, tempdir};
+use super::common::{TempDirGuard, allow, ctx_with, ctx_with_session, deny, tempdir};
 
 const ORIGINAL_WITH_NEWLINE: &str = "alpha\nbeta\ngamma\ndelta\n";
 
@@ -48,7 +51,7 @@ fn anchor_for_line(read_result: &Value, line: usize) -> String {
         .unwrap_or_else(|| panic!("no anchor for line {line} in {output:?}"))
 }
 
-async fn read_row(tool: &dyn Tool, ctx: &ToolCtx, path: &str, line: usize) -> String {
+async fn read_row(tool: &Tool, ctx: &ToolCtx, path: &str, line: usize) -> String {
     let out = tool.execute(ctx, json!({ "path": path })).await.unwrap();
     let prefix = format!("{line}#");
     out["output"]
@@ -89,7 +92,7 @@ async fn tmp_files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn edit_schema_exposes_closed_hashline_ops_and_valid_example_anchors() {
-    let schema = crate::hashline_registry().get("edit").unwrap().schema();
+    let schema = super::hashline_registry().get("edit").unwrap().schema();
     let text = format!("{} {}", schema.description, schema.input_schema);
     let mut examples = 0;
     for (index, _) in text.match_indices('#') {
@@ -199,7 +202,7 @@ async fn edit_applies_table_driven_hashline_ops_and_replace_text_dialects() {
             "first",
         ),
     ];
-    let tool = crate::hashline_registry().get("edit").unwrap();
+    let tool = super::hashline_registry().get("edit").unwrap();
     for (name, initial, input, expected) in op_cases {
         let dir = tempdir("edit-ops");
         let _guard = TempDirGuard::new(&dir);
@@ -252,7 +255,7 @@ async fn edit_rejects_malformed_requests_copied_prefixes_and_invalid_operations(
         .await
         .unwrap();
     let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
-    let tool = crate::hashline_registry().get("edit").unwrap();
+    let tool = super::hashline_registry().get("edit").unwrap();
 
     let cases = [
         (
@@ -376,7 +379,7 @@ async fn edit_rejects_malformed_requests_copied_prefixes_and_invalid_operations(
 async fn edit_fuzzy_hint_suspicious_warnings_and_authorized_missing_hash_context() {
     let dir = tempdir("edit-warn");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let ctx = ctx_with(
@@ -489,7 +492,7 @@ async fn edit_diff_bom_crlf_large_preview_omission_permissions_and_cancel() {
     let _guard = TempDirGuard::new(&dir);
     let outside_dir = tempdir("edit-meta-out");
     let _out_guard = TempDirGuard::new(&outside_dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let ctx = ctx_with(
@@ -604,7 +607,7 @@ async fn edit_diff_bom_crlf_large_preview_omission_permissions_and_cancel() {
 async fn edit_reports_no_diagnostics_and_keeps_hard_link_metadata() {
     let dir = tempdir("edit-fmt");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
 
@@ -662,7 +665,7 @@ async fn edit_reports_no_diagnostics_and_keeps_hard_link_metadata() {
 async fn edit_commit_leaves_no_temp_files_and_guards_duplicate_replay() {
     let dir = tempdir("edit-post");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let base_ctx = ctx_with(
@@ -693,7 +696,7 @@ async fn read_emits_pinned_hashline_anchors_and_chains_to_edit() {
     tokio::fs::write(dir.join("notes.txt"), "alpha\nbeta\ngamma\ndelta\n")
         .await
         .unwrap();
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let ctx = ctx_with(
@@ -734,7 +737,7 @@ async fn read_emits_pinned_hashline_anchors_and_chains_to_edit() {
 async fn stale_recovery_raw_read_conflict_and_no_history_guidance() {
     let dir = tempdir("hl-recover");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let ctx = ctx_with(
@@ -874,7 +877,7 @@ async fn stale_recovery_raw_read_conflict_and_no_history_guidance() {
 async fn duplicate_and_noop_guards_reset_on_read_and_survive_failed_or_cancelled_read() {
     let dir = tempdir("hl-guards");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let ctx = ctx_with(
@@ -1003,7 +1006,7 @@ async fn snapshots_are_isolated_by_session_workdir_and_target() {
     .await
     .unwrap();
 
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let read = registry.get("read").unwrap();
     let edit = registry.get("edit").unwrap();
     let s_a = SessionId::new();
@@ -1072,7 +1075,7 @@ async fn edit_follows_relative_symlink_and_preserves_link_identity() {
     tokio::fs::write(&target, "before\n").await.unwrap();
     symlink("real.txt", &link).unwrap();
 
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let ctx = ctx_with(
         vec![allow(Action::Read, "*"), allow(Action::Edit, "*")],
         dir,
@@ -1101,7 +1104,7 @@ async fn same_resolved_file_serializes_mutations_across_sessions() {
     let _guard = TempDirGuard::new(&dir);
     let target = dir.join("shared.txt");
     tokio::fs::write(&target, "root\n").await.unwrap();
-    let registry = Arc::new(crate::hashline_registry());
+    let registry = Arc::new(super::hashline_registry());
     let rules = vec![allow(Action::Read, "*"), allow(Action::Edit, "*")];
 
     let mut handles = Vec::new();
@@ -1144,7 +1147,7 @@ async fn hard_link_aliases_serialize_mutations_by_inode() {
     tokio::fs::write(&target, "root\n").await.unwrap();
     std::fs::hard_link(&target, &alias).unwrap();
     let inode = std::fs::metadata(&target).unwrap().ino();
-    let registry = Arc::new(crate::hashline_registry());
+    let registry = Arc::new(super::hashline_registry());
     let rules = vec![allow(Action::Read, "*"), allow(Action::Edit, "*")];
 
     let mut handles = Vec::new();
@@ -1186,7 +1189,7 @@ async fn read_observes_consistent_snapshots_alongside_edits() {
     let _guard = TempDirGuard::new(&dir);
     let target = dir.join("final.txt");
     tokio::fs::write(&target, "before\n").await.unwrap();
-    let registry = Arc::new(crate::hashline_registry());
+    let registry = Arc::new(super::hashline_registry());
     let rules = vec![allow(Action::Read, "*"), allow(Action::Edit, "*")];
     let edit_ctx = ctx_with_session(
         rules.clone(),
@@ -1222,7 +1225,7 @@ async fn waiting_symlink_edit_reresolves_after_retarget() {
     tokio::fs::write(&new_target, "new\n").await.unwrap();
     symlink("old.txt", &link).unwrap();
 
-    let registry = Arc::new(crate::hashline_registry());
+    let registry = Arc::new(super::hashline_registry());
     let sid = Some(SessionId::new());
     let rules = vec![allow(Action::Read, "*"), allow(Action::Edit, "*")];
     let c1 = ctx_with_session(rules.clone(), dir.clone(), CancellationToken::new(), sid);
@@ -1250,7 +1253,7 @@ async fn cancelled_waiting_edit_returns_cancelled_without_commit() {
     let _guard = TempDirGuard::new(&dir);
     let target = dir.join("cancel.txt");
     tokio::fs::write(&target, "before\n").await.unwrap();
-    let registry = Arc::new(crate::hashline_registry());
+    let registry = Arc::new(super::hashline_registry());
     let session = SessionId::new();
     let rules = vec![allow(Action::Read, "*"), allow(Action::Edit, "*")];
     let c1 = ctx_with_session(
@@ -1269,4 +1272,57 @@ async fn cancelled_waiting_edit_returns_cancelled_without_commit() {
     let second_res = append_lines(registry.as_ref(), &c2, "cancel.txt", &["cancelled"]).await;
     assert!(matches!(second_res, Err(ToolError::Cancelled)));
     assert_eq!(tokio::fs::read(&target).await.unwrap(), b"before\nfirst\n");
+}
+
+#[tokio::test]
+async fn streamed_read_preserves_history_for_later_stale_recovery() {
+    let dir = tempdir("hl-spooled-recovery");
+    let _guard = TempDirGuard::new(&dir);
+    let file = dir.join("large.txt");
+    let mut lines: Vec<_> = (1..=12).map(|line| format!("line-{line}")).collect();
+    lines.push("filler".repeat(20_000));
+    tokio::fs::write(&file, lines.join("\n")).await.unwrap();
+
+    let registry = super::hashline_registry();
+    let ctx = ctx_with(
+        vec![allow(Action::Read, "*"), allow(Action::Edit, "*")],
+        dir,
+    );
+    let result = registry
+        .get("read")
+        .unwrap()
+        .execute(&ctx, json!({"path": "large.txt", "offset": 1, "limit": 12}))
+        .await
+        .unwrap();
+    let stale = anchor_for_line(&result, 3);
+    let fresh = anchor_for_line(&result, 10);
+
+    lines[1] = "outside change".into();
+    tokio::fs::write(&file, lines.join("\n")).await.unwrap();
+    let result = registry
+        .get("edit")
+        .unwrap()
+        .execute(
+            &ctx,
+            json!({
+                "path": "large.txt",
+                "edits": [
+                    {"op": "replace", "pos": stale, "lines": ["line-3"]},
+                    {"op": "replace", "pos": fresh, "lines": ["updated line"]},
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("Recovered stale anchors")
+    );
+    lines[9] = "updated line".into();
+    assert_eq!(
+        tokio::fs::read_to_string(&file).await.unwrap(),
+        lines.join("\n")
+    );
 }

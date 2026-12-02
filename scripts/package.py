@@ -29,6 +29,17 @@ def verify_abi_pin(snapshot):
         )
 
 
+def verify_v2_digest(lib, snapshot, bundle_id):
+    symbol = lib.hya_native_abi_v2
+    # The ABI export fills caller-owned storage with the 32 byte digest.
+    digest = (ctypes.c_ubyte * 32)()
+    symbol.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+    symbol.restype = None
+    symbol(digest)
+    if bytes(digest).hex() != snapshot["abi_digest"]:
+        raise ValueError(f"{bundle_id}: ABI digest differs from the SDK")
+
+
 def main():
     xtask, mode, dist, *sdk_args = sys.argv[1:]
     dist = Path(dist)
@@ -66,17 +77,23 @@ def main():
         if native:
             library = libraries[(manifest.parent / runtime["crate_dir"] / "Cargo.toml").resolve()]
             lib = ctypes.CDLL(str(library))
-            symbol = lib.hya_native_abi_v2
-            # The ABI export fills caller-owned storage with the 32 byte digest.
-            digest = (ctypes.c_ubyte * 32)()
-            symbol.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
-            symbol.restype = None
-            symbol(digest)
-            if bytes(digest).hex() != snapshot["abi_digest"]:
-                raise ValueError(f"{bundle_id}: ABI digest differs from the SDK")
+            abi = runtime["abi_version"]
+            if abi == 2:
+                verify_v2_digest(lib, snapshot, bundle_id)
+            elif abi == 3:
+                getattr(lib, "hya_v3_entry")
+            else:
+                raise ValueError(f"{bundle_id}: unsupported native ABI {abi}")
             run(xtask, "package-native-tool-library", manifest.parent, library, artifact)
         else:
-            run(xtask, "package-bundle", manifest.parent, artifact)
+            if hya := os.environ.get("HYA_BIN"):
+                run(hya, "bundle", "pack", manifest.parent, artifact)
+            else:
+                run(xtask, "package-bundle", manifest.parent, artifact)
+        if native and abi == 3 and (hya := os.environ.get("HYA_BIN")):
+            run(hya, "bundle", "verify", artifact)
+        if not native and "abi_version" in runtime:
+            raise ValueError(f"{bundle_id}: portable bundles cannot declare a native ABI")
         records.append(dict(id=bundle_id, version=identity["version"],
                             summary=bundle.get("description", identity.get("description", "")),
                             capabilities=runtime.get("capabilities", []), runtime_kind=kind,

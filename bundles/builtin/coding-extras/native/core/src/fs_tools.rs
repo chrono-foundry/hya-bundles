@@ -2,15 +2,16 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use hya_tool::path::{display_path, resolve_file};
-use hya_tool::tool::obj_schema;
-use hya_tool::{Action, ProjectScope, Resource, Tool, ToolCtx, ToolError, glob_match};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::obj_schema;
+use hya_bundle_native_v3::path::{display_path, resolve_file};
+use hya_bundle_native_v3::{ProjectScope, glob_match};
+use hya_bundle_sdk::{Action, Resource, ToolError};
 
 const SEARCH_LIMIT: usize = 100;
 const SEARCH_BUDGET: Duration = Duration::from_secs(30);
@@ -78,26 +79,27 @@ fn relative_title(path: &Path, workdir: &Path) -> String {
 /// # Errors
 /// Returns the permission plane's denial or unavailability.
 pub(crate) async fn assert_external_directory(
-    ctx: &ToolCtx,
+    ctx: &ToolContext<'_, '_>,
     target: &Path,
     is_directory: bool,
 ) -> Result<(), ToolError> {
-    ProjectScope::for_ctx(ctx)
-        .authorize(&ctx.permission, target, |scope| {
-            if is_directory {
-                scope.outside_directory_pattern(target)
-            } else {
-                scope.outside_dir_pattern(target)
-            }
-        })
-        .await?;
-    Ok(())
+    let scope = ProjectScope::new(&ctx.workdir, &ctx.workspace_roots);
+    if scope.contains(target) {
+        return Ok(());
+    }
+    let pattern = if is_directory {
+        scope.outside_directory_pattern(target)
+    } else {
+        scope.outside_dir_pattern(target)
+    };
+    ctx.permission(Action::ExternalDirectory, Resource::Path(pattern))
+        .await
 }
 
 /// Authorize an external Grep or Glob target with one kind-blind resource:
 /// the canonical directory the target lives in, followed by `/*`.
 pub(crate) async fn assert_external_search_target(
-    ctx: &ToolCtx,
+    ctx: &ToolContext<'_, '_>,
     target: &Path,
 ) -> Result<(), ToolError> {
     assert_external_directory(ctx, target, false).await
@@ -121,12 +123,8 @@ struct GlobInput {
 }
 /// Recursive path matcher with a 100-row cap (`SEARCH_LIMIT`).
 pub struct GlobTool;
-#[async_trait]
-impl Tool for GlobTool {
-    fn name(&self) -> &str {
-        "glob"
-    }
-    fn schema(&self) -> ToolSchema {
+impl GlobTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "glob",
             "List files under a directory matching a glob pattern.",
@@ -137,7 +135,11 @@ impl Tool for GlobTool {
             &["pattern"],
         )
     }
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         if input.get("path").is_some_and(Value::is_null) {
             return Err(ToolError::Input("path must not be null".to_string()));
         }
@@ -147,8 +149,7 @@ impl Tool for GlobTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        ctx.permission
-            .assert(Action::Glob, Resource::Glob(input.pattern.clone()))
+        ctx.permission(Action::Glob, Resource::Glob(input.pattern.clone()))
             .await?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -275,12 +276,8 @@ fn resolve_ls_dir(workdir: &Path, path: Option<String>) -> PathBuf {
 
 /// Lists immediate directory entries (name, type, size) without recursion.
 pub struct LsTool;
-#[async_trait]
-impl Tool for LsTool {
-    fn name(&self) -> &str {
-        "ls"
-    }
-    fn schema(&self) -> ToolSchema {
+impl LsTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "ls",
             "List the immediate entries of a directory (name, type, size).",
@@ -288,17 +285,20 @@ impl Tool for LsTool {
             &[],
         )
     }
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         let input: LsInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         let dir = resolve_ls_dir(&ctx.workdir, input.path);
         assert_external_directory(ctx, &dir, true).await?;
-        ctx.permission
-            .assert(
-                Action::Read,
-                Resource::Path(dir.to_string_lossy().into_owned()),
-            )
-            .await?;
+        ctx.permission(
+            Action::Read,
+            Resource::Path(dir.to_string_lossy().into_owned()),
+        )
+        .await?;
         let mut rows: Vec<(String, &'static str, u64)> = Vec::new();
         let mut rd = tokio::fs::read_dir(&dir).await.map_err(|error| {
             ToolError::Other(format!("ls failed for {}: {error}", display_path(&dir)))
@@ -334,12 +334,8 @@ struct FindInput {
 }
 /// Compatibility path finder: recursive `*` matching with sizes and no result-row cap.
 pub struct FindTool;
-#[async_trait]
-impl Tool for FindTool {
-    fn name(&self) -> &str {
-        "find"
-    }
-    fn schema(&self) -> ToolSchema {
+impl FindTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "find",
             "Recursively find files whose relative path or name matches a `*` glob, with size metadata.",
@@ -347,15 +343,18 @@ impl Tool for FindTool {
             &["pattern"],
         )
     }
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         let input: FindInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         let root = input.path.as_deref().map_or_else(
             || ctx.workdir.clone(),
             |path| resolve_file(&ctx.workdir, path),
         );
-        ctx.permission
-            .assert(Action::Glob, Resource::Glob(input.pattern.clone()))
+        ctx.permission(Action::Glob, Resource::Glob(input.pattern.clone()))
             .await?;
         assert_external_directory(ctx, &root, true).await?;
         let cancel = ctx.cancel.clone();

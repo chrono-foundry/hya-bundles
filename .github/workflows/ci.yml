@@ -53,16 +53,27 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/packaging"
           source "$RUNNER_TEMP/packaging/bin/activate"
           pip install PyYAML==6.0.3
-          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
+          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
           xtask="$PWD/hya-host/target/debug/xtask"
           bash scripts/fetch-abi-sdk.sh \
             --target x86_64-unknown-linux-gnu \
             --out sdk \
             --xtask "$xtask" \
             --allow-build-fallback
-          bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
+          bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz
+          export HYA_BIN="$PWD/hya-host/target/debug/hya"
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo test \
+            -p hya-hashline -p hya-coding-extras -p hya-coding-extras-core \
+            -p hya-network -p hya-plan -p hya-workspace-files -p hya-direct-shell \
+            -p hya-mini-agents-example -p hya-cli-driver-example \
+            -p hya-bundle-file-diff -p hya-bundle-native-v3 \
+            --features hya-bundle-native-v3/test-support
           python3 scripts/package.py "$xtask" portable dist
           python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
+          cargo build --manifest-path .abi-sdk-v3/Cargo.toml -p hya-bundle-sdk --example native_v3
+          "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
+          python3 scripts/test-native-v3.py "$HYA_BIN" dist
   javascript:
     needs: pin
     runs-on: ubuntu-22.04

@@ -3,10 +3,9 @@ mod parse;
 
 use std::path::{Component, Path, PathBuf};
 
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_tool::path::{display_path, normalize};
-use hya_tool::tool::obj_schema;
+use hya_bundle_native_v3::obj_schema;
+use hya_bundle_native_v3::path::{display_path, normalize};
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -14,8 +13,10 @@ use std::sync::Arc;
 
 use crate::lsp_post_edit;
 use crate::service::CodingExtrasState;
-use hya_tool::{Action, ProjectScope, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError};
+use hya_bundle_native_v3::ProjectScope;
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::{Action, Resource};
 
 pub(crate) struct ApplyPatchTool {
     state: Arc<CodingExtrasState>,
@@ -34,13 +35,8 @@ struct ApplyPatchInput {
     patch_text: String,
 }
 
-#[async_trait]
-impl Tool for ApplyPatchTool {
-    fn name(&self) -> &str {
-        "apply_patch"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl ApplyPatchTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "apply_patch",
             "Apply an Compat-style patch envelope to files.",
@@ -54,7 +50,22 @@ impl Tool for ApplyPatchTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) fn targets(workdir: &Path, input: Value) -> Result<Vec<String>, ToolError> {
+        let input: ApplyPatchInput =
+            serde_json::from_value(input).map_err(|err| ToolError::Input(err.to_string()))?;
+        let hunks = parse::parse_patch(&input.patch_text).map_err(ToolError::Input)?;
+        hunks
+            .iter()
+            .flat_map(|hunk| std::iter::once(hunk.path()).chain(hunk.move_path()))
+            .map(|path| resolve_workdir_path(workdir, path).map(|path| display_path(&path)))
+            .collect()
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         let input: ApplyPatchInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         let hunks = parse::parse_patch(&input.patch_text).map_err(ToolError::Input)?;
@@ -64,7 +75,7 @@ impl Tool for ApplyPatchTool {
 
         // Every target must lie inside a Project root (ADR-0026), judged after
         // symlink resolution, before any permission ask or file I/O.
-        let scope = ProjectScope::for_ctx(ctx);
+        let scope = ProjectScope::new(&ctx.workdir, &ctx.workspace_roots);
         for hunk in &hunks {
             ensure_in_project(&scope, &ctx.workdir, hunk.path())?;
             if let Some(move_path) = hunk.move_path() {
@@ -73,19 +84,20 @@ impl Tool for ApplyPatchTool {
         }
         for hunk in &hunks {
             let path = resolve_workdir_path(&ctx.workdir, hunk.path())?;
-            ctx.permission
-                .assert(Action::Edit, Resource::Path(display_path(&path)))
+            ctx.permission(Action::Edit, Resource::Path(display_path(&path)))
                 .await?;
             if let Some(move_path) = hunk.move_path() {
                 let move_path = resolve_workdir_path(&ctx.workdir, move_path)?;
-                ctx.permission
-                    .assert(Action::Edit, Resource::Path(display_path(&move_path)))
+                ctx.permission(Action::Edit, Resource::Path(display_path(&move_path)))
                     .await?;
             }
         }
 
         let mut summaries = Vec::with_capacity(hunks.len());
         for hunk in hunks {
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
             summaries.push(apply::apply_hunk(&ctx.workdir, hunk).await?);
         }
         // Format and diagnose the files as the whole patch left them: a later

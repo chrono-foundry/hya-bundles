@@ -3,15 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use hya_proto::{SessionId, ToolSchema};
-use hya_runtime_abi::HostRuntime;
-use hya_tool::tool::obj_schema;
-use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
+use crate::NetworkCall;
+use hya_bundle_native_v3::permission;
+use hya_bundle_sdk::{Action, Resource, ToolError};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{NetworkPlane, WebSearchConfig, WebSearchProvider};
@@ -28,14 +25,13 @@ const PARALLEL_URL: &str = "https://search.parallel.ai/mcp";
 /// Built-in `websearch` tool owned by `hya/network`.
 pub struct WebSearchTool {
     plane: Arc<NetworkPlane>,
-    runtime: Option<Arc<dyn HostRuntime>>,
 }
 
 impl WebSearchTool {
-    /// Construct a `websearch` tool backed by `plane` and optional `runtime`.
+    /// Construct a `websearch` tool backed by `plane`.
     #[must_use]
-    pub fn new(plane: Arc<NetworkPlane>, runtime: Option<Arc<dyn HostRuntime>>) -> Self {
-        Self { plane, runtime }
+    pub fn new(plane: Arc<NetworkPlane>) -> Self {
+        Self { plane }
     }
 }
 
@@ -65,33 +61,16 @@ enum SearchType {
     Deep,
 }
 
-#[async_trait]
-impl Tool for WebSearchTool {
-    fn name(&self) -> &str {
-        "websearch"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        obj_schema(
-            "websearch",
-            &include_str!("websearch.txt")
-                .replace("{{year}}", &OffsetDateTime::now_utc().year().to_string()),
-            json!({
-                "query": { "type": "string", "description": "Websearch query" },
-                "numResults": { "type": "number", "description": "Number of search results to return (default: 8)" },
-                "livecrawl": { "type": "string", "enum": ["fallback", "preferred"], "description": "Live crawl mode - 'fallback': use live crawling as backup if cached content unavailable, 'preferred': prioritize live crawling (default: 'fallback')" },
-                "type": { "type": "string", "enum": ["auto", "fast", "deep"], "description": "Search type - 'auto': balanced search (default), 'fast': quick results, 'deep': comprehensive search" },
-                "contextMaxCharacters": { "type": "number", "description": "Maximum characters for context string optimized for LLMs (default: 10000)" }
-            }),
-            &["query"],
-        )
-    }
-
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if ctx.cancel.is_cancelled() {
+impl WebSearchTool {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &NetworkCall<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
+        if ctx.host.cancellation().is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let cfg = self.plane.effective_config(self.runtime.as_deref()).await;
+        let cfg = self.plane.config();
         if !cfg.websearch.enabled {
             return Err(ToolError::Other(
                 "websearch is disabled by hya/network configuration".to_string(),
@@ -99,12 +78,21 @@ impl Tool for WebSearchTool {
         }
         let input: WebSearchInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
-        ctx.permission
-            .assert(Action::WebSearch, Resource::WebSearch(input.query.clone()))
-            .await?;
+        permission(
+            ctx.host,
+            Action::WebSearch,
+            Resource::WebSearch(input.query.clone()),
+        )
+        .await?;
         let provider = cfg.websearch.provider;
-        let result =
-            call_provider(&cfg.websearch, provider, &input, ctx.session, &ctx.cancel).await?;
+        let result = call_provider(
+            &cfg.websearch,
+            provider,
+            &input,
+            ctx.session,
+            ctx.host.cancellation(),
+        )
+        .await?;
         Ok(json!({
             "title": format!("{}: {}", provider.label(), input.query),
             "output": result.unwrap_or_else(|| "No search results found. Please try a different query.".to_string()),
@@ -117,7 +105,7 @@ async fn call_provider(
     config: &WebSearchConfig,
     provider: WebSearchProvider,
     input: &WebSearchInput,
-    session: Option<SessionId>,
+    session: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, ToolError> {
     if cancel.is_cancelled() {
@@ -207,7 +195,7 @@ fn exa_arguments(input: &WebSearchInput) -> Value {
     value
 }
 
-fn parallel_arguments(input: &WebSearchInput, session: Option<SessionId>) -> Value {
+fn parallel_arguments(input: &WebSearchInput, session: Option<&str>) -> Value {
     let mut value = json!({
         "objective": input.query,
         "search_queries": [input.query],

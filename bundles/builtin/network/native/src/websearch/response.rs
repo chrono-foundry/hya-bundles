@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use hya_tool::ToolError;
+use hya_bundle_sdk::ToolError;
 
 pub(crate) fn parse_response(body: &str) -> Result<Option<String>, ToolError> {
     let trimmed = body.trim();

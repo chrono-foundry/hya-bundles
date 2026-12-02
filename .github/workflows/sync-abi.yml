@@ -48,7 +48,8 @@ jobs:
           updated["abi_release_tag"] = tag
           updated["abi_semver"] = abi_semver
           updated["abi_contract_digest"] = contract
-          updated["hya_ref"] = tag
+          if abi_semver.split(".", 1)[0] != "2":
+              raise SystemExit("abi-contract.lock must describe the lockstep ABI v2 SDK")
           updated["rust_toolchain"] = toolchain
 
           changed = updated != pin

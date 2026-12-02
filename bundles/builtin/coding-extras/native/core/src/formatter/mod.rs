@@ -12,6 +12,11 @@ use std::process::Stdio;
 
 use async_trait::async_trait;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+tokio::task_local! {
+    pub(crate) static FORMAT_CANCEL: CancellationToken;
+}
 
 use command::{FormatterCommand, builtin_enabled, command_for_definition};
 use definition::definitions_for_config;
@@ -78,12 +83,12 @@ fn dotted_extension(file: &Path) -> Option<String> {
 }
 
 async fn run_formatter(
-    command: FormatterCommand,
+    formatter: FormatterCommand,
     workdir: &Path,
     file: &Path,
 ) -> Result<(), FormatterError> {
     let file = file.to_string_lossy();
-    let argv: Vec<String> = command
+    let argv: Vec<String> = formatter
         .argv
         .into_iter()
         .map(|part| part.replace("$FILE", &file))
@@ -99,21 +104,38 @@ async fn run_formatter(
     } else {
         program_path
     };
-    let status = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(workdir)
-        .envs(command.environment)
+        .kill_on_drop(true)
+        .envs(formatter.environment)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map_err(|error| {
-            FormatterError(format!(
-                "formatter spawn failed: {}: {error}",
-                program.display()
-            ))
-        })?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|error| {
+        FormatterError(format!(
+            "formatter spawn failed: {}: {error}",
+            program.display()
+        ))
+    })?;
+    let cancel = FORMAT_CANCEL.try_with(Clone::clone).unwrap_or_default();
+    let status = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+                // SAFETY: this formatter was launched as its own process group leader.
+                unsafe { libc::kill(-pid, libc::SIGKILL); }
+            }
+            child.kill().await.map_err(|error| FormatterError(format!("stop formatter: {error}")))?;
+            return Err(FormatterError("formatter cancelled".into()));
+        }
+        status = child.wait() => status,
+    }
+    .map_err(|error| FormatterError(format!("wait for formatter: {error}")))?;
     if !status.success() {
         return Err(FormatterError(format!(
             "formatter exited with {status}: {}",
