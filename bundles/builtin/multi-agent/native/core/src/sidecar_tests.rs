@@ -13,14 +13,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use async_trait::async_trait;
-use hya_proto::{AgentName, FinishCause, FinishReason, ModelRef, SessionId};
-use hya_runtime_abi::{
+use crate::runtime_types::{
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, NativeHook as _,
-    NativeSessionCloseInput, NativeTurnStopInput, SIDECAR_LOST, TurnOutcome, TurnSpawnRequest,
-    TurnStartRequest, TurnStatus,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, NativeSessionCloseInput,
+    NativeTurnStopInput, SIDECAR_LOST, TurnOutcome, TurnStartRequest, TurnStatus,
 };
+use async_trait::async_trait;
+use hya_bundle_sdk::{AgentName, FinishCause, FinishReason, ModelRef, SessionId};
 use tokio_util::sync::CancellationToken;
 
 use crate::governor::SubagentLimits;
@@ -38,10 +37,6 @@ struct LossHost {
 
 #[async_trait]
 impl HostTurnRunner for LossHost {
-    async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        self.inner.spawn_session(request).await
-    }
-
     async fn run_turn(
         &self,
         request: TurnStartRequest,
@@ -56,23 +51,14 @@ impl HostTurnRunner for LossHost {
         Ok(outcome)
     }
 
-    async fn stop_fenced_sidecar(&self, _claim: hya_proto::ActorClaim) -> Result<(), HostError> {
+    async fn stop_fenced_sidecar(
+        &self,
+        _claim: hya_bundle_sdk::ActorClaim,
+    ) -> Result<(), HostError> {
         if self.fail_stop.load(Ordering::SeqCst) {
             return Err(HostError::Internal("late loss stop failed".into()));
         }
         Ok(())
-    }
-
-    async fn spawn_session_and_run(
-        &self,
-        request: TurnSpawnRequest,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        self.inner.spawn_session_and_run(request, cancel).await
-    }
-
-    async fn steer_turn(&self, session: SessionId, message: String) -> Result<(), HostError> {
-        self.inner.steer_turn(session, message).await
     }
 
     async fn cancel_turn(
@@ -91,8 +77,8 @@ impl HostTurnRunner for LossHost {
         self.inner.user_text(session, text).await
     }
 
-    fn drain_cause(&self) -> Option<FinishCause> {
-        self.inner.drain_cause()
+    async fn drain_cause(&self) -> Result<Option<FinishCause>, HostError> {
+        self.inner.drain_cause().await
     }
 }
 

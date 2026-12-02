@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use hya_proto::{ActorClaim, PartProjection, Projection, Role, SessionId};
-use hya_runtime_abi::HostError;
+use crate::runtime_types::HostError;
+use hya_bundle_sdk::{ActorClaim, PartProjection, Projection, Role, SessionId};
 
 use super::team::Team;
 use super::{Supervisor, handle_in, lineage, mail};
@@ -126,7 +126,7 @@ impl Supervisor {
         let (root, _) = lineage(host.as_ref(), session).await?;
         let team = store::team(host.as_ref(), root).await?;
         let handle = handle_in(&team, root, session)?;
-        if !super::inbox::report_allowed(super::inbox::policy(host.as_ref(), session)) {
+        if !super::inbox::report_allowed(super::inbox::policy(host.as_ref(), session).await) {
             return Err(HostError::InvalidInput(
                 "channel policy denies report for this agent".into(),
             ));

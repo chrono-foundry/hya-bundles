@@ -7,11 +7,11 @@
 
 use std::fmt::Write as _;
 
-use hya_proto::{
+use crate::runtime_types::{HostRuntime, ModelCallRequest};
+use hya_bundle_sdk::{
     Message, MessageId, ModelRef, Part, PartId, PartProjection, Projection, Role, SessionId,
     TokenUsage, UsagePurpose,
 };
-use hya_runtime_abi::{HostRuntime, ModelCallRequest};
 
 use crate::model::{HandoffProjection, TeamState};
 use tokio_util::sync::CancellationToken;
@@ -35,20 +35,17 @@ terse bullets over paragraphs.";
 /// The member's previous handoff; an undecodable state counts as none, so
 /// the next handoff degrades instead of failing the archive.
 fn handoff_projection(projection: &Projection) -> Option<HandoffProjection> {
-    TeamState::of(projection).ok()?.handoff
+    TeamState::of(projection)
+        .ok()?
+        .handoff
+        .map(std::sync::Arc::unwrap_or_clone)
 }
 
 /// Output token cap used when no explicit override is supplied.
 pub const DEFAULT_HANDOFF_MAX_TOKENS: u32 = 4_096;
 
-/// Bundle whose config holds the handoff cap (`summary_max_tokens`), where
-/// users set it before the handoff moved into this bundle.
-pub const HANDOFF_CAP_BUNDLE_ID: &str = "hya/compaction";
-
-/// The handoff output cap: `summary_max_tokens` from `compaction`, the
-/// [`HANDOFF_CAP_BUNDLE_ID`] config (under `compaction:` or at the top),
-/// then `HYA_COMPACTION_SUMMARY_MAX_TOKENS`; an unset or unparseable value
-/// keeps the one before it.
+/// Read `summary_max_tokens` from the multi-agent bundle's config, at the
+/// top level or under `compaction`. The existing environment override wins.
 pub fn handoff_max_tokens(
     compaction: &serde_json::Value,
     env: impl Fn(&str) -> Option<String>,
@@ -231,11 +228,11 @@ fn projection_to_messages(projection: &Projection) -> Vec<Message> {
                     agent: msg
                         .agent
                         .clone()
-                        .unwrap_or_else(|| hya_proto::AgentName::new("hya-task")),
+                        .unwrap_or_else(|| hya_bundle_sdk::AgentName::new("hya-task")),
                     model: msg
                         .model
                         .clone()
-                        .unwrap_or_else(|| hya_proto::ModelRef::new("unknown/model")),
+                        .unwrap_or_else(|| hya_bundle_sdk::ModelRef::new("unknown/model")),
                     parts: vec![part],
                     last_step_start: None,
                     last_round: None,

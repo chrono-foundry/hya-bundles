@@ -2,8 +2,8 @@
 //! their interrupted work, and stage their episodes. The episodes start at
 //! `runtime.restored`, after the restore turns own their root leases.
 
-use hya_proto::{OwnerRunId, SessionId};
-use hya_runtime_abi::{HostError, HostRuntime};
+use crate::runtime_types::{HostError, HostRuntime};
+use hya_bundle_sdk::{OwnerRunId, SessionId};
 
 use super::team::Slot;
 use super::{Supervisor, lineage, lock};
@@ -13,7 +13,7 @@ use crate::store::{self, Recovered};
 pub(crate) struct Staged {
     root: SessionId,
     handle: String,
-    agent: hya_proto::AgentName,
+    agent: hya_bundle_sdk::AgentName,
     lease: FencedActorLease,
     pending: bool,
 }
@@ -130,7 +130,7 @@ impl Supervisor {
             slot.cursor = team.cursor(&member.handle);
             slot.pending =
                 member.pending || team.unread(&member.handle, slot.cursor).next().is_some();
-            registration.install_episode(actor, slot);
+            registration.install_episode(actor, slot).await;
             count += 1;
             if !roots.contains(&root) {
                 roots.push(root);
@@ -185,10 +185,10 @@ impl Supervisor {
                 .messages
                 .iter()
                 .rev()
-                .find(|message| message.role == hya_proto::Role::Assistant)
+                .find(|message| message.role == hya_bundle_sdk::Role::Assistant)
                 .is_some_and(|message| {
-                    message.finish == Some(hya_proto::FinishReason::Cancelled)
-                        && message.cause == Some(hya_proto::FinishCause::Shutdown)
+                    message.finish == Some(hya_bundle_sdk::FinishReason::Cancelled)
+                        && message.cause == Some(hya_bundle_sdk::FinishCause::Shutdown)
                 })
             {
                 interrupted.push(handle);

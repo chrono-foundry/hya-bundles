@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use hya_proto::{ActorClaim, AgentName, Event, MemberId, ModelRef, SessionId, ToolCallId};
-use hya_runtime_abi::{HostError, HostRuntime, ResolvedModelRoute};
+use crate::runtime_types::{HostError, HostRuntime, ResolvedModelRoute};
+use hya_bundle_sdk::{ActorClaim, AgentName, Event, MemberId, ModelRef, SessionId, ToolCallId};
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -279,7 +279,7 @@ impl Supervisor {
                     slot.initial = Some((parent_path.clone(), spec.directive.clone()));
                 }
             }
-            registration.install_episode(session, slot);
+            registration.install_episode(session, slot).await;
             spawned.push(SpawnedMember {
                 session,
                 handle,
@@ -397,7 +397,7 @@ impl Supervisor {
             slot.activation = Some(Activation::new(boundary, done));
             slot.initial = initial;
         }
-        registration.install_episode(child, slot);
+        registration.install_episode(child, slot).await;
         drop(write);
         self.set_released(root, handle, false);
         Ok((true, sent))

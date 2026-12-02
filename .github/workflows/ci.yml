@@ -70,6 +70,7 @@ jobs:
             -p hya-goal -p hya-loop -p hya-session-title -p hya-compaction \
             -p hya-agent-channels -p hya-agent-channels-core \
             -p hya-workflow -p hya-workflow-core -p hya-bundle-iteration-driver \
+            -p hya-multi-agent -p hya-multi-agent-core \
             -p hya-bundle-file-diff -p hya-bundle-native-v3 \
             --features hya-bundle-native-v3/test-support
           python3 scripts/package.py "$xtask" portable dist
@@ -78,6 +79,9 @@ jobs:
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
+          curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 scripts/test-native-v3.py "$HYA_BIN" dist --multi-agent
   javascript:
     needs: pin
     runs-on: ubuntu-22.04

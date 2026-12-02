@@ -8,10 +8,10 @@
 
 use std::collections::HashSet;
 
-use hya_bundle::PreparedAgent;
-use hya_proto::{AgentName, ModelRef, SessionId};
-use hya_runtime_abi::{AgentCallOptions, HostError, HostRuntime, ModelCatalogSnapshot};
-use hya_tool::AgentDef;
+use crate::runtime_types::{AgentCallOptions, HostError, HostRuntime, ModelCatalogSnapshot};
+use crate::tool_context::AgentDef;
+use hya_bundle_sdk::bundle::PreparedAgent;
+use hya_bundle_sdk::{AgentName, ModelRef, SessionId};
 
 /// Default general-purpose worker agent spawned when `subagent_type` is empty.
 pub const TASK_AGENT_ID: &str = "hya-task";
@@ -402,8 +402,8 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use hya_bundle::{AgentRole, HandoffPolicy, ModelPolicy, ResourceView};
-    use hya_runtime_abi::ModelCatalogEntry;
+    use crate::runtime_types::ModelCatalogEntry;
+    use hya_bundle_sdk::bundle::{AgentRole, HandoffPolicy, ModelPolicy, ResourceView};
 
     use super::*;
 

@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
+use crate::runtime_types::HostError;
+use crate::tool_context::obj_schema;
+use crate::tool_context::{Notices, Tool, ToolCtx, ToolResultPolicy};
 use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_runtime_abi::HostError;
-use hya_tool::tool::obj_schema;
-use hya_tool::{Notices, Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::ToolSchema;
 use serde_json::{Value, json};
 
 use crate::model::ReportOutcome;
@@ -23,7 +24,7 @@ fn tool_error(error: HostError) -> ToolError {
     }
 }
 
-fn session(ctx: &ToolCtx, tool: &str) -> Result<hya_proto::SessionId, ToolError> {
+fn session(ctx: &ToolCtx<'_>, tool: &str) -> Result<hya_bundle_sdk::SessionId, ToolError> {
     ctx.session
         .ok_or_else(|| ToolError::Other(format!("{tool} requires a session")))
 }
@@ -70,7 +71,7 @@ impl Tool for ReportTool {
         true
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    async fn execute(&self, ctx: &ToolCtx<'_>, input: Value) -> Result<Value, ToolError> {
         let result = input
             .get("result")
             .and_then(Value::as_str)
@@ -129,7 +130,7 @@ impl Tool for ArchiveTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    async fn execute(&self, ctx: &ToolCtx<'_>, input: Value) -> Result<Value, ToolError> {
         let target = input
             .get("target")
             .and_then(Value::as_str)
@@ -212,8 +213,9 @@ impl Tool for WaitTool {
         }
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let spec = WaitSpec::parse(&input, self.supervisor.channels())?;
+    async fn execute(&self, ctx: &ToolCtx<'_>, input: Value) -> Result<Value, ToolError> {
+        let mut spec = WaitSpec::parse(&input, self.supervisor.channels())?;
+        spec.timeout = crate::tool_context::cap_wait_timeout(ctx.host, spec.timeout)?;
         let caller = session(ctx, "wait")?;
         let (outcome, ack) = tokio::select! {
             biased;
@@ -221,8 +223,7 @@ impl Tool for WaitTool {
             result = self.supervisor.wait_for_members(caller, spec) => result.map_err(tool_error)?,
         };
         if let Some(ack) = ack {
-            self.supervisor
-                .stage_wait_ack(caller, ctx.operation.source_tool_call_id(), ack);
+            self.supervisor.stage_wait_ack(caller, ctx.call, ack);
         }
         Ok(outcome.to_tool_result())
     }

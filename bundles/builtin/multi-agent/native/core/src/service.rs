@@ -5,9 +5,8 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_proto::SessionId;
-use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+use crate::runtime_types::{HostError, HostRuntime};
+use hya_bundle_sdk::SessionId;
 
 use crate::claims::MULTI_AGENT_BUNDLE_ID;
 use crate::model::{ArchivedEntry, MemberProjection, RosterEntry, TeamState, scope};
@@ -92,17 +91,17 @@ pub async fn list_members(
     let session_team = TeamState::of(&session_proj)?;
     let (members, roster, archived) = if root == session {
         (
-            session_team.members,
-            session_team.roster.into_values().collect(),
-            session_team.archived.into_values().collect(),
+            session_team.members.as_ref().clone(),
+            session_team.roster.values().cloned().collect(),
+            session_team.archived.values().cloned().collect(),
         )
     } else {
         let root_proj = runtime.session_store().read_projection(root).await?;
         let root_team = TeamState::of(&root_proj)?;
         (
-            session_team.members,
-            root_team.roster.into_values().collect(),
-            root_team.archived.into_values().collect(),
+            session_team.members.as_ref().clone(),
+            root_team.roster.values().cloned().collect(),
+            root_team.archived.values().cloned().collect(),
         )
     };
     Ok(MembersSnapshot {
@@ -138,7 +137,7 @@ pub async fn search_archived(
     };
     let needle = query.trim().to_ascii_lowercase();
     let mut rows = Vec::new();
-    for (path, entry) in &team.archived {
+    for (path, entry) in team.archived.iter() {
         if scope::parent_path(path) != Some(handle) {
             continue;
         }
@@ -213,55 +212,37 @@ impl SupervisorService {
     }
 }
 
-#[async_trait]
-impl NativeService for SupervisorService {
-    fn id(&self) -> &str {
-        MULTI_AGENT_SERVICE_ID
-    }
-
-    async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+impl SupervisorService {
+    pub(crate) async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
         let config = runtime
             .catalog_reader()
             .bundle_config(MULTI_AGENT_BUNDLE_ID)
             .await?;
         let limits = crate::governor::limits_from(&config, |name| std::env::var(name).ok())?;
-        let compaction = if runtime
-            .extension_registry()
-            .has_bundle(crate::handoff::HANDOFF_CAP_BUNDLE_ID)
-            .await?
-        {
-            runtime
-                .catalog_reader()
-                .bundle_config(crate::handoff::HANDOFF_CAP_BUNDLE_ID)
-                .await?
-        } else {
-            serde_json::Value::Null
-        };
         let handoff_max_tokens =
-            crate::handoff::handoff_max_tokens(&compaction, |name| std::env::var(name).ok());
+            crate::handoff::handoff_max_tokens(&config, |name| std::env::var(name).ok());
         self.supervisor
             .start(runtime, limits, handoff_max_tokens)
             .await
     }
 
-    async fn stop(&self) -> Result<(), HostError> {
-        // Members end with the host's drain cause: a failed lead or a user
-        // interrupt reads differently from a plain shutdown.
-        let cause = self
-            .supervisor
-            .host()
-            .ok()
-            .and_then(|host| host.turn_runner().drain_cause())
-            .unwrap_or(hya_proto::FinishCause::Shutdown);
-        self.supervisor.stop(cause).await;
-        Ok(())
+    pub(crate) async fn stop(&self) -> Result<(), HostError> {
+        let host = self.supervisor.host()?;
+        let cause = host.turn_runner().drain_cause().await;
+        self.supervisor
+            .stop(
+                cause
+                    .as_ref()
+                    .ok()
+                    .copied()
+                    .flatten()
+                    .unwrap_or(hya_bundle_sdk::FinishCause::Shutdown),
+            )
+            .await;
+        cause.map(drop)
     }
 
-    async fn health(&self) -> ServiceHealth {
-        if self.supervisor.host().is_ok() {
-            ServiceHealth::healthy("ready")
-        } else {
-            ServiceHealth::unhealthy("stopped")
-        }
+    pub(crate) fn is_started(&self) -> bool {
+        self.supervisor.host().is_ok()
     }
 }

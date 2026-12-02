@@ -1,31 +1,40 @@
-//! Lockstep Native Runtime ABI v2 `cdylib` entry point for `hya/multi-agent`.
+//! Native ABI v3 entry point for `hya/multi-agent`.
 
 pub use hya_multi_agent_core::*;
 
-hya_runtime_abi::export_native_bundle_v2!(|out| {
-    hya_multi_agent_core::register_bundle(out);
-});
+hya_bundle_sdk::export_native_bundle_v3!(MultiAgent, id = "hya/multi-agent", version = "0.2.0");
 
 #[cfg(test)]
 mod tests {
+    use hya_bundle_sdk::{BundleAuthor, wire::handshake::registration::Descriptor};
+
     #[test]
     fn cdylib_registers_multi_agent_extensions() {
-        let mut regs = hya_runtime_abi::NativeRegistrations::default();
-        hya_multi_agent_core::register_bundle(&mut regs);
-        assert_eq!(regs.services.len(), 1);
-        assert_eq!(regs.tools.len(), 6);
-        assert_eq!(regs.hooks.len(), 1);
-        assert_eq!(regs.api_handlers.len(), 1);
-        assert_eq!(regs.projection_reducers.len(), 1);
-        // The host namespaces the declared point; without it `invoke_hook`
-        // refuses the spawn point.
+        let descriptor = super::MultiAgent::new().describe();
+        let mut tools = 0;
+        let mut hooks = 0;
+        let mut apis = 0;
+        let mut reducers = 0;
+        for registration in descriptor.registrations {
+            match registration.descriptor {
+                Some(Descriptor::Tool(_)) => tools += 1,
+                Some(Descriptor::Hook(registration)) => {
+                    hooks += 1;
+                    assert_eq!(registration.declared_points, [super::contract::SPAWN_POINT]);
+                }
+                Some(Descriptor::Api(_)) => apis += 1,
+                Some(Descriptor::Reducer(_)) => reducers += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((tools, hooks, apis, reducers), (6, 1, 1, 1));
         assert_eq!(
-            format!(
-                "{}:{}",
-                hya_multi_agent_core::model::BUNDLE_ID,
-                regs.hook_points.join(",")
-            ),
-            hya_multi_agent_core::contract::SPAWN_POINT
+            descriptor
+                .exports
+                .iter()
+                .filter(|e| e.interface.ends_with(".Service"))
+                .count(),
+            1
         );
     }
 }

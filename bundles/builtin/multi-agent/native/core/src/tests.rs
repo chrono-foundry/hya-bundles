@@ -3,25 +3,24 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use hya_bundle::{Bundle, PreparedAgent};
-use hya_proto::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, PartId, Projection, ProjectionReducerRegistry, Role, SessionId, SessionKind,
-    now_millis,
-};
-use hya_runtime_abi::{
-    BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
+use crate::runtime_types::{
+    BundleApiInvocation, BundleApiResult, BundleClaimLease, BundleClaimRequest, BundleStateEntry,
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
     HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, ProjectionReducer as _,
-    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
+    ModelCallResponse, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnStartRequest,
     TurnStatus,
 };
-use hya_tool::{AgentDef, PermissionModel, PermissionPlane, PermissionRules, Tool, ToolCtx};
+use crate::testkit::{allow_task, tool_context};
+use crate::tool_context::{AgentDef, Tool};
+use async_trait::async_trait;
+use hya_bundle_sdk::bundle::PreparedAgent;
+use hya_bundle_sdk::test_host::TestHost;
+use hya_bundle_sdk::{
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef,
+    OwnerRunId, PartId, Projection, Role, SessionId, SessionKind, now_millis,
+};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{
@@ -30,10 +29,10 @@ use crate::model::{
 };
 use crate::{
     ArchiveTool, ArchivedAgentRow, HandleNamer, HandleRng, ListAgentsTool, MAX_SUBAGENT_DEPTH,
-    SearchAgentTool, SubagentGovernor, SubagentLimits, TaskTool, TeamCheckpoint,
-    TerminalHandoffOptions, acquire_actor_claim, build_handoff_messages, generate_terminal_handoff,
-    list_active_actor_claims, load_team_checkpoint, mint_leaf, operator_names, read_actor_claim,
-    recover_stale_actor_claims, release_actor_claim, renew_actor_claim, save_team_checkpoint,
+    SearchAgentTool, TaskTool, TeamCheckpoint, TerminalHandoffOptions, acquire_actor_claim,
+    build_handoff_messages, generate_terminal_handoff, list_active_actor_claims,
+    load_team_checkpoint, mint_leaf, operator_names, read_actor_claim, recover_stale_actor_claims,
+    release_actor_claim, renew_actor_claim, save_team_checkpoint,
 };
 
 struct MockHost {
@@ -97,44 +96,9 @@ impl MockHost {
             .get(&session)
             .cloned()
             .unwrap_or_default();
-        let mut reducers = ProjectionReducerRegistry::new();
-        reducers = reducers.with_reducer(Arc::new(LocalReducerBridge));
-        let mut proj = Projection::default();
-        for env in &envelopes {
-            proj.apply_with(env, &reducers);
-        }
-        proj
-    }
-}
-
-struct LocalReducerBridge;
-
-impl hya_proto::ProjectionReducer for LocalReducerBridge {
-    fn bundle_id(&self) -> &str {
-        BUNDLE_MULTI_AGENT
-    }
-
-    fn fold_extension(
-        &self,
-        projection: &mut Projection,
-        session: SessionId,
-        kind: &str,
-        payload: &Value,
-    ) {
-        let reducer = crate::fold::TeamReducer;
-        let state = projection
-            .extensions
-            .entry(BUNDLE_MULTI_AGENT.to_string())
-            .or_insert_with(|| reducer.initial_state());
-        let ctx = ExtensionEventContext {
-            session,
-            seq: EventSeq(projection.last_seq),
-            ts_millis: 0,
-            bundle: BUNDLE_MULTI_AGENT.to_string(),
-            kind: kind.to_string(),
-            payload: payload.clone(),
-        };
-        let _ = reducer.apply(state, &ctx);
+        let host = TestHost::new(BUNDLE_MULTI_AGENT);
+        host.seed(session, envelopes);
+        crate::testkit::fold_log(&host, session)
     }
 }
 
@@ -175,7 +139,7 @@ impl HostSessionStore for MockHost {
         if let Some(claim) = claim {
             let claims = self.claims.lock().unwrap();
             let active = claims.get(&(
-                hya_runtime_abi::SESSION_FENCE_CLAIMS.to_string(),
+                crate::runtime_types::SESSION_FENCE_CLAIMS.to_string(),
                 claim.actor_id.to_string(),
             ));
             let valid = active.is_some_and(|lease| {
@@ -261,8 +225,8 @@ impl HostSessionStore for MockHost {
         Ok(Vec::new())
     }
 
-    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        Some(self.owner)
+    async fn runtime_owner_id(&self) -> Result<Option<OwnerRunId>, HostError> {
+        Ok(Some(self.owner))
     }
 }
 
@@ -303,35 +267,6 @@ impl HostBundleStorage for MockHost {
             entry.clone(),
         );
         Ok(entry)
-    }
-
-    async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .remove(&(bundle.to_string(), scope.to_string(), key.to_string()))
-            .is_some())
-    }
-
-    async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|e| {
-                e.bundle == bundle
-                    && e.scope == scope
-                    && prefix.is_none_or(|p| e.key.starts_with(p))
-            })
-            .cloned()
-            .collect())
     }
 
     async fn acquire_claim(
@@ -418,10 +353,6 @@ impl HostBundleStorage for MockHost {
 
 #[async_trait]
 impl HostTurnRunner for MockHost {
-    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        Ok(SessionId::new())
-    }
-
     async fn run_turn(
         &self,
         request: TurnStartRequest,
@@ -435,25 +366,6 @@ impl HostTurnRunner for MockHost {
             error: None,
             route_outcomes: Vec::new(),
         })
-    }
-
-    async fn spawn_session_and_run(
-        &self,
-        _request: TurnSpawnRequest,
-        _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Ok(TurnOutcome {
-            session: SessionId::new(),
-            message_id: None,
-            finish_reason: Some(FinishReason::Stop),
-            output_text: String::new(),
-            error: None,
-            route_outcomes: Vec::new(),
-        })
-    }
-
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        Ok(())
     }
 
     async fn cancel_turn(
@@ -489,36 +401,11 @@ impl HostModelCaller for MockHost {
             None => Err(HostError::Unavailable("no mock model reply".into())),
         }
     }
-
-    async fn stream(
-        &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("stream unused".into()))
-    }
-
-    async fn compact_window(
-        &self,
-        _model: &ModelRef,
-        _messages: &[Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
 }
 
 #[async_trait]
 impl HostEventBus for MockHost {
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        let _ = self.bus.send(envelope);
-        Ok(())
-    }
-
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         Ok(self.bus.subscribe())
     }
 
@@ -538,9 +425,6 @@ impl HostEventBus for MockHost {
 
 #[async_trait]
 impl HostCatalogReader for MockHost {
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
     async fn get_agent(
         &self,
         _name: &AgentName,
@@ -548,34 +432,13 @@ impl HostCatalogReader for MockHost {
     ) -> Result<Option<PreparedAgent>, HostError> {
         Ok(None)
     }
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<hya_tool::SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(None)
-    }
     async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
         Ok(self.bundle_cfg.lock().unwrap().clone())
-    }
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
     }
 }
 
 #[async_trait]
 impl HostExtensionRegistry for MockHost {
-    async fn list_extensions(
-        &self,
-        _kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
     async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
         Ok(true)
     }
@@ -583,15 +446,6 @@ impl HostExtensionRegistry for MockHost {
         &self,
         _call: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
         Err(HostError::Unavailable("unused".into()))
     }
 }
@@ -620,23 +474,23 @@ impl HostRuntime for MockHost {
     }
 }
 
-#[test]
-fn governor_enforces_clamped_concurrency_and_fixed_depth() {
+#[tokio::test]
+async fn host_stream_policy_counts_root_and_subagents_and_keeps_fixed_depth() {
+    let host = TestHost::new(BUNDLE_MULTI_AGENT);
+    crate::governor::configure_streams(&host.context())
+        .await
+        .unwrap();
+    let policy = host.governor().unwrap();
     assert_eq!(MAX_SUBAGENT_DEPTH, 2);
-    let clamped_low = SubagentGovernor::new(SubagentLimits {
-        max_concurrency: 0,
-        ..SubagentLimits::default()
-    });
-    assert_eq!(clamped_low.limits().max_concurrency, 1);
-    assert_eq!(clamped_low.max_depth(), 2);
-
-    let clamped_high = SubagentGovernor::new(SubagentLimits {
-        max_concurrency: 999,
-        ..SubagentLimits::default()
-    });
-    assert_eq!(clamped_high.limits().max_concurrency, 100);
-    assert_eq!(clamped_high.available_general_stream_permits(), 100);
-    assert_eq!(clamped_high.available_reserved_stream_permits(), 28);
+    assert_eq!(policy.total_capacity, 128);
+    assert_eq!(policy.tiers[0].reserved, 28);
+    assert_eq!(
+        policy.tiers[1..]
+            .iter()
+            .map(|row| row.reserved)
+            .sum::<u32>(),
+        100
+    );
 }
 
 #[test]
@@ -810,19 +664,15 @@ async fn native_tools_validate_schemas_and_execute() {
     assert_eq!(search.name(), "search_agent");
     assert_eq!(archive.name(), "archive");
 
-    let permission = PermissionPlane::new(PermissionRules::new(Vec::new()))
-        .0
-        .with_invocation_model(PermissionModel::Danger);
-    let mut ctx = ToolCtx::new(std::env::temp_dir(), permission, CancellationToken::new())
-        .with_extension(Arc::<[AgentDef]>::from([AgentDef {
-            name: "hya-scout".into(),
-            description: Some("Read-only scout".into()),
-            category: None,
-            mode: "subagent".into(),
-            effort: None,
-            effort_source: None,
-        }]));
-    ctx.session = Some(SessionId::new());
+    let host = TestHost::new(BUNDLE_MULTI_AGENT);
+    let call = host.context();
+    let mut ctx = tool_context(&call, Some(SessionId::new()));
+    ctx.roster = vec![AgentDef {
+        name: "hya-scout".into(),
+        description: Some("Read-only scout".into()),
+        mode: "subagent".into(),
+        ..Default::default()
+    }];
 
     let listed = list.execute(&ctx, json!({})).await.unwrap();
     assert_eq!(listed["metadata"]["count"], json!(1));
@@ -977,8 +827,8 @@ async fn recovery_and_capacity_ignore_fences_another_bundle_holds() {
     let root = SessionId::new();
     let foreign = host
         .bundle_storage()
-        .acquire_claim(hya_runtime_abi::BundleClaimRequest {
-            bundle: hya_runtime_abi::SESSION_FENCE_CLAIMS.to_string(),
+        .acquire_claim(crate::runtime_types::BundleClaimRequest {
+            bundle: crate::runtime_types::SESSION_FENCE_CLAIMS.to_string(),
             resource_key: SessionId::new().to_string(),
             owner_id: OwnerRunId::new().as_uuid().to_string(),
             ttl_millis: 0,
@@ -1003,7 +853,10 @@ async fn recovery_and_capacity_ignore_fences_another_bundle_holds() {
     assert_eq!(recovered[0].0.claim.actor_id, member.claim.actor_id);
     let still = host
         .bundle_storage()
-        .read_claim(hya_runtime_abi::SESSION_FENCE_CLAIMS, &foreign.resource_key)
+        .read_claim(
+            crate::runtime_types::SESSION_FENCE_CLAIMS,
+            &foreign.resource_key,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1022,24 +875,20 @@ async fn spawn_and_lifecycle_tools_session_requirement_overload_and_input_classi
     use crate::spawn::TaskTool;
     use crate::supervisor::Supervisor;
     use crate::testkit::FakeHost;
-    use hya_tool::{PermissionPlane, PermissionRules, Tool as _, ToolCtx, ToolError};
-    use std::path::PathBuf;
+    use hya_bundle_sdk::ToolError;
 
-    let make_ctx = |session: Option<SessionId>| {
-        let perm = PermissionPlane::new(PermissionRules::new(Vec::new()))
-            .0
-            .with_invocation_model(PermissionModel::Danger);
-        let mut ctx = ToolCtx::new(PathBuf::from("/tmp"), perm, CancellationToken::new())
-            .with_extension(Arc::<[AgentDef]>::from([AgentDef {
-                name: "hya-task".into(),
-                description: Some("Task worker".into()),
-                category: None,
-                mode: "subagent".into(),
-                effort: None,
-                effort_source: None,
-            }]));
-        ctx.session = session;
-        ctx
+    let sdk = TestHost::new(BUNDLE_MULTI_AGENT);
+    allow_task(&sdk);
+    let call = sdk.context();
+    let make_ctx = |session| {
+        let mut context = tool_context(&call, session);
+        context.roster = vec![AgentDef {
+            name: "hya-task".into(),
+            description: Some("Task worker".into()),
+            mode: "subagent".into(),
+            ..Default::default()
+        }];
+        context
     };
 
     // 1. Unstarted (disconnected) supervisor fails fast on all lifecycle and spawn tools.
@@ -1163,5 +1012,5 @@ async fn spawn_and_lifecycle_tools_session_requirement_overload_and_input_classi
         "unknown archive target must classify as ToolError::Input, got {bad_archive:?}"
     );
 
-    supervisor.stop(hya_proto::FinishCause::Shutdown).await;
+    supervisor.stop(hya_bundle_sdk::FinishCause::Shutdown).await;
 }

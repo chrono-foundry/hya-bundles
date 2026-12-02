@@ -5,10 +5,10 @@
 //! recovery and capacity act only on its own; team supervisor checkpoints
 //! live in `bundle_state` under bundle id `"hya/multi-agent"`.
 
-use hya_proto::{ActorClaim, ActorEpoch, OwnerRunId, SessionId};
-use hya_runtime_abi::{
+use crate::runtime_types::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, SESSION_FENCE_CLAIMS,
 };
+use hya_bundle_sdk::{ActorClaim, ActorEpoch, OwnerRunId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

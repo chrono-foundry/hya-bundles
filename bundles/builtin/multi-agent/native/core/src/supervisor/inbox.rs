@@ -1,7 +1,7 @@
 //! Which mail wakes a slot, and the team's reaction to new mail.
 
-use hya_proto::{ActorClaim, SessionId};
-use hya_runtime_abi::HostRuntime;
+use crate::runtime_types::HostRuntime;
+use hya_bundle_sdk::{ActorClaim, SessionId};
 
 use super::ending::Ending;
 use super::team::Team;
@@ -26,10 +26,11 @@ pub enum PolicyState {
 
 /// Read the published policy snapshot of `session`, distinguishing deliberate
 /// absence from storage/decode errors so corrupt policy state fails closed.
-pub fn policy(host: &dyn HostRuntime, session: SessionId) -> PolicyState {
+pub async fn policy(host: &dyn HostRuntime, session: SessionId) -> PolicyState {
     match host
         .bundle_storage()
         .get_transient_state(CHANNELS_BUNDLE_ID, session, CHANNEL_POLICY_KEY)
+        .await
     {
         Ok(None) => PolicyState::Absent,
         Ok(Some(value)) => match serde_json::from_value::<PolicySnapshot>(value) {
@@ -196,7 +197,7 @@ impl Team {
         let Ok(host) = supervisor.host() else { return };
         let read = async {
             let projection = crate::store::projection(host.as_ref(), self.root).await?;
-            Ok::<_, hya_runtime_abi::HostError>((TeamState::of(&projection)?, projection))
+            Ok::<_, crate::runtime_types::HostError>((TeamState::of(&projection)?, projection))
         };
         let (team, projection) = match read.await {
             Ok(read) => read,
@@ -229,7 +230,7 @@ impl Team {
     ) {
         let mut consumed = Vec::new();
         for (session, handle, claim) in targets {
-            let policy = policy(host, session);
+            let policy = policy(host, session).await;
             let mut state = self.lock();
             let Some(slot) = state
                 .slots
@@ -277,7 +278,7 @@ impl Team {
         claim: Option<ActorClaim>,
         handle: &str,
         through: u64,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), crate::runtime_types::HostError> {
         crate::store::commit(
             host,
             claim,
@@ -292,8 +293,8 @@ impl Team {
 /// The inbox acknowledgement event emitted under `hya/multi-agent`'s own
 /// namespace (both `hya/multi-agent` and `hya/agent-channels` reducers fold
 /// `mail_consumed` from either bundle for backward compatibility).
-pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_proto::Event {
-    hya_proto::Event::Extension {
+pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_bundle_sdk::Event {
+    hya_bundle_sdk::Event::Extension {
         session: root,
         bundle: crate::model::BUNDLE_ID.to_owned(),
         kind: "mail_consumed".to_owned(),

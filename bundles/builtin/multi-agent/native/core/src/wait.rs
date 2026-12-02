@@ -5,9 +5,9 @@
 
 use std::time::Duration;
 
-use hya_proto::{SessionId, ToolSchema};
-use hya_tool::ToolError;
-use hya_tool::tool::obj_schema;
+use crate::tool_context::obj_schema;
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::{SessionId, ToolSchema};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -604,7 +604,7 @@ mod tests {
     /// round's other results from showing that rest as notices.
     #[test]
     fn a_partial_mail_page_withholds_notices_for_the_round() {
-        use hya_tool::{Notices, Tool as _};
+        use crate::tool_context::{Notices, Tool as _};
         let tool = crate::lifecycle::WaitTool::new(crate::supervisor::Supervisor::new());
         let page = |more_mail| WaitOutcome {
             woke_by: WaitWake::Mail,
@@ -863,25 +863,17 @@ mod tests {
             waited_ms: 0,
         };
         assert!(outcome.direct_mail_all_shown());
-        let result = hya_core::output_cap::cap_tool_output_spilling(
-            outcome.to_tool_result(),
-            hya_tool::ToolResultPolicy::SelfBudgeted,
-            &hya_tool::handle::ArtifactStore::new(std::env::temp_dir()),
-            "wait",
-        );
+        let result = outcome.to_tool_result();
         assert_eq!(result["title"], "wait: members");
         let output = result["output"].as_str().unwrap();
         assert!(output.starts_with("Subagents finished."));
-        assert!(hya_proto::context::tool_result_text(&result).contains(notice));
+        assert!(hya_bundle_sdk::context::tool_result_text(&result).contains(notice));
         assert_eq!(
             result["metadata"]["mail"],
             json!([{"from": "harness", "chars": notice.chars().count()}])
         );
         assert!(output.chars().count() <= WAIT_OUTPUT_BUDGET_CHARS);
-        assert!(
-            result["metadata"].to_string().chars().count()
-                > hya_core::output_cap::MAX_TOOL_OUTPUT_CHARS
-        );
+        assert!(result["metadata"].to_string().chars().count() > 5_000);
         let rows = result["metadata"]["finished"].as_array().unwrap();
         assert_eq!(rows.len(), outcome.finished.len());
         for (row, member) in rows.iter().zip(&outcome.finished) {
@@ -909,12 +901,7 @@ mod tests {
                 more_mail: false,
                 waited_ms: 0,
             };
-            let result = hya_core::output_cap::cap_tool_output_spilling(
-                outcome.to_tool_result(),
-                hya_tool::ToolResultPolicy::SelfBudgeted,
-                &hya_tool::handle::ArtifactStore::new(std::env::temp_dir()),
-                "wait",
-            );
+            let result = outcome.to_tool_result();
             let output = result["output"].as_str().unwrap();
             assert!(output.chars().count() <= WAIT_OUTPUT_BUDGET_CHARS);
             assert!(!outcome.direct_mail_all_shown());

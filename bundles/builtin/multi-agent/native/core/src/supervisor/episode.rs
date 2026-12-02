@@ -6,22 +6,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use hya_proto::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
-use hya_runtime_abi::{
+use crate::runtime_types::{
     HostError, HostRuntime, ResolvedModelRoute, TurnAdmission, TurnRouteOutcome, TurnStart,
     TurnStartRequest,
 };
+use hya_bundle_sdk::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Match `SIDECAR_LOST` (with or without a `; sidecar did not stop: ...` suffix),
 /// returning the optional diagnostic suffix.
 fn sidecar_lost_suffix(message: &str) -> Option<&str> {
-    if message == hya_runtime_abi::SIDECAR_LOST {
+    if message == crate::runtime_types::SIDECAR_LOST {
         Some("")
     } else {
         message
-            .strip_prefix(hya_runtime_abi::SIDECAR_LOST)
+            .strip_prefix(crate::runtime_types::SIDECAR_LOST)
             .filter(|rest| rest.starts_with("; "))
     }
 }
@@ -39,7 +39,7 @@ struct WakeAdmission {
     task_label: String,
     mark_running: bool,
     started_ms: Option<u64>,
-    heartbeat: Option<hya_proto::Event>,
+    heartbeat: Option<hya_bundle_sdk::Event>,
     coalesced: Arc<AtomicBool>,
 }
 
@@ -539,7 +539,7 @@ impl Team {
         heartbeat_ms: Option<u64>,
     ) -> Result<(), HostError> {
         let host = self.supervisor().ok_or(HostError::Cancelled)?.host()?;
-        let mut events: Vec<(SessionId, hya_proto::Event)> = heartbeat_ms
+        let mut events: Vec<(SessionId, hya_bundle_sdk::Event)> = heartbeat_ms
             .map(|heartbeat_ms| (self.root, self.heartbeat(handle, heartbeat_ms)))
             .into_iter()
             .collect();
@@ -633,7 +633,7 @@ impl Team {
         let inbox_len = team.inbox_len(&handle);
         let mail_owed =
             resumed.is_some() || team.unread(&handle, durable.unwrap_or(0)).next().is_some();
-        let policy = inbox::policy(host.as_ref(), session);
+        let policy = inbox::policy(host.as_ref(), session).await;
         let new_mail: Vec<(String, String)> = team
             .unread(&handle, cursor)
             .filter(|mail| wakes(&team, mail, &handle, policy))
@@ -805,7 +805,7 @@ impl Team {
         // Re-read the turn's admitted policy snapshot after `run_turn` so
         // automatic final-answer reporting matches explicit `report` on turns
         // whose channel policy changed at admission.
-        let post_turn_policy = inbox::policy(host.as_ref(), session);
+        let post_turn_policy = inbox::policy(host.as_ref(), session).await;
         if finish == FinishReason::Stop && !is_main && inbox::report_allowed(post_turn_policy) {
             self.report_final_answer(session, claim, &handle).await?;
         }
@@ -932,7 +932,7 @@ impl Team {
 
 /// The last assistant message id of `session`.
 pub(crate) async fn last_answer(
-    host: &dyn hya_runtime_abi::HostRuntime,
+    host: &dyn crate::runtime_types::HostRuntime,
     session: SessionId,
 ) -> Result<Option<MessageId>, HostError> {
     Ok(store::projection(host, session)

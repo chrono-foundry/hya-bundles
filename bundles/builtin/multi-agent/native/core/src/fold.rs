@@ -1,167 +1,172 @@
-//! Projection reducer folding `hya/multi-agent` facts and the observed
-//! `hya/agent-channels` mail facts into [`TeamState`].
-//!
-//! The fold edits the stored JSON in place ([`StateEdit`]): each fact
-//! decodes and re-encodes only the roster, inbox, channel, or member row it
-//! touches, so its cost does not grow with the team.
+//! Copy-on-write team projection for the multi-agent and channel event logs.
 
-use hya_proto::{AgentName, MemberId};
-use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer, StateEdit};
-use serde::Deserialize;
+use std::sync::Arc;
+
+use hya_bundle_native_v3::error;
+use hya_bundle_sdk::reducer::{Fold, Reducer};
+use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bundle_sdk::{AgentName, MemberId};
+use hya_bundle_sdk::{CallError, Envelope, Event, SessionId, wire};
 use serde_json::Value;
 
 use crate::model::{
-    ArchivedEntry, CHANNELS_BUNDLE_ID, ChannelKind, ChannelView, Fact, HandoffProjection,
-    MailEndpoint, MailFact, MailMessage, MemberProjection, MemberRunStatus, ReportOutcome,
-    ResidentWorkProjection, RosterEntry, RosterStatus, TeamState,
+    ArchivedEntry, BUNDLE_ID, CHANNELS_BUNDLE_ID, ChannelKind, ChannelView, Fact,
+    HandoffProjection, Inbox, MailEndpoint, MailFact, MailMessage, MemberProjection,
+    MemberRunStatus, ReportOutcome, ResidentWorkProjection, RosterEntry, RosterStatus, TeamState,
 };
 
-/// Reducer for `projection.extensions["hya/multi-agent"]`.
+/// Reducer for the `hya/multi-agent` extension state.
 #[derive(Debug, Default)]
 pub struct TeamReducer;
 
-const OBSERVED: &[&str] = &[CHANNELS_BUNDLE_ID];
+impl Reducer for TeamReducer {
+    type State = TeamState;
 
-const MEMBERS: &str = "members";
-const HANDOFF: &str = "handoff";
-const ROSTER: &str = "roster";
-const ARCHIVED: &str = "archived";
-const CHANNELS: &str = "channels";
-const INBOXES: &str = "inboxes";
-const CURSORS: &str = "cursors";
-/// [`TeamState`]'s fields in declaration order.
-const FIELDS: &[&str] = &[
-    MEMBERS, HANDOFF, ROSTER, ARCHIVED, CHANNELS, INBOXES, CURSORS,
-];
-
-impl ProjectionReducer for TeamReducer {
-    fn bundle_id(&self) -> &str {
-        crate::model::BUNDLE_ID
+    fn init(&self, _: u64, _: SessionId, snapshot: Option<Value>) -> Result<TeamState, CallError> {
+        snapshot
+            .filter(|value| !value.is_null())
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))
     }
 
-    fn initial_state(&self) -> Value {
-        serde_json::to_value(TeamState::default()).unwrap_or(Value::Null)
-    }
-
-    fn observed_bundles(&self) -> &[&str] {
-        OBSERVED
-    }
-
-    fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
-        let mut team = StateEdit::new(state)?;
-        if event.bundle == CHANNELS_BUNDLE_ID || event.kind == "mail_consumed" {
-            if let Some(fact) = MailFact::decode(&event.kind, &event.payload) {
-                fold_mail(&mut team, fact)?;
+    fn apply(
+        &self,
+        _: u64,
+        base: Arc<TeamState>,
+        events: &[Envelope],
+    ) -> Result<Fold<TeamState>, CallError> {
+        let mut next = base.as_ref().clone();
+        for row in events {
+            if let Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } = &row.event
+            {
+                fold_extension(&mut next, bundle, kind, payload);
             }
-        } else if let Some(fact) = Fact::decode(&event.kind, &event.payload) {
-            fold_fact(&mut team, fact)?;
         }
-        team.finish(FIELDS);
-        Ok(())
+        Ok(Fold {
+            state: (next != *base).then_some(next),
+            tool_output_overrides: Vec::new(),
+        })
     }
-}
 
-/// The fields of a channel view that select it.
-#[derive(Deserialize)]
-struct ChannelHead {
-    #[serde(default)]
-    kind: ChannelKind,
-    #[serde(default)]
-    unit: Option<String>,
-}
-
-/// One inbox's position fields (`Inbox` without decoding its mail).
-#[derive(Default, Deserialize)]
-struct InboxHead {
-    #[serde(default)]
-    base: u64,
-    #[serde(default)]
-    mail: Vec<serde::de::IgnoredAny>,
-}
-
-fn inbox_len(team: &StateEdit<'_>, handle: &str) -> Result<u64, HostError> {
-    let head: InboxHead = team.get(INBOXES, handle)?.unwrap_or_default();
-    Ok(head.base + head.mail.len() as u64)
-}
-
-fn push_mail(
-    team: &mut StateEdit<'_>,
-    handle: &str,
-    message: &MailMessage,
-) -> Result<(), HostError> {
-    let encoded = serde_json::to_value(message)
-        .map_err(|error| HostError::Internal(format!("encode mail: {error}")))?;
-    match team.raw_mut(INBOXES, handle).and_then(Value::as_object_mut) {
-        Some(inbox) => match inbox.get_mut("mail").and_then(Value::as_array_mut) {
-            Some(mail) => mail.push(encoded),
-            None => {
-                inbox.insert("mail".to_owned(), Value::Array(vec![encoded]));
+    fn retained_bytes(&self, state: &TeamState) -> u64 {
+        // Attribute shared allocations to each lease. Map entries account for
+        // their keys and payloads, but exclude allocator and tree-node overhead.
+        let mut bytes = size_of::<TeamState>();
+        bytes += state.members.capacity() * size_of::<MemberProjection>();
+        for row in state.members.iter() {
+            bytes += row.subagent_type.as_str().len()
+                + row.description.capacity()
+                + row.summary.capacity()
+                + row.directive.capacity();
+        }
+        if let Some(handoff) = &state.handoff {
+            bytes += size_of::<HandoffProjection>() + handoff.doc.capacity();
+        }
+        for (key, row) in state.roster.iter() {
+            bytes += size_of::<(String, RosterEntry)>()
+                + key.capacity()
+                + row.handle.capacity()
+                + row.agent_type.as_str().len()
+                + row.current_task.as_ref().map_or(0, String::capacity);
+        }
+        for (key, row) in state.archived.iter() {
+            bytes += size_of::<(String, ArchivedEntry)>()
+                + key.capacity()
+                + row.handle.capacity()
+                + row.agent_type.as_str().len();
+        }
+        for (key, row) in state.channels.iter() {
+            bytes += size_of::<(String, ChannelView)>()
+                + key.capacity()
+                + row.unit.as_ref().map_or(0, String::capacity)
+                + row
+                    .members
+                    .iter()
+                    .map(|member| size_of::<String>() + member.capacity())
+                    .sum::<usize>();
+        }
+        for (key, inbox) in state.inboxes.iter() {
+            bytes += size_of::<(String, Inbox)>()
+                + key.capacity()
+                + inbox.mail.capacity() * size_of::<MailMessage>();
+            for message in inbox.mail.iter() {
+                let (MailEndpoint::Channel(to) | MailEndpoint::Handle(to)) = &message.to;
+                bytes += message.from.capacity() + to.capacity() + message.body.capacity();
             }
-        },
-        None => team.put_raw(INBOXES, handle, serde_json::json!({ "mail": [encoded] })),
-    }
-    Ok(())
-}
-
-fn receives_mail(team: &StateEdit<'_>, handle: &str) -> Result<bool, HostError> {
-    Ok(team
-        .get::<RosterEntry>(ROSTER, handle)?
-        .is_none_or(|entry| entry.accepts_mail()))
-}
-
-/// Drop `handle`'s mail before its acknowledged cursor (roster cursor and
-/// `mail_consumed`).
-fn acknowledge(team: &mut StateEdit<'_>, handle: &str) -> Result<(), HostError> {
-    let roster = team
-        .get::<RosterEntry>(ROSTER, handle)?
-        .map_or(0, |entry| entry.resident_cursor);
-    let cursor = roster.max(team.get::<u64>(CURSORS, handle)?.unwrap_or(0));
-    let Some(head) = team.get::<InboxHead>(INBOXES, handle)? else {
-        return Ok(());
-    };
-    let target = cursor.min(head.base + head.mail.len() as u64);
-    if target <= head.base {
-        return Ok(());
-    }
-    let Some(inbox) = team.raw_mut(INBOXES, handle).and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    let drop = usize::try_from(target - head.base).unwrap_or(usize::MAX);
-    let emptied = match inbox.get_mut("mail").and_then(Value::as_array_mut) {
-        Some(mail) => {
-            mail.drain(..drop.min(mail.len()));
-            mail.is_empty()
         }
-        None => true,
-    };
-    if emptied {
-        inbox.shift_remove("mail");
+        bytes += state
+            .cursors
+            .keys()
+            .map(|key| size_of::<(String, u64)>() + key.capacity())
+            .sum::<usize>();
+        bytes as u64
     }
-    // `base` comes first in an inbox; it is never zero here.
-    inbox.shift_insert(0, "base".to_owned(), Value::from(target));
-    Ok(())
+
+    fn read(
+        &self,
+        state: &TeamState,
+        fields: Option<&wire::FieldMask>,
+    ) -> Result<Value, CallError> {
+        let mut view =
+            serde_json::to_value(state).map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
+        if let Some(mask) = fields
+            && !mask.paths.is_empty()
+            && let Value::Object(fields) = &mut view
+        {
+            fields.retain(|name, _| mask.paths.iter().any(|path| path == name));
+        }
+        Ok(view)
+    }
 }
 
-fn update_roster(
-    team: &mut StateEdit<'_>,
-    handle: &str,
-    update: impl FnOnce(&mut RosterEntry) -> bool,
-) -> Result<bool, HostError> {
-    let Some(mut entry) = team.get::<RosterEntry>(ROSTER, handle)? else {
-        return Ok(false);
-    };
-    if !update(&mut entry) {
-        return Ok(false);
+fn fold_extension(team: &mut TeamState, bundle: &str, kind: &str, payload: &Value) {
+    if bundle == CHANNELS_BUNDLE_ID || (bundle == BUNDLE_ID && kind == "mail_consumed") {
+        if let Some(mail) = MailFact::decode(kind, payload) {
+            fold_mail(team, mail);
+        }
+    } else if bundle == BUNDLE_ID
+        && let Some(fact) = Fact::decode(kind, payload)
+    {
+        fold_fact(team, fact);
     }
-    team.put(ROSTER, handle, &entry)?;
-    Ok(true)
 }
 
-/// Fold one observed mail fact.
-///
-/// # Errors
-/// [`HostError::Internal`] when the stored state does not decode.
-pub fn fold_mail(team: &mut StateEdit<'_>, fact: MailFact) -> Result<(), HostError> {
+fn push_mail(team: &mut TeamState, handle: &str, mail: &MailMessage) {
+    let inbox = Arc::make_mut(&mut team.inboxes)
+        .entry(handle.to_owned())
+        .or_default();
+    Arc::make_mut(&mut inbox.mail).push(mail.clone());
+}
+
+fn acknowledge(team: &mut TeamState, handle: &str) {
+    let cursor = team.cursor(handle);
+    let Some(inbox) = team.inboxes.get(handle) else {
+        return;
+    };
+    let target = cursor.min(inbox.len());
+    if target > inbox.base
+        && let Some(inbox) = Arc::make_mut(&mut team.inboxes).get_mut(handle)
+    {
+        let drop = (target - inbox.base) as usize;
+        Arc::make_mut(&mut inbox.mail).drain(..drop);
+        inbox.base = target;
+    }
+}
+
+fn update_roster(team: &mut TeamState, handle: &str, update: impl FnOnce(&mut RosterEntry)) {
+    if let Some(entry) = Arc::make_mut(&mut team.roster).get_mut(handle) {
+        update(entry);
+    }
+}
+
+fn fold_mail(team: &mut TeamState, fact: MailFact) {
     match fact {
         MailFact::ChannelCreated {
             channel,
@@ -169,91 +174,68 @@ pub fn fold_mail(team: &mut StateEdit<'_>, fact: MailFact) -> Result<(), HostErr
             unit,
             members,
         } => {
-            let mut view: ChannelView = team.get(CHANNELS, &channel)?.unwrap_or_default();
+            let view = Arc::make_mut(&mut team.channels)
+                .entry(channel)
+                .or_default();
             view.kind = kind;
             if unit.is_some() {
                 view.unit = unit;
             }
             view.members.extend(members);
-            team.put(CHANNELS, &channel, &view)?;
         }
         MailFact::Sent(message) => match &message.to {
-            MailEndpoint::Handle(handle) => push_mail(team, handle, &message)?,
+            MailEndpoint::Handle(handle) => push_mail(team, handle, &message),
             MailEndpoint::Channel(channel) => {
-                let members = team
-                    .get::<ChannelView>(CHANNELS, channel)?
-                    .map(|view| view.members)
-                    .unwrap_or_default();
-                for member in members {
-                    if receives_mail(team, &member)? {
-                        push_mail(team, &member, &message)?;
+                let channels = Arc::clone(&team.channels);
+                if let Some(view) = channels.get(channel) {
+                    for member in &view.members {
+                        if team.receives_mail(member) {
+                            push_mail(team, member, &message);
+                        }
                     }
                 }
             }
         },
         MailFact::Consumed { handle, through } => {
-            let cursor = team.get::<u64>(CURSORS, &handle)?.unwrap_or(0).max(through);
-            team.put(CURSORS, &handle, &cursor)?;
+            let cursor = Arc::make_mut(&mut team.cursors)
+                .entry(handle.clone())
+                .or_default();
+            *cursor = (*cursor).max(through);
             update_roster(team, &handle, |entry| {
                 entry.resident_cursor = entry.resident_cursor.max(through);
-                true
-            })?;
-            acknowledge(team, &handle)?;
+            });
+            acknowledge(team, &handle);
         }
     }
-    Ok(())
 }
 
-/// Update `member`'s row (created on first sight) on the members list.
 fn update_member(
-    team: &mut StateEdit<'_>,
+    team: &mut TeamState,
     member: MemberId,
     update: impl FnOnce(&mut MemberProjection),
-) -> Result<(), HostError> {
-    let id = serde_json::to_value(member)
-        .map_err(|error| HostError::Internal(format!("encode member id: {error}")))?;
-    let index = team
-        .items(MEMBERS)
+) {
+    let rows = Arc::make_mut(&mut team.members);
+    let index = rows
         .iter()
-        .position(|row| row.get("member") == Some(&id));
-    let mut row = match index {
-        Some(index) => team
-            .item::<MemberProjection>(MEMBERS, index)?
-            .ok_or_else(|| HostError::Internal("member row vanished".into()))?,
-        None => MemberProjection {
-            member,
-            child: None,
-            subagent_type: AgentName::new(""),
-            description: String::new(),
-            depth: 0,
-            status: MemberRunStatus::Spawning,
-            summary: String::new(),
-            directive: String::new(),
-            tool_call: None,
-        },
-    };
-    update(&mut row);
-    team.set_item(MEMBERS, index.unwrap_or(usize::MAX), &row)
+        .position(|row| row.member == member)
+        .unwrap_or_else(|| {
+            rows.push(MemberProjection {
+                member,
+                child: None,
+                subagent_type: AgentName::new(""),
+                description: String::new(),
+                depth: 0,
+                status: MemberRunStatus::Spawning,
+                summary: String::new(),
+                directive: String::new(),
+                tool_call: None,
+            });
+            rows.len() - 1
+        });
+    update(&mut rows[index]);
 }
 
-/// The first group channel (in key order) whose unit is `unit`.
-fn unit_group(team: &StateEdit<'_>, unit: &str) -> Result<Option<String>, HostError> {
-    for key in team.keys(CHANNELS) {
-        if let Some(head) = team.get::<ChannelHead>(CHANNELS, &key)?
-            && head.kind == ChannelKind::Group
-            && head.unit.as_deref() == Some(unit)
-        {
-            return Ok(Some(key));
-        }
-    }
-    Ok(None)
-}
-
-/// Fold one `hya/multi-agent` fact.
-///
-/// # Errors
-/// [`HostError::Internal`] when the stored state does not decode.
-pub fn fold_fact(team: &mut StateEdit<'_>, fact: Fact) -> Result<(), HostError> {
+fn fold_fact(team: &mut TeamState, fact: Fact) {
     match fact {
         Fact::MemberSpawned(spawned) => update_member(team, spawned.member, |row| {
             row.child = spawned.child;
@@ -267,9 +249,9 @@ pub fn fold_fact(team: &mut StateEdit<'_>, fact: Fact) -> Result<(), HostError> 
             if spawned.tool_call.is_some() {
                 row.tool_call = spawned.tool_call;
             }
-        })?,
+        }),
         Fact::MemberStatusChanged(changed) => {
-            update_member(team, changed.member, |row| row.status = changed.status)?;
+            update_member(team, changed.member, |row| row.status = changed.status);
         }
         Fact::MemberFinished(finished) => update_member(team, finished.member, |row| {
             row.status = finished.status;
@@ -277,37 +259,41 @@ pub fn fold_fact(team: &mut StateEdit<'_>, fact: Fact) -> Result<(), HostError> 
             if finished.child.is_some() {
                 row.child = finished.child;
             }
-        })?,
+        }),
         Fact::AgentRegistered(registered) => {
             let path = registered.path();
-            if team.contains(ARCHIVED, &path)
-                && !team.contains(ROSTER, &path)
+            if team.archived.contains_key(&path)
+                && !team.roster.contains_key(&path)
                 && let Some(parent) = &registered.parent
-                && let Some(group) = unit_group(team, parent)?
+                && let Some(group) = team.channels.iter().find_map(|(key, view)| {
+                    (view.kind == ChannelKind::Group && view.unit.as_ref() == Some(parent))
+                        .then(|| key.clone())
+                })
             {
-                let mut view: ChannelView = team.get(CHANNELS, &group)?.unwrap_or_default();
-                view.members.insert(path.clone());
-                team.put(CHANNELS, &group, &view)?;
+                Arc::make_mut(&mut team.channels)
+                    .entry(group)
+                    .or_default()
+                    .members
+                    .insert(path.clone());
             }
-            let mut entry = match team.get::<RosterEntry>(ROSTER, &path)? {
-                Some(entry) => entry,
-                None => RosterEntry {
+            let resident_cursor = team.inbox_len(&path);
+            let entry = Arc::make_mut(&mut team.roster)
+                .entry(path.clone())
+                .or_insert_with(|| RosterEntry {
                     handle: path.clone(),
                     session: registered.agent_session,
                     agent_type: registered.agent_type.clone(),
                     mode: registered.mode,
                     status: RosterStatus::default(),
                     current_task: None,
-                    resident_cursor: inbox_len(team, &path)?,
+                    resident_cursor,
                     heartbeat_ms: 0,
                     resident_work: None,
-                },
-            };
+                });
             entry.session = registered.agent_session;
             entry.agent_type = registered.agent_type;
             entry.mode = registered.mode;
-            team.put(ROSTER, &path, &entry)?;
-            acknowledge(team, &entry.handle)?;
+            acknowledge(team, &path);
         }
         Fact::AgentActivityChanged(changed) => {
             update_roster(team, &changed.handle, |entry| {
@@ -315,43 +301,37 @@ pub fn fold_fact(team: &mut StateEdit<'_>, fact: Fact) -> Result<(), HostError> 
                 if changed.current_task.is_some() {
                     entry.current_task = changed.current_task;
                 }
-                true
-            })?;
+            });
         }
         Fact::ResidentWorkStarted(started) => {
             update_roster(team, &started.handle, |entry| {
-                if entry.session != started.actor_session || !entry.mode.is_resident() {
-                    return false;
+                if entry.session == started.actor_session && entry.mode.is_resident() {
+                    entry.status = RosterStatus::Busy;
+                    entry.resident_work = Some(ResidentWorkProjection {
+                        epoch: started.epoch,
+                        inbox_through: started.inbox_through,
+                    });
                 }
-                entry.status = RosterStatus::Busy;
-                entry.resident_work = Some(ResidentWorkProjection {
-                    epoch: started.epoch,
-                    inbox_through: started.inbox_through,
-                });
-                true
-            })?;
+            });
         }
         Fact::ResidentWorkFinished(finished) => {
-            let settled = update_roster(team, &finished.handle, |entry| {
-                if entry
-                    .resident_work
-                    .is_none_or(|work| work.epoch != finished.epoch)
-                {
-                    return false;
-                }
-                entry.resident_work = None;
-                entry.resident_cursor = entry.resident_cursor.max(finished.inbox_through);
-                true
-            })?;
-            if settled {
-                acknowledge(team, &finished.handle)?;
+            if team
+                .roster
+                .get(&finished.handle)
+                .and_then(|entry| entry.resident_work)
+                .is_some_and(|work| work.epoch == finished.epoch)
+            {
+                update_roster(team, &finished.handle, |entry| {
+                    entry.resident_work = None;
+                    entry.resident_cursor = entry.resident_cursor.max(finished.inbox_through);
+                });
+                acknowledge(team, &finished.handle);
             }
         }
         Fact::AgentHeartbeat(heartbeat) => {
             update_roster(team, &heartbeat.handle, |entry| {
                 entry.heartbeat_ms = entry.heartbeat_ms.max(heartbeat.heartbeat_ms);
-                true
-            })?;
+            });
         }
         Fact::SubagentReported(reported) => update_member(team, reported.member, |row| {
             row.status = match reported.outcome {
@@ -359,45 +339,37 @@ pub fn fold_fact(team: &mut StateEdit<'_>, fact: Fact) -> Result<(), HostError> 
                 ReportOutcome::Failed => MemberRunStatus::Failed,
             };
             row.summary = reported.report;
-        })?,
-        Fact::HandoffCommitted(handoff) => team.set_field(
-            HANDOFF,
-            &HandoffProjection {
+        }),
+        Fact::HandoffCommitted(handoff) => {
+            team.handoff = Some(Arc::new(HandoffProjection {
                 generation: handoff.generation,
                 doc: handoff.doc,
                 degraded: handoff.degraded,
-            },
-        )?,
+            }));
+        }
         Fact::AgentArchived(archived) => {
-            if let Some(entry) = team.remove::<RosterEntry>(ROSTER, &archived.handle)? {
-                team.put(
-                    ARCHIVED,
-                    &archived.handle,
-                    &ArchivedEntry {
+            if let Some(entry) = Arc::make_mut(&mut team.roster).remove(&archived.handle) {
+                Arc::make_mut(&mut team.archived).insert(
+                    archived.handle.clone(),
+                    ArchivedEntry {
                         handle: archived.handle.clone(),
                         session: archived.child,
                         agent_type: entry.agent_type,
                         reason: archived.reason,
                     },
-                )?;
+                );
             }
-            for key in team.keys(CHANNELS) {
-                if team
-                    .get::<ChannelHead>(CHANNELS, &key)?
-                    .is_some_and(|head| head.kind == ChannelKind::Group)
-                {
-                    let mut view: ChannelView = team.get(CHANNELS, &key)?.unwrap_or_default();
-                    if view.members.remove(&archived.handle) {
-                        team.put(CHANNELS, &key, &view)?;
-                    }
-                }
+            for view in Arc::make_mut(&mut team.channels)
+                .values_mut()
+                .filter(|view| view.kind == ChannelKind::Group)
+            {
+                view.members.remove(&archived.handle);
             }
         }
         Fact::AgentRestarted(restarted) => {
-            team.remove::<ArchivedEntry>(ARCHIVED, &restarted.handle)?;
+            Arc::make_mut(&mut team.archived).remove(&restarted.handle);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use hya_bundle_native_v3::{
     error,
-    session::{invoke_bundle_api, resolve_scope_catalog},
+    session::{invoke_bundle_api, publish_extension, resolve_scope_catalog},
 };
 use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
 use hya_bundle_sdk::dispatch::host::bundle_storage;
@@ -88,8 +88,19 @@ pub async fn mail_mark(
 /// Publish an acknowledgement after its durable mail event commits.
 pub async fn mail_consumed(host: &CallContext<'_>, session: SessionId, mark: u64, incoming: bool) {
     let payload = json!(MailConsumedNotice { mark, incoming });
-    if let Err(err) = set(host, session, MAIL_CONSUMED_KEY, Some(payload)).await {
+    if let Err(err) = set(host, session, MAIL_CONSUMED_KEY, Some(payload.clone())).await {
         tracing::debug!(%session, %err, "mail consumption not published");
+    }
+    if let Err(err) = publish_extension(
+        host,
+        session,
+        AGENT_CHANNELS_BUNDLE_ID,
+        hya_bundle_team_contract::MAIL_CONSUMED_NOTICE_KIND,
+        payload,
+    )
+    .await
+    {
+        tracing::debug!(%session, %err, "mail consumption not announced");
     }
 }
 

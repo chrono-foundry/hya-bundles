@@ -7,13 +7,11 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::SessionId;
-use hya_runtime_abi::{
-    HostError, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest,
+use crate::runtime_types::{
+    HostError, NativeApiEndpoint, NativeBundleApiReply, NativeBundleApiRequest,
 };
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::bundle::{ApiMethod, ApiScope};
 use serde_json::{Value, json};
 
 /// `/members`, `/archive`, and `/steer`, session-scoped and global.
@@ -205,12 +203,12 @@ struct SpawnBody {
     /// Optional legacy caller field; authorization always derives the
     /// principal from `session`'s metadata and rejects mismatches.
     #[serde(default)]
-    caller: Option<hya_proto::AgentName>,
-    agent: hya_proto::AgentName,
+    caller: Option<hya_bundle_sdk::AgentName>,
+    agent: hya_bundle_sdk::AgentName,
     #[serde(default)]
     label: String,
     #[serde(default)]
-    route: Option<hya_runtime_abi::ResolvedModelRoute>,
+    route: Option<crate::runtime_types::ResolvedModelRoute>,
     #[serde(default)]
     system_context: Option<String>,
 }
@@ -221,7 +219,7 @@ struct ActivateBody {
     #[serde(default)]
     system_context: Option<String>,
     #[serde(default)]
-    route: Option<hya_runtime_abi::ResolvedModelRoute>,
+    route: Option<crate::runtime_types::ResolvedModelRoute>,
 }
 
 fn decode<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, HostError> {
@@ -467,17 +465,12 @@ impl SupervisorApiHandler {
     }
 }
 
-#[async_trait]
-impl NativeBundleApiHandler for SupervisorApiHandler {
-    fn id(&self) -> &str {
-        "multi-agent-supervisor"
-    }
-
-    fn endpoints(&self) -> &[NativeApiEndpoint] {
+impl SupervisorApiHandler {
+    pub(crate) fn endpoints(&self) -> &[NativeApiEndpoint] {
         &self.endpoints
     }
 
-    async fn handle(
+    pub(crate) async fn handle(
         &self,
         request: NativeBundleApiRequest,
     ) -> Result<NativeBundleApiReply, HostError> {

@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hya_proto::{
+use crate::runtime_types::NativeSessionLifecycleInput;
+use hya_bundle_sdk::{
     ActorClaim, ActorEpoch, AgentName, FinishCause, FinishReason, ModelRef, OwnerRunId, SessionId,
 };
-use hya_runtime_abi::{NativeHook as _, NativeSessionLifecycleInput};
 
 use crate::governor::SubagentLimits;
 use crate::hooks::MultiAgentHooks;
@@ -21,7 +21,7 @@ async fn started(host: &Arc<FakeHost>) -> Arc<Supervisor> {
     let supervisor = Supervisor::new();
     supervisor
         .start(
-            Arc::clone(host) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            Arc::clone(host) as Arc<dyn crate::runtime_types::HostRuntime>,
             SubagentLimits::default(),
             crate::DEFAULT_HANDOFF_MAX_TOKENS,
         )
@@ -96,18 +96,19 @@ async fn repeating_recovery_takes_the_claim_over_and_writes_nothing() {
     );
     assert_eq!(host.fold(root), recovered_root);
     assert_eq!(host.fold(member.session), recovered_member);
-    let failures = hya_runtime_abi::HostSessionStore::read_events(host.as_ref(), root, None, None)
-        .await
-        .unwrap()
-        .iter()
-        .filter(|envelope| {
-            matches!(
-                Fact::from_event(&envelope.event),
-                Some((_, Fact::AgentActivityChanged(change)))
-                    if change.status == RosterStatus::Failed
-            )
-        })
-        .count();
+    let failures =
+        crate::runtime_types::HostSessionStore::read_events(host.as_ref(), root, None, None)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|envelope| {
+                matches!(
+                    Fact::from_event(&envelope.event),
+                    Some((_, Fact::AgentActivityChanged(change)))
+                        if change.status == RosterStatus::Failed
+                )
+            })
+            .count();
     assert_eq!(failures, 1, "one recovery failure status");
     MultiAgentHooks::new(Arc::clone(&third))
         .runtime_restored()
@@ -148,7 +149,7 @@ async fn handle_reservations_release_on_commit_and_on_a_refused_registration() {
         .await
         .unwrap_err();
     assert!(
-        matches!(refused, hya_runtime_abi::HostError::StaleClaim(_)),
+        matches!(refused, crate::runtime_types::HostError::StaleClaim(_)),
         "{refused}"
     );
     assert_eq!(supervisor.namer.reserved_count(root), 0);
@@ -197,10 +198,7 @@ async fn wait_stalls_forget_ended_callers_and_episodes_and_refuse_a_stale_claim(
 
     supervisor.record_wait_stall(caller, claim, None);
     supervisor.record_wait_stall(root, claim, None);
-    hooks
-        .session_end(NativeSessionLifecycleInput { session: caller })
-        .await
-        .unwrap();
+    hooks.session_end(NativeSessionLifecycleInput { session: caller });
     assert!(!supervisor.wait_stall_reported(caller, claim, None));
     assert!(supervisor.wait_stall_reported(root, claim, None));
 
@@ -319,19 +317,19 @@ async fn per_root_write_locks_do_not_block_independent_roots() {
 /// Corrupt or unreadable channel policy fails closed (`report_allowed == false`,
 /// optional wake denied), while deliberately absent policy (channels disabled)
 /// still allows reporting.
-#[test]
-fn corrupt_or_unreadable_policy_fails_closed_while_absent_allows_report() {
+#[tokio::test]
+async fn corrupt_or_unreadable_policy_fails_closed_while_absent_allows_report() {
     use crate::contract::CHANNEL_POLICY_KEY;
     use crate::model::CHANNELS_BUNDLE_ID;
+    use crate::runtime_types::HostRuntime as _;
     use crate::supervisor::PolicyState;
-    use hya_runtime_abi::HostRuntime as _;
 
     let host = FakeHost::new();
     let session = host.root("build");
 
     // Absent (e.g. `agent-channels` disabled) -> Absent -> allowed.
     assert_eq!(
-        crate::supervisor::inbox::policy(host.as_ref(), session),
+        crate::supervisor::inbox::policy(host.as_ref(), session).await,
         PolicyState::Absent
     );
     assert!(crate::supervisor::inbox::report_allowed(
@@ -346,9 +344,10 @@ fn corrupt_or_unreadable_policy_fails_closed_while_absent_allows_report() {
             CHANNEL_POLICY_KEY,
             Some(serde_json::json!({"dm_child": "not-a-byte", "unexpected": 1})),
         )
+        .await
         .unwrap();
     assert_eq!(
-        crate::supervisor::inbox::policy(host.as_ref(), session),
+        crate::supervisor::inbox::policy(host.as_ref(), session).await,
         PolicyState::Corrupt
     );
     assert!(!crate::supervisor::inbox::report_allowed(
@@ -368,8 +367,9 @@ fn corrupt_or_unreadable_policy_fails_closed_while_absent_allows_report() {
                 "dm_child": 0,
             })),
         )
+        .await
         .unwrap();
-    let state = crate::supervisor::inbox::policy(host.as_ref(), session);
+    let state = crate::supervisor::inbox::policy(host.as_ref(), session).await;
     assert!(matches!(state, PolicyState::Snapshot(_)));
     assert!(!crate::supervisor::inbox::report_allowed(state));
 }
@@ -379,7 +379,7 @@ fn corrupt_or_unreadable_policy_fails_closed_while_absent_allows_report() {
 /// AND the failed entry stays preserved in `recovered` for a later retry.
 #[tokio::test]
 async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entries() {
-    use hya_runtime_abi::{HostError, HostSessionStore};
+    use crate::runtime_types::{HostError, HostSessionStore};
 
     struct FailOneRoot {
         inner: Arc<FakeHost>,
@@ -395,17 +395,17 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
         async fn read_events(
             &self,
             session: SessionId,
-            after_seq: Option<hya_proto::EventSeq>,
+            after_seq: Option<hya_bundle_sdk::EventSeq>,
             limit: Option<usize>,
-        ) -> Result<Vec<hya_proto::Envelope>, HostError> {
+        ) -> Result<Vec<hya_bundle_sdk::Envelope>, HostError> {
             self.inner.read_events(session, after_seq, limit).await
         }
         async fn append_events(
             &self,
             session: SessionId,
-            claim: Option<hya_proto::ActorClaim>,
-            events: Vec<hya_proto::Event>,
-        ) -> Result<Vec<hya_proto::Envelope>, HostError> {
+            claim: Option<hya_bundle_sdk::ActorClaim>,
+            events: Vec<hya_bundle_sdk::Event>,
+        ) -> Result<Vec<hya_bundle_sdk::Envelope>, HostError> {
             self.inner.append_events(session, claim, events).await
         }
         async fn append_extension_event(
@@ -414,8 +414,8 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
             bundle: &str,
             kind: &str,
             payload: serde_json::Value,
-            claim: Option<hya_proto::ActorClaim>,
-        ) -> Result<hya_proto::Envelope, HostError> {
+            claim: Option<hya_bundle_sdk::ActorClaim>,
+        ) -> Result<hya_bundle_sdk::Envelope, HostError> {
             self.inner
                 .append_extension_event(session, bundle, kind, payload, claim)
                 .await
@@ -423,7 +423,7 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
         async fn read_projection(
             &self,
             session: SessionId,
-        ) -> Result<Arc<hya_proto::Projection>, HostError> {
+        ) -> Result<Arc<hya_bundle_sdk::Projection>, HostError> {
             if session == self.fail_root && self.armed.load(Ordering::SeqCst) {
                 return Err(HostError::Storage(
                     "injected read failure for root_a".into(),
@@ -446,46 +446,46 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
         async fn session_metadata(
             &self,
             session: SessionId,
-        ) -> Result<Option<hya_runtime_abi::SessionSummaryMeta>, HostError> {
+        ) -> Result<Option<crate::runtime_types::SessionSummaryMeta>, HostError> {
             self.inner.session_metadata(session).await
         }
         async fn list_sessions(
             &self,
-            filter: hya_runtime_abi::SessionListFilter,
-        ) -> Result<Vec<hya_runtime_abi::SessionSummaryMeta>, HostError> {
+            filter: crate::runtime_types::SessionListFilter,
+        ) -> Result<Vec<crate::runtime_types::SessionSummaryMeta>, HostError> {
             self.inner.list_sessions(filter).await
         }
         async fn append_batch(
             &self,
-            batch: hya_runtime_abi::AppendBatch,
-        ) -> Result<hya_runtime_abi::AppendedBatch, HostError> {
+            batch: crate::runtime_types::AppendBatch,
+        ) -> Result<crate::runtime_types::AppendedBatch, HostError> {
             self.inner.append_batch(batch).await
         }
-        fn runtime_owner_id(&self) -> Option<hya_proto::OwnerRunId> {
-            self.inner.runtime_owner_id()
+        async fn runtime_owner_id(&self) -> Result<Option<hya_bundle_sdk::OwnerRunId>, HostError> {
+            self.inner.runtime_owner_id().await
         }
     }
 
-    impl hya_runtime_abi::HostRuntime for FailOneRoot {
+    impl crate::runtime_types::HostRuntime for FailOneRoot {
         fn session_store(&self) -> &dyn HostSessionStore {
             self
         }
-        fn bundle_storage(&self) -> &dyn hya_runtime_abi::HostBundleStorage {
+        fn bundle_storage(&self) -> &dyn crate::runtime_types::HostBundleStorage {
             self.inner.bundle_storage()
         }
-        fn turn_runner(&self) -> &dyn hya_runtime_abi::HostTurnRunner {
+        fn turn_runner(&self) -> &dyn crate::runtime_types::HostTurnRunner {
             self.inner.turn_runner()
         }
-        fn model_caller(&self) -> &dyn hya_runtime_abi::HostModelCaller {
+        fn model_caller(&self) -> &dyn crate::runtime_types::HostModelCaller {
             self.inner.model_caller()
         }
-        fn event_bus(&self) -> &dyn hya_runtime_abi::HostEventBus {
+        fn event_bus(&self) -> &dyn crate::runtime_types::HostEventBus {
             self.inner.event_bus()
         }
-        fn catalog_reader(&self) -> &dyn hya_runtime_abi::HostCatalogReader {
+        fn catalog_reader(&self) -> &dyn crate::runtime_types::HostCatalogReader {
             self.inner.catalog_reader()
         }
-        fn extension_registry(&self) -> &dyn hya_runtime_abi::HostExtensionRegistry {
+        fn extension_registry(&self) -> &dyn crate::runtime_types::HostExtensionRegistry {
             self.inner.extension_registry()
         }
     }
@@ -536,7 +536,7 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
     let second = crate::supervisor::Supervisor::new();
     second
         .start(
-            Arc::clone(&flaky) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            Arc::clone(&flaky) as Arc<dyn crate::runtime_types::HostRuntime>,
             crate::governor::SubagentLimits::default(),
             1024,
         )

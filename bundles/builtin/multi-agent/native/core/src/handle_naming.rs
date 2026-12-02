@@ -26,7 +26,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use hya_proto::SessionId;
+use hya_bundle_sdk::SessionId;
 
 /// The checked-in operator name list: one lowercase ASCII name per line.
 ///

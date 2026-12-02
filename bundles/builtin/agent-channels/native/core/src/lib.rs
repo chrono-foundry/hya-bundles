@@ -218,6 +218,7 @@ impl BundleAuthor for AgentChannels {
                 "TurnRunner",
                 "ExtensionRegistry",
                 "BundleStorage",
+                "EventBus",
             ]
             .map(
                 |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
