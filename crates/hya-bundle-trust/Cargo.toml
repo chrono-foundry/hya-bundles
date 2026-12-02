@@ -26,3 +26,10 @@ sigstore-verify = { version = "0.17", default-features = false }
 sigstore-trust-root = { version = "0.17", default-features = false, features = ["tuf", "rustls-no-provider"] }
 tempfile = "3"
 x509-cert = "0.2"
+
+[dev-dependencies]
+base64.workspace = true
+hex = "0.4"
+rcgen = "0.13.2"
+ring = "0.17"
+serde_json_canonicalizer = "0.4"

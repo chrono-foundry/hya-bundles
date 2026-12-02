@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
-use hya_proto::{Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName};
+use hya_bundle_sdk::{
+    Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName,
+};
 use serde_json::Value;
 
-use hya_provider::stream_error::classify_error_frame;
-use hya_provider::{Decoder, ProviderError, ReasoningEffort};
+use crate::codec::stream_error::classify_error_frame;
+use crate::codec::{Decoder, ProviderError, ReasoningEffort};
 
 const MISSING_TYPED_TERMINAL: &str =
     "Responses stream ended without response.completed or response.incomplete";
@@ -33,7 +35,7 @@ impl PartAsm {
     }
 }
 
-use hya_provider::wire::ToolAsm;
+use crate::codec::wire::ToolAsm;
 
 /// Stateful decoder for OpenAI Responses (and Grok typed-terminal) SSE events.
 pub struct OpenAiResponsesDecoder {
@@ -441,6 +443,18 @@ impl OpenAiResponsesDecoder {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct StreamFrame<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    output_index: Option<usize>,
+    summary_index: Option<usize>,
+    #[serde(borrow)]
+    delta: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    item: Option<&'a serde_json::value::RawValue>,
+}
+
 impl Decoder for OpenAiResponsesDecoder {
     fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
         if self.finished {
@@ -453,66 +467,46 @@ impl Decoder for OpenAiResponsesDecoder {
         if data == "[DONE]" {
             return Err(ProviderError::Decode(MISSING_TYPED_TERMINAL.to_string()));
         }
-        let event: Value = serde_json::from_str(data)?;
-        let index = event
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(0);
-        let out = match event.get("type").and_then(Value::as_str).unwrap_or("") {
+        let frame: StreamFrame<'_> = serde_json::from_str(data)?;
+        let index = frame.output_index.unwrap_or_default();
+        let delta = frame.delta.as_deref().unwrap_or_default();
+        let out = match frame.kind.as_deref().unwrap_or_default() {
             "response.reasoning_summary_part.added" => {
-                if let Some(summary_index) = event
-                    .get("summary_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                {
+                if let Some(summary_index) = frame.summary_index {
                     self.reasoning_summary_part_added(index, summary_index);
                 }
                 Vec::new()
             }
-            "response.reasoning_summary_text.delta" => self.reasoning_delta(
-                index,
-                event
-                    .get("summary_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok()),
-                event.get("delta").and_then(Value::as_str).unwrap_or(""),
-            ),
-            "response.reasoning_text.delta" => self.reasoning_delta(
-                index,
-                None,
-                event.get("delta").and_then(Value::as_str).unwrap_or(""),
-            ),
-            "response.output_item.added"
-                if event.pointer("/item/type").and_then(Value::as_str) == Some("function_call") =>
-            {
-                self.tool_added(index, &event["item"])
+            "response.reasoning_summary_text.delta" => {
+                self.reasoning_delta(index, frame.summary_index, delta)
             }
-            "response.output_item.added"
-                if event.pointer("/item/type").and_then(Value::as_str) == Some("reasoning") =>
-            {
-                self.reasoning_added(index)
+            "response.reasoning_text.delta" => self.reasoning_delta(index, None, delta),
+            kind @ ("response.output_item.added" | "response.output_item.done") => {
+                let Some(item) = frame.item else {
+                    return Ok(Vec::new());
+                };
+                let item: Value = serde_json::from_str(item.get())?;
+                match (kind, item.get("type").and_then(Value::as_str)) {
+                    ("response.output_item.added", Some("function_call")) => {
+                        self.tool_added(index, &item)
+                    }
+                    ("response.output_item.added", Some("reasoning")) => {
+                        self.reasoning_added(index)
+                    }
+                    ("response.output_item.done", Some("reasoning")) => {
+                        self.reasoning_item_done(index, &item)
+                    }
+                    ("response.output_item.done", Some("function_call")) => {
+                        self.tool_done(index, &item)?
+                    }
+                    _ => Vec::new(),
+                }
             }
-            "response.output_item.done"
-                if event.pointer("/item/type").and_then(Value::as_str) == Some("reasoning") =>
-            {
-                self.reasoning_item_done(index, &event["item"])
-            }
-            "response.output_item.done"
-                if event.pointer("/item/type").and_then(Value::as_str) == Some("function_call") =>
-            {
-                self.tool_done(index, &event["item"])?
-            }
-            "response.function_call_arguments.delta" => self.tool_delta(
-                index,
-                event.get("delta").and_then(Value::as_str).unwrap_or(""),
-            ),
-            "response.output_text.delta" => self.text_delta(
-                index,
-                event.get("delta").and_then(Value::as_str).unwrap_or(""),
-            ),
+            "response.function_call_arguments.delta" => self.tool_delta(index, delta),
+            "response.output_text.delta" => self.text_delta(index, delta),
             "response.output_text.done" => self.text_done(index),
             "response.completed" => {
+                let event: Value = serde_json::from_str(data)?;
                 self.record_usage(&event);
                 let finish = if self.saw_tool_call {
                     FinishReason::ToolCalls
@@ -524,12 +518,14 @@ impl Decoder for OpenAiResponsesDecoder {
                 out
             }
             "response.incomplete" => {
+                let event: Value = serde_json::from_str(data)?;
                 self.record_usage(&event);
                 let mut out = self.finalize_terminal_response(&event);
                 out.extend(self.close(FinishReason::Length)?);
                 out
             }
             "response.failed" => {
+                let event: Value = serde_json::from_str(data)?;
                 let error = event.pointer("/response/error").unwrap_or(&Value::Null);
                 return Err(classify_error_frame(
                     error,
@@ -538,6 +534,7 @@ impl Decoder for OpenAiResponsesDecoder {
                 ));
             }
             "error" => {
+                let event: Value = serde_json::from_str(data)?;
                 let error = event
                     .get("error")
                     .filter(|error| error.is_object())

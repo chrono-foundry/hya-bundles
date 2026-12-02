@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Exercise packaged provider codecs through the real Hya host and local HTTP."""
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import ssl
+import subprocess
+import tempfile
+from threading import Thread
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+PROVIDERS = {
+    "anthropic": ("anthropic", "claude-opus-4-6"),
+    "google": ("google", "gemini-3-pro"),
+    "openai": ("openai-response", "gpt-5.4"),
+    "codex": ("openai-codex", "gpt-5.3-codex"),
+    "grok": ("grok-build", "grok-4.5"),
+}
+
+
+def api(base, path, body):
+    request = Request(base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urlopen(request, timeout=55) as response:
+        return json.load(response)
+
+
+def frames(name, call):
+    if name == "anthropic":
+        yield {"type": "message_start", "message": {"usage": {"input_tokens": 45}}}
+        if call:
+            yield {"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "tool_use", "id": "tool_1", "name": "read"}}
+            delta = {"type": "input_json_delta", "partial_json": '{"path":"proof.txt"}'}
+        else:
+            yield {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}
+            delta = {"type": "text_delta", "text": "provider e2e complete"}
+        yield {"type": "content_block_delta", "index": 0, "delta": delta}
+        yield {"type": "content_block_stop", "index": 0}
+        yield {"type": "message_delta", "delta": {"stop_reason": "tool_use" if call else "end_turn"}}
+        yield {"type": "message_stop"}
+    elif name == "google":
+        yield {"candidates": [{"content": {"parts": [
+            {"thought": True, "text": "checking", "thoughtSignature": "fixture-signature"},
+        ]}}]}
+        part = ({"functionCall": {"name": "read", "id": "tool_1", "args": {"path": "proof.txt"}}}
+                if call else {"text": "provider e2e complete"})
+        yield {"candidates": [{"content": {"parts": [part]}, "finishReason": "STOP"}]}
+    else:
+        yield {"type": "response.output_item.added", "output_index": 0,
+               "item": {"type": "reasoning", "id": "rs_1"}}
+        yield {"type": "response.reasoning_summary_text.delta", "output_index": 0,
+               "summary_index": 0, "delta": "checking"}
+        if call:
+            yield {"type": "response.output_item.done", "output_index": 1, "item": {
+                "type": "function_call", "name": "read", "call_id": "tool_1",
+                "arguments": '{"path":"proof.txt"}',
+            }}
+        else:
+            yield {"type": "response.output_text.delta", "output_index": 1,
+                   "delta": "provider e2e complete"}
+        yield {"type": "response.completed", "response": {"output": [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "fixture-encrypted"},
+        ]}}
+
+
+@contextmanager
+def upstream():
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                name = self.path.split("/")[1]
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.loads(data)
+                key_header = {"anthropic": "x-api-key", "google": "x-goog-api-key"}.get(
+                    name, "authorization")
+                expected = "Bearer fixture-key" if key_header == "authorization" else "fixture-key"
+                assert self.headers[key_header] == expected, dict(self.headers)
+                if name == "anthropic":
+                    assert self.headers["anthropic-version"] == "2023-06-01"
+                    assert "cache_control" in data.decode(), body
+                if name == "codex":
+                    assert self.headers["chatgpt-account-id"] == "fixture-account", dict(self.headers)
+                if name == "grok":
+                    assert self.headers["x-grok-client-identifier"] == "grok-cli", dict(self.headers)
+                    if not self.path.endswith("/responses/compact"):
+                        assert "reasoning.encrypted_content" in body["include"]
+                calls = self.server.requests.setdefault(name, [])
+                calls.append(body)
+                if self.path.endswith("/responses/compact"):
+                    payload = b'{"output":[{"type":"compaction","encrypted_content":"compact-fixture"}]}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if name == "chat":
+                    text = body["messages"][-1]["content"]
+                    sse = {
+                        "Chat done fixture": b"data: [DONE]\r\n\r\n",
+                        "Chat empty fixture": b"",
+                        "Chat malformed fixture": b"data: {not-json}\r\n\r\n",
+                    }[text]
+                else:
+                    sse = "".join(f"data: {json.dumps(frame)}\r\n\r\n"
+                                  for frame in frames(name, len(calls) == 1)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for offset in range(0, len(sse), 43):
+                    chunk = sse[offset:offset + 43]
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            except Exception as error:
+                self.server.errors.append(error)
+                self.send_error(500)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.requests = {}
+        server.errors = []
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", server.requests
+        finally:
+            server.shutdown()
+            thread.join()
+            if server.errors:
+                raise server.errors[0]
+
+
+@contextmanager
+def host(hya, env, project):
+    with tempfile.TemporaryFile() as error_log, subprocess.Popen(
+        [hya, "--bundles", "full", "--yolo", "server", "run", "--bind", "127.0.0.1:0"],
+        cwd=project, env=env, stdout=subprocess.PIPE, stderr=error_log,
+    ) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                assert selector.select(30), "Host startup timed out"
+                line = proc.stdout.readline().decode()
+            match = re.search(r"127\.0\.0\.1:\d+", line)
+            assert match, line
+            yield f"http://{match.group()}"
+        except Exception:
+            error_log.seek(0)
+            print(error_log.read().decode())
+            raise
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+@contextmanager
+def oauth_proxy(root):
+    """Terminate only the fixture's OAuth HTTPS origins on loopback."""
+    ca, ca_key = root / "ca.pem", root / "ca.key"
+    cert, key, csr = (root / name for name in ("oauth.pem", "oauth.key", "oauth.csr"))
+    extensions = root / "oauth.ext"
+    extensions.write_text("basicConstraints=CA:FALSE\n"
+                          "subjectAltName=DNS:auth.openai.com,DNS:auth.x.ai\n")
+    commands = [
+        ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=Provider E2E CA", "-keyout", ca_key, "-out", ca],
+        ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=auth.openai.com",
+         "-keyout", key, "-out", csr],
+        ["x509", "-req", "-CA", ca, "-CAkey", ca_key, "-set_serial", "1", "-days", "1",
+         "-in", csr, "-extfile", extensions, "-out", cert],
+    ]
+    for command in commands:
+        subprocess.run(["openssl", *command], check=True, capture_output=True, timeout=15)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_CONNECT(self):
+            assert self.path in ("auth.openai.com:443", "auth.x.ai:443"), self.path
+            self.send_response_only(200)
+            self.end_headers()
+            self.wfile.flush()
+            with tls.wrap_socket(self.connection, server_side=True) as stream:
+                Handler(stream, self.client_address, self.server)
+            self.close_connection = True
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            path = self.path
+            status = 200
+            if path.endswith("/deviceauth/usercode"):
+                assert json.loads(body)["client_id"].startswith("app_")
+                payload = {"device_auth_id": "device-id", "user_code": "CODE", "interval": "1"}
+            elif path.endswith("/deviceauth/token"):
+                assert json.loads(body) == {"device_auth_id": "device-id", "user_code": "CODE"}
+                payload = {"authorization_code": "device-code", "code_verifier": "device-verifier"}
+            elif path == "/oauth2/device/code":
+                assert "grok-cli%3Aaccess" in body
+                payload = {"device_code": "grok-code", "user_code": "CODE", "interval": 1}
+            else:
+                form = parse_qs(body)
+                if path == "/oauth/token":
+                    assert form["grant_type"] == ["authorization_code"], form
+                    if form["code"] == ["device-code"]:
+                        assert form["code_verifier"] == ["device-verifier"]
+                    else:
+                        assert form["code"] == ["loopback-code"] and len(form["code_verifier"][0]) >= 43
+                        assert form["redirect_uri"] == ["http://localhost:1455/auth/callback"]
+                else:
+                    assert path == "/oauth2/token" and form["device_code"] == ["grok-code"], form
+                payload = {"access_token": "fixture-key", "refresh_token": "fixture-refresh", "expires_in": 3600}
+                if path == "/oauth/token":
+                    payload["account_id"] = "fixture-account"
+            data = json.dumps(payload).encode()
+            self.server.requests.append(path)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.requests = []
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            yield {
+                "HTTPS_PROXY": url, "HTTP_PROXY": url, "ALL_PROXY": url,
+                "NO_PROXY": "127.0.0.1,localhost", "SSL_CERT_FILE": str(ca),
+            }, server.requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def verify_oauth(hya, env, project, root, endpoint):
+    with oauth_proxy(root) as (proxy_env, oauth_requests):
+        child_env = {key: value for key, value in env.items()
+                     if key.lower() not in ("https_proxy", "http_proxy", "all_proxy", "no_proxy")}
+        child_env.update(proxy_env)
+        for name, kind, loopback in [
+            ("codex-device", "openai-codex", False),
+            ("codex", "openai-codex", True),
+            ("grok", "grok-build", False),
+        ]:
+            args = [hya, "--bundles", "full", "auth", "login", name,
+                    "--oauth", kind, "--no-browser", "--base-url",
+                    f"{endpoint}/{'codex' if name == 'codex-device' else name}/v1"]
+            if loopback:
+                args.append("--loopback")
+            with subprocess.Popen(args, env=child_env, cwd=project, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc:
+                try:
+                    if loopback:
+                        with selectors.DefaultSelector() as selector:
+                            selector.register(proc.stderr, selectors.EVENT_READ)
+                            assert selector.select(20), "Codex loopback prompt timed out"
+                            line = proc.stderr.readline().decode()
+                        match = re.search(r"https://auth\.openai\.com/oauth/authorize\?\S+", line)
+                        assert match, line
+                        params = parse_qs(urlparse(match.group()).query)
+                        query = urlencode({"state": params["state"][0], "code": "loopback-code"})
+                        with urlopen(f"http://127.0.0.1:1455/auth/callback?{query}", timeout=5):
+                            pass
+                    out, err = proc.communicate(timeout=30)
+                    assert proc.returncode == 0, (name, out.decode(), err.decode())
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            print(f"PASS {name}: OAuth credentials issued and saved by the real host", flush=True)
+        assert oauth_requests.count("/oauth/token") == 2, oauth_requests
+        assert "/oauth2/token" in oauth_requests, oauth_requests
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hya", type=Path, required=True)
+    parser.add_argument("--archives", type=Path, required=True)
+    parser.add_argument("--compaction-archive", type=Path)
+    args = parser.parse_args()
+    hya = args.hya.resolve()
+    archives = args.archives.resolve()
+    target = json.loads(subprocess.check_output([hya, "abi", "info", "--json"]))["target"]
+    with tempfile.TemporaryDirectory(prefix="provider-v3-e2e-") as directory:
+        root = Path(directory)
+        project = root / "project"
+        config = root / "config" / "hya"
+        data = root / "data" / "hya"
+        for path in (project, config, data, root / "home"):
+            path.mkdir(parents=True)
+        (project / "proof.txt").write_text("proof of local tool execution")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("HYA_")}
+        env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(config.parent),
+                   XDG_DATA_HOME=str(data.parent), XDG_STATE_HOME=str(root / "state"),
+                   XDG_CACHE_HOME=str(root / "cache"), HYA_DISABLE_LOCAL_DISCOVERY="1",
+                   HYA_DISABLE_MODELS_FETCH="1")
+        (config / "permissions.toml").write_text(
+            f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(project))}]\ntrust = "all"\n')
+        (config / "config.toml").write_text('schema_version = 3\ndefault_model = "anthropic/claude-opus-4-6"\n')
+        for name in ("anthropic", "google", "openai", "grok"):
+            path = archives / f"hya--provider-{name}-{target}.hyabundle"
+            subprocess.run([hya, "bundle", "install", "-y", path], cwd=project, env=env,
+                           check=True, capture_output=True, timeout=40)
+        if args.compaction_archive:
+            subprocess.run([hya, "bundle", "install", "-y", args.compaction_archive.resolve()],
+                           cwd=project, env=env, check=True, capture_output=True, timeout=40)
+            env["HYA_COMPACTION_KEEP_RECENT"] = "0"
+        with upstream() as (endpoint, requests):
+            models = ["schema_version = 1"]
+            for name, (kind, model) in PROVIDERS.items():
+                suffix = "" if name == "google" else "/v1"
+                models.extend([
+                    f"[providers.{name}]", f'kind = "{kind}"',
+                    f'base_url = "{endpoint}/{name}{suffix}"',
+                    f"[[providers.{name}.models]]", f'id = "{model}"',
+                    'limit = { context = 1000000, output = 4096 }',
+                ])
+            models.extend([
+                "[providers.chat]", 'kind = "openai-compatible"',
+                f'base_url = "{endpoint}/chat/v1"',
+                '[[providers.chat.models]]', 'id = "chat-model"',
+            ])
+            (config / "models.toml").write_text("\n".join(models) + "\n")
+            (data / "auth.json").write_text(json.dumps({
+                name: {"type": "api", "token": "fixture-key"} for name in ("anthropic", "google", "openai", "chat")
+            }))
+            verify_oauth(hya, env, project, root, endpoint)
+            with host(hya, env, project) as base:
+                project_id = api(base, "/v2/projects", {"name": "Providers", "roots": [str(project)]})["id"]
+                for name, (_, model) in PROVIDERS.items():
+                    created = api(base, "/v2/sessions", {
+                        "agent": "", "model": f"{name}/{model}", "workdir": str(project), "projectId": project_id,
+                    })
+                    session = created["session"]["id"]
+                    route = f"/v2/sessions/{session}/turns"
+                    for prompt in ("Read proof.txt before answering.", "Continue with a second turn."):
+                        turn = api(base, route, {"prompt": {"text": prompt}})["turn"]
+                        result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
+                        assert result["state"] == "TURN_STATE_FINISHED", result
+                    assert len(requests.get(name, [])) >= 3, requests
+                    assert "proof of local tool execution" in json.dumps(requests[name][1]), requests[name][1]
+                    compact = api(base, f"/v2/sessions/{session}/compact", {})
+                    assert compact["compactedUntilSeq"], compact
+                    previous = len(requests[name])
+                    turn = api(base, route, {"prompt": {"text": "Continue after compaction."}})["turn"]
+                    result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
+                    assert result["state"] == "TURN_STATE_FINISHED", result
+                    assert len(requests[name]) > previous, requests[name]
+                    if args.compaction_archive and name in ("openai", "codex", "grok"):
+                        assert compact["strategy"] == "native", compact
+                        assert "compact-fixture" in json.dumps(requests[name][-1]), compact
+                    else:
+                        assert "HYA_COMPACTED_CONTEXT" in json.dumps(requests[name][-1]), compact
+                    assert "proof of local tool execution" not in json.dumps(requests[name][-1]), compact
+                    print(f"PASS {name}: authenticated chunked SSE, tool execution, and post-compaction turn",
+                          flush=True)
+                for prompt, state in [
+                    ("Chat done fixture", "TURN_STATE_FINISHED"),
+                    ("Chat empty fixture", "TURN_STATE_FINISHED"),
+                    ("Chat malformed fixture", "TURN_STATE_FAILED"),
+                ]:
+                    session = api(base, "/v2/sessions", {
+                        "agent": "", "model": "chat/chat-model",
+                        "workdir": str(project), "projectId": project_id,
+                    })["session"]["id"]
+                    route = f"/v2/sessions/{session}/turns"
+                    turn = api(base, route, {"prompt": {"text": prompt}})["turn"]
+                    result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
+                    assert result["state"] == state, result
+                print("PASS built-in Chat: DONE and EOF complete, malformed JSON fails", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,15 +1,15 @@
 //! OpenAI Responses decoding and encoding: upstream call ids, replay
 //! filtering, images, unsupported media, and invalid tool arguments.
 
-use hya_proto::{
+use crate::fixtures::{
+    assistant_tool_request, decode_frames as decode_with, request as req, requested_call,
+};
+use hya_bundle_sdk::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolName,
     ToolPartState,
 };
-use hya_provider::{CompletionRequest, Protocol};
 use hya_provider_openai::OpenAiResponsesProtocol;
-use hya_provider_test_support::{
-    assistant_tool_request, decode_frames as decode_with, request as req, requested_call,
-};
+use hya_provider_openai_core::codec::{CompletionRequest, Protocol};
 use serde_json::{Value, json};
 
 #[test]
@@ -210,7 +210,7 @@ fn decoder_records_invalid_tool_argument_json_and_replays_it_as_an_object() {
     ] {
         let (input, reported) = requested_call(&events);
         assert_eq!(
-            hya_provider::invalid_tool_arguments(&input),
+            hya_provider_openai_core::codec::wire::invalid_tool_arguments(&input),
             Some(err),
             "{label}"
         );

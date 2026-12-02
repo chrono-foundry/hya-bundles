@@ -1,5 +1,6 @@
 """Build an artifact inventory alongside the portable or native packages."""
 import ctypes
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -94,16 +95,32 @@ def main():
             run(hya, "bundle", "verify", artifact)
         if not native and "abi_version" in runtime:
             raise ValueError(f"{bundle_id}: portable bundles cannot declare a native ABI")
-        records.append(dict(id=bundle_id, version=identity["version"],
-                            summary=bundle.get("description", identity.get("description", "")),
-                            capabilities=runtime.get("capabilities", []), runtime_kind=kind,
-                            has_tui="tui" in bundle, requires=bundle.get("requires", []),
-                            subdir=str(manifest.parent), crate_dir=runtime.get("crate_dir"),
-                            filename=filename))
+        record = dict(
+            id=bundle_id, version=identity["version"],
+            summary=bundle.get("description", identity.get("description", "")),
+            capabilities=runtime.get("capabilities", []), runtime_kind=kind,
+            has_tui="tui" in bundle, requires=bundle.get("requires", []),
+            subdir=str(manifest.parent), crate_dir=runtime.get("crate_dir"), filename=filename,
+        )
+        if native:
+            record["abi_version"] = abi
+            if abi == 3:
+                record.update({key: runtime[key] for key in
+                               ("encoding", "required_interfaces", "optional_interfaces")
+                               if key in runtime})
+        records.append(record)
     expected = 19 if native else 12
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")
+    paths = sorted(dist.glob("*.hyabundle")) + sorted(dist.glob("inventory-*.json"))
+    with (dist / "SHA256SUMS").open("w") as checksums:
+        for path in paths:
+            digest = sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            checksums.write(f"{digest.hexdigest()}  {path.name}\n")
 
 
 if __name__ == "__main__":

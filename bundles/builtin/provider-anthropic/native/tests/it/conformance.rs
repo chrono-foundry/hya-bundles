@@ -1,15 +1,17 @@
 //! Anthropic Messages decoding and encoding: canonical events, thinking
 //! signatures and replay, tool calls and errors, images, reasoning budgets.
 
-use hya_proto::{
+use crate::fixtures::{
+    assert_canonical_text_tool_usage, assistant_tool_request, decode_frames as decode_with,
+    finished_tokens, request as req, requested_call, summarize,
+};
+use hya_bundle_sdk::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolCallId,
     ToolName, ToolPartState,
 };
-use hya_provider::{CompletionRequest, Protocol, ReasoningEffort, ReasoningReplayPolicy};
 use hya_provider_anthropic::{AnthropicMessagesProtocol, anthropic_budget, anthropic_effort};
-use hya_provider_test_support::{
-    assert_canonical_text_tool_usage, assistant_tool_request, decode_frames as decode_with,
-    finished_tokens, request as req, requested_call, summarize,
+use hya_provider_openai_core::codec::{
+    CompletionRequest, Protocol, ReasoningEffort, ReasoningReplayPolicy,
 };
 use serde_json::{Value, json};
 
@@ -41,7 +43,7 @@ fn anthropic_meets_the_canonical_decoding_contract() {
             r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
             r#"{"type":"message_stop"}"#,
         ],
-        hya_proto::TokenUsage {
+        hya_bundle_sdk::TokenUsage {
             input: 13,
             output: 4,
             reasoning: 0,
@@ -600,7 +602,7 @@ fn decoder_records_invalid_tool_argument_json_and_replays_it_as_an_object() {
     ] {
         let (input, reported) = requested_call(&events);
         assert_eq!(
-            hya_provider::invalid_tool_arguments(&input),
+            hya_provider_openai_core::codec::wire::invalid_tool_arguments(&input),
             Some(err),
             "{label}"
         );
@@ -659,7 +661,7 @@ fn encoder_replays_the_reasoning_the_replay_policy_counts() {
             reasoning(&"u".repeat(400), false),
         ]),
     ];
-    let turn_start = hya_provider::current_turn_start(&messages);
+    let turn_start = hya_provider_openai_core::codec::current_turn_start(&messages);
     let counted: Vec<String> = messages
         .iter()
         .enumerate()

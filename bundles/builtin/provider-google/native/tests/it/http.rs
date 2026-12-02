@@ -3,17 +3,15 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt as _;
-use hya_proto::{Event, Message, MessageId, Part, PartId, SessionId};
-use hya_provider::{
-    CatalogDiscoveryRequest, CompletionRequest, HttpProvider, ModelLimitOverride, Provider as _,
-    ProviderError, ReasoningEffort, discover_models,
-};
-use hya_provider_google::GoogleProtocol;
-use hya_provider_test_support::{
+use crate::fixtures::{CatalogDiscoveryRequest, HttpProvider, ModelLimitOverride, discover_models};
+use crate::fixtures::{
     captured_request, catalog_headers, credential, request as req, start_scripted_server,
     start_sse_server,
 };
+use futures::StreamExt as _;
+use hya_bundle_sdk::{Event, Message, MessageId, Part, PartId, SessionId};
+use hya_provider_google::GoogleProtocol;
+use hya_provider_openai_core::codec::{CompletionRequest, ProviderError, ReasoningEffort};
 use serde_json::{Value, json};
 
 fn route(
@@ -53,7 +51,7 @@ async fn catalog_requests_send_the_api_key_header() {
 
 #[test]
 fn model_list_keeps_generate_content_models_and_their_limits() {
-    let google = hya_provider::parse_catalog_payload(
+    let google = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
         &GoogleProtocol,
         &json!({
             "models": [
@@ -130,7 +128,7 @@ async fn http_provider_google_route_thought_policy_media_and_gemini3_thinking_le
     .unwrap();
     assert_eq!(
         provider.reasoning_replay_policy(),
-        hya_provider::ReasoningReplayPolicy::GoogleThought
+        hya_provider_openai_core::codec::ReasoningReplayPolicy::GoogleThought
     );
     assert!(!provider.reasoning_replay_policy().expands_next_prompt());
 

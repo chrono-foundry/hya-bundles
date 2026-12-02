@@ -1,11 +1,12 @@
 //! The Grok Build CLI chat proxy protocol: the Responses wire with
 //! encrypted reasoning and Grok session headers.
 
-use hya_proto::{MessageId, SessionId};
-use hya_provider::catalog_discovery::{LABEL_KEYS, RowShape, parse_rows};
-use hya_provider::{
-    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, Protocol,
-    ProviderError, ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential, bearer_header,
+use hya_bundle_sdk::{MessageId, SessionId};
+use hya_provider_openai_core::codec::catalog_discovery::{LABEL_KEYS, RowShape, parse_rows};
+use hya_provider_openai_core::codec::{
+    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, MessageContext,
+    MessageRows, Protocol, ProviderError, ReasoningEffort, RequestHeader, RequestPurpose,
+    RouteCredential, bearer_header,
 };
 use hya_provider_openai_core::{
     OpenAiResponsesDecoder, OpenAiResponsesProtocol, RESPONSES_MIN_OUTPUT_TOKENS,
@@ -45,30 +46,20 @@ impl Protocol for GrokBuildProtocol {
     fn auth_headers(
         &self,
         credential: Option<&RouteCredential>,
-        purpose: RequestPurpose,
+        _purpose: RequestPurpose,
         model: Option<&str>,
     ) -> Vec<RequestHeader> {
-        let completion = purpose == RequestPurpose::Completion;
         let mut headers: Vec<_> = bearer_header(credential).into_iter().collect();
         if credential.is_some() {
-            headers.push(RequestHeader::new(
-                "x-xai-token-auth",
-                "xai-grok-cli",
-                completion,
-            ));
+            headers.push(RequestHeader::new("x-xai-token-auth", "xai-grok-cli"));
         }
         headers.push(RequestHeader::new(
             "x-grok-client-version",
             self.version.as_str(),
-            completion,
         ));
-        headers.push(RequestHeader::new(
-            "x-grok-client-identifier",
-            "grok-cli",
-            completion,
-        ));
+        headers.push(RequestHeader::new("x-grok-client-identifier", "grok-cli"));
         if let Some(model) = model {
-            headers.push(RequestHeader::new("x-grok-model-override", model, true));
+            headers.push(RequestHeader::new("x-grok-model-override", model));
         }
         headers
     }
@@ -105,7 +96,7 @@ impl Protocol for GrokBuildProtocol {
         Ok(models)
     }
 
-    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
+    fn reasoning_replay_policy(&self) -> hya_provider_openai_core::codec::ReasoningReplayPolicy {
         OpenAiResponsesProtocol.reasoning_replay_policy()
     }
 
@@ -113,17 +104,26 @@ impl Protocol for GrokBuildProtocol {
         &["low", "medium", "high"]
     }
 
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        self.encode_for_model(req, None, false)
+    fn history_field(&self) -> &'static str {
+        OpenAiResponsesProtocol.history_field()
     }
 
-    fn encode_for_model(
+    fn encode_message(
+        &self,
+        message: &hya_bundle_sdk::Message,
+        context: &MessageContext<'_>,
+    ) -> Result<MessageRows, ProviderError> {
+        OpenAiResponsesProtocol.encode_message(message, context)
+    }
+
+    fn encode_fields(
         &self,
         req: &CompletionRequest,
-        output_limit: Option<u32>,
-        images: bool,
+        limit: Option<u32>,
+        replayed: bool,
     ) -> Result<Value, ProviderError> {
-        let mut body = OpenAiResponsesProtocol.encode_for_model(req, output_limit, images)?;
+        let mut body = OpenAiResponsesProtocol.encode_fields(req, limit, replayed)?;
+
         body["include"] = json!(["reasoning.encrypted_content"]);
         Ok(body)
     }

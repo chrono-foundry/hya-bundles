@@ -11,3 +11,6 @@ pub use responses::{
     OpenAiResponsesProtocol, RESPONSES_MIN_OUTPUT_TOKENS, ResponsesCompactWire, encode_input_items,
     encode_input_items_for_model, level_labels, non_empty_string,
 };
+
+/// Shared native provider codecs and ABI routing.
+pub mod codec;

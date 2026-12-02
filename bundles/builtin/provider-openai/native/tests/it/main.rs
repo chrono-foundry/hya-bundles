@@ -2,28 +2,33 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../core/tests/support/fixtures.rs"]
+mod fixtures;
+#[path = "../../core/tests/support/registration.rs"]
+mod registration;
+
 mod conformance;
 mod http;
 mod tool_result_images;
 
 #[test]
 fn registers_kind_openai_response_and_openai_codex() {
-    let mut kinds = hya_provider::ProviderKinds::core();
-    for entry in hya_provider_openai::provider_kinds() {
-        kinds.register("hya/provider-openai", entry).unwrap();
-    }
-    for label in ["openai-response", "openai-codex"] {
-        assert_eq!(kinds.protocol(label).unwrap().kind(), label);
-        assert_eq!(kinds.protocol(label).unwrap().min_output_tokens(), 16);
-        assert!(kinds.protocol(label).unwrap().compaction().is_some());
-    }
-    assert!(kinds.supports_oauth("openai-codex") && !kinds.supports_oauth("openai-response"));
-    let hya_provider::OAuthKind { protocol, flow } = kinds.oauth_kind("openai-codex").unwrap();
-    assert_eq!(protocol.kind(), "openai-codex");
-    assert_eq!(flow.oauth_type(), "openai-codex");
-    assert!(flow.supports_loopback());
+    let protocols = registration::protocols::<hya_provider_openai::Bundle>();
+    assert_eq!(protocols.len(), 2);
+    assert_eq!(protocols[1].kind, "openai-codex");
+    assert!(
+        protocols
+            .iter()
+            .all(|codec| codec.compact && codec.min_output_tokens == 16)
+    );
+    let flows = registration::oauth::<hya_provider_openai::Bundle>();
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].protocol_handle, 2);
+    assert_eq!(flows[0].oauth_type, "openai-codex");
+    assert_eq!(flows[0].supports_loopback, true);
     assert_eq!(
-        flow.default_base_url(),
+        flows[0].default_base_url,
         "https://chatgpt.com/backend-api/codex"
     );
+    assert_eq!(protocols[0].kind, "openai-response");
 }

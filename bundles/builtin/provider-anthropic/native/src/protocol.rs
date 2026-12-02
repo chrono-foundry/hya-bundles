@@ -1,13 +1,13 @@
-use hya_proto::{Message, MessageId, Part, SessionId};
+use hya_bundle_sdk::{Message, MessageId, Part, SessionId};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use hya_provider::catalog_discovery::append_query;
-use hya_provider::media::{ImageData, image_data};
-use hya_provider::wire::{ToolImages, tool_input, tool_result};
-use hya_provider::{
-    CatalogFailure, CompletionRequest, Decoder, Protocol, ProviderError, ReasoningEffort,
-    RequestHeader, RequestPurpose, RouteCredential,
+use hya_provider_openai_core::codec::catalog_discovery::append_query;
+use hya_provider_openai_core::codec::media::{ImageData, image_data};
+use hya_provider_openai_core::codec::wire::{ToolImages, tool_input, tool_result};
+use hya_provider_openai_core::codec::{
+    CatalogFailure, CompletionRequest, Decoder, MessageContext, MessageRows, Protocol,
+    ProviderError, ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
 };
 
 use crate::decoder::AnthropicDecoder;
@@ -127,8 +127,8 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 const ADAPTIVE_DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 fn parse_claude_version(model_id: &str) -> Option<(u32, u32)> {
-    let bare =
-        hya_proto::context::bare_model_id(&hya_proto::ModelRef::new(model_id)).to_ascii_lowercase();
+    let bare = hya_bundle_sdk::context::bare_model_id(&hya_bundle_sdk::ModelRef::new(model_id))
+        .to_ascii_lowercase();
     let tokens: Vec<&str> = bare
         .split(['-', '.', '_', '@', ':'])
         .filter(|s| !s.is_empty())
@@ -177,14 +177,10 @@ impl Protocol for AnthropicMessagesProtocol {
         _model: Option<&str>,
     ) -> Vec<RequestHeader> {
         let mut headers: Vec<_> = credential
-            .map(|credential| RequestHeader::new("x-api-key", credential.token(), true))
+            .map(|credential| RequestHeader::Binding("x-api-key".into(), credential.token, ""))
             .into_iter()
             .collect();
-        headers.push(RequestHeader::new(
-            "anthropic-version",
-            ANTHROPIC_VERSION,
-            false,
-        ));
+        headers.push(RequestHeader::new("anthropic-version", ANTHROPIC_VERSION));
         headers
     }
 
@@ -217,8 +213,8 @@ impl Protocol for AnthropicMessagesProtocol {
             .map(Some)
     }
 
-    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
-        hya_provider::ReasoningReplayPolicy::SignedCurrentTurn
+    fn reasoning_replay_policy(&self) -> hya_provider_openai_core::codec::ReasoningReplayPolicy {
+        hya_provider_openai_core::codec::ReasoningReplayPolicy::SignedCurrentTurn
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
@@ -242,49 +238,55 @@ impl Protocol for AnthropicMessagesProtocol {
             merge_anthropic_beta(headers, THINKING_BINDING_BETA);
         }
     }
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        self.encode_for_model(req, None, false)
+    fn history_field(&self) -> &'static str {
+        "messages"
     }
 
-    fn encode_for_model(
+    fn encode_message(
+        &self,
+        message: &Message,
+        context: &MessageContext<'_>,
+    ) -> Result<MessageRows, ProviderError> {
+        let mut encoded = MessageRows::default();
+        let rows = &mut encoded.rows;
+        match message {
+            Message::User { parts, .. } => push_coalesced(rows, "user", user_content(parts)?),
+            Message::Assistant { model, parts, .. } => {
+                encoded.replayed_thinking = emit_assistant(
+                    rows,
+                    context.turn_start,
+                    context.index,
+                    parts,
+                    context.last,
+                    hya_bundle_sdk::context::same_model_id(model, context.model),
+                    context.images,
+                )?;
+            }
+            Message::System { content, .. } if !content.is_empty() => {
+                push_coalesced(rows, "user", Value::String(content.clone()));
+            }
+            Message::System { .. } => {}
+        }
+        Ok(encoded)
+    }
+
+    fn coalesces_rows(&self) -> bool {
+        true
+    }
+
+    fn push_row(&self, rows: &mut Vec<Value>, mut row: Value) {
+        let content = row["content"].take();
+        if let Some(role) = row["role"].as_str() {
+            push_coalesced(rows, role, content);
+        }
+    }
+
+    fn encode_fields(
         &self,
         req: &CompletionRequest,
         output_limit: Option<u32>,
-        images: bool,
+        replayed_thinking: bool,
     ) -> Result<Value, ProviderError> {
-        let images = ToolImages::new(&req.messages, images);
-        let mut messages: Vec<Value> = Vec::new();
-        let last_message = req.messages.len().checked_sub(1);
-        let turn_start = hya_provider::current_turn_start(&req.messages);
-        let mut replayed_thinking = false;
-        for (message_index, m) in req.messages.iter().enumerate() {
-            match m {
-                Message::User { parts, .. } => {
-                    push_coalesced(&mut messages, "user", user_content(parts)?)
-                }
-                Message::Assistant { model, parts, .. } => {
-                    replayed_thinking |= emit_assistant(
-                        &mut messages,
-                        turn_start,
-                        message_index,
-                        parts,
-                        Some(message_index) == last_message,
-                        hya_proto::context::same_model_id(model, &req.model),
-                        &images,
-                    )?;
-                }
-                // Mid-conversation system text is where compaction summaries
-                // live. The Messages API has no system role inside `messages`,
-                // and folding it into the top-level `system` field would
-                // invalidate the cached prefix on every compaction, so it is
-                // encoded as user text at the position it was injected.
-                Message::System { content, .. } => {
-                    if !content.is_empty() {
-                        push_coalesced(&mut messages, "user", Value::String(content.clone()));
-                    }
-                }
-            }
-        }
         let tools: Vec<Value> = req
             .tools
             .iter()
@@ -298,7 +300,7 @@ impl Protocol for AnthropicMessagesProtocol {
             .collect();
         let mut body = json!({
             "model": req.model.as_str(),
-            "messages": messages,
+            "messages": [],
             "stream": true,
         });
         let max_tokens = if uses_anthropic_adaptive_thinking(req.model.as_str()) {
@@ -416,7 +418,7 @@ fn content_blocks(content: Value) -> Vec<Value> {
 }
 
 fn user_content(parts: &[Part]) -> Result<Value, ProviderError> {
-    let (text, content, has_media) = hya_provider::wire::user_content(
+    let (text, content, has_media) = hya_provider_openai_core::codec::wire::user_content(
         parts,
         |text| json!({"type":"text","text":text}),
         |mime, data| Ok(json!({"type":"image","source":anthropic_image_source(mime, data)?})),
@@ -441,7 +443,7 @@ fn emit_assistant(
     images: &ToolImages<'_>,
 ) -> Result<bool, ProviderError> {
     let mut clusters: Vec<(Vec<Value>, String, Vec<&Part>)> = Vec::new();
-    for parts in hya_provider::wire::assistant_clusters(parts, |_| true) {
+    for parts in hya_provider_openai_core::codec::wire::assistant_clusters(parts, |_| true) {
         let mut reasoning = Vec::new();
         let mut text = String::new();
         let mut tools = Vec::new();
@@ -453,11 +455,8 @@ fn emit_assistant(
                     ..
                 } => {
                     if same_model
-                        && hya_provider::ReasoningReplayPolicy::SignedCurrentTurn.replays(
-                            turn_start,
-                            message_index,
-                            part,
-                        )
+                        && hya_provider_openai_core::codec::ReasoningReplayPolicy::SignedCurrentTurn
+                            .replays(turn_start, message_index, part)
                         && let Some(data) = provider_data
                     {
                         match (
@@ -549,8 +548,11 @@ fn flush_cluster(
         } = p
         {
             let input = tool_input(state);
-            let wire_id =
-                hya_provider::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
+            let wire_id = hya_provider_openai_core::codec::wire::wire_tool_call_id(
+                call_id,
+                provider_data.as_ref(),
+                same_model,
+            );
             content.push(json!({"type":"tool_use","id":wire_id.as_ref(),"name":name.as_str(),"input":if input.is_null(){json!({})}else{input.clone()}}));
         }
     }
@@ -567,8 +569,11 @@ fn flush_cluster(
         else {
             continue;
         };
-        let wire_id =
-            hya_provider::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
+        let wire_id = hya_provider_openai_core::codec::wire::wire_tool_call_id(
+            call_id,
+            provider_data.as_ref(),
+            same_model,
+        );
         let result = tool_result(id, state, images);
         let is_error = result.is_error;
         results.push(json!({
@@ -584,7 +589,9 @@ fn flush_cluster(
 
 /// A result without images stays a string; images go as `image` blocks
 /// inside the `tool_result` content.
-fn tool_result_content(result: hya_provider::wire::ToolResult<'_>) -> Result<Value, ProviderError> {
+fn tool_result_content(
+    result: hya_provider_openai_core::codec::wire::ToolResult<'_>,
+) -> Result<Value, ProviderError> {
     if result.images.is_empty() {
         return Ok(Value::String(result.text));
     }

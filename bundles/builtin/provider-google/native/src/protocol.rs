@@ -1,15 +1,15 @@
-use hya_proto::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, same_model_id};
-use hya_proto::{
+use hya_bundle_sdk::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, same_model_id};
+use hya_bundle_sdk::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId, TokenUsage,
     ToolCallId, ToolName,
 };
 use serde_json::{Map, Value, json};
 
-use hya_provider::catalog_discovery::{LABEL_KEYS, append_query, row_metadata};
-use hya_provider::wire::{ToolImages, tool_input, tool_result};
-use hya_provider::{
-    CatalogFailure, CompletionRequest, Decoder, DiscoveredModel, Protocol, ProviderError,
-    ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
+use hya_provider_openai_core::codec::catalog_discovery::{LABEL_KEYS, append_query, row_metadata};
+use hya_provider_openai_core::codec::wire::{ToolImages, tool_input, tool_result};
+use hya_provider_openai_core::codec::{
+    CatalogFailure, CompletionRequest, Decoder, DiscoveredModel, MessageContext, MessageRows,
+    Protocol, ProviderError, ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
 };
 
 const GOOGLE_AUDIO_VIDEO_MIMES: &[&str] = &[
@@ -60,7 +60,7 @@ pub fn google_thinking_level(effort: ReasoningEffort, _model_id: &str) -> Option
 }
 
 fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderError> {
-    let mime = hya_provider::media::IMAGE_MIMES
+    let mime = hya_provider_openai_core::codec::media::IMAGE_MIMES
         .iter()
         .chain(GOOGLE_AUDIO_VIDEO_MIMES)
         .copied()
@@ -90,9 +90,10 @@ fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderErr
             "Google media exceeds the {MAX_GOOGLE_MEDIA_ENCODED_BYTES} byte encoded limit"
         )));
     }
-    let decoded = hya_provider::media::base64_decoded_size(payload).ok_or_else(|| {
-        ProviderError::Incompatible("Google media must contain valid base64".to_string())
-    })?;
+    let decoded =
+        hya_provider_openai_core::codec::media::base64_decoded_size(payload).ok_or_else(|| {
+            ProviderError::Incompatible("Google media must contain valid base64".to_string())
+        })?;
     if decoded > MAX_GOOGLE_MEDIA_DECODED_BYTES {
         return Err(ProviderError::Incompatible(format!(
             "Google media exceeds the {MAX_GOOGLE_MEDIA_DECODED_BYTES} byte decoded limit"
@@ -105,7 +106,8 @@ fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderErr
 pub struct GoogleProtocol;
 
 fn uses_google_thinking_level(model_id: &str) -> bool {
-    let bare = hya_proto::context::bare_model_id(&ModelRef::new(model_id)).to_ascii_lowercase();
+    let bare =
+        hya_bundle_sdk::context::bare_model_id(&ModelRef::new(model_id)).to_ascii_lowercase();
     let Some(rest) = bare.strip_prefix("gemini-") else {
         return false;
     };
@@ -126,13 +128,6 @@ fn tool_thought_signature(provider_data: Option<&Value>) -> Option<&str> {
             d.get("thought_signature")
                 .or_else(|| d.get("thoughtSignature"))
         })
-        .and_then(Value::as_str)
-        .filter(|sig| !sig.is_empty())
-}
-
-fn extract_thought_signature(part: &Value) -> Option<&str> {
-    part.get("thoughtSignature")
-        .or_else(|| part.get("thought_signature"))
         .and_then(Value::as_str)
         .filter(|sig| !sig.is_empty())
 }
@@ -294,8 +289,11 @@ fn emit_assistant(
 }
 
 fn user_parts(parts: &[Part]) -> Result<Vec<Value>, ProviderError> {
-    let (_, blocks, _) =
-        hya_provider::wire::user_content(parts, |text| json!({"text":text}), google_inline_data)?;
+    let (_, blocks, _) = hya_provider_openai_core::codec::wire::user_content(
+        parts,
+        |text| json!({"text":text}),
+        google_inline_data,
+    )?;
     Ok(blocks)
 }
 
@@ -319,7 +317,7 @@ impl Protocol for GoogleProtocol {
         _model: Option<&str>,
     ) -> Vec<RequestHeader> {
         credential
-            .map(|credential| RequestHeader::new("x-goog-api-key", credential.token(), true))
+            .map(|credential| RequestHeader::Binding("x-goog-api-key".into(), credential.token, ""))
             .into_iter()
             .collect()
     }
@@ -385,8 +383,8 @@ impl Protocol for GoogleProtocol {
         Ok(models)
     }
 
-    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
-        hya_provider::ReasoningReplayPolicy::GoogleThought
+    fn reasoning_replay_policy(&self) -> hya_provider_openai_core::codec::ReasoningReplayPolicy {
+        hya_provider_openai_core::codec::ReasoningReplayPolicy::GoogleThought
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
@@ -396,24 +394,54 @@ impl Protocol for GoogleProtocol {
     fn supports_tool_images(&self) -> bool {
         false
     }
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        let mut contents: Vec<Value> = Vec::new();
-        for m in &req.messages {
-            match m {
-                Message::System { content, .. } => {
-                    if !content.is_empty() {
-                        push_coalesced(&mut contents, "user", vec![json!({ "text": content })]);
-                    }
-                }
-                Message::User { parts, .. } => {
-                    push_coalesced(&mut contents, "user", user_parts(parts)?);
-                }
-                Message::Assistant { model, parts, .. } => {
-                    emit_assistant(&mut contents, parts, same_model_id(model, &req.model))?;
-                }
+    fn history_field(&self) -> &'static str {
+        "contents"
+    }
+
+    fn encode_message(
+        &self,
+        message: &Message,
+        context: &MessageContext<'_>,
+    ) -> Result<MessageRows, ProviderError> {
+        let mut encoded = MessageRows::default();
+        match message {
+            Message::System { content, .. } if !content.is_empty() => {
+                push_coalesced(&mut encoded.rows, "user", vec![json!({ "text": content })]);
+            }
+            Message::System { .. } => {}
+            Message::User { parts, .. } => {
+                push_coalesced(&mut encoded.rows, "user", user_parts(parts)?)
+            }
+            Message::Assistant { model, parts, .. } => {
+                emit_assistant(
+                    &mut encoded.rows,
+                    parts,
+                    same_model_id(model, context.model),
+                )?;
             }
         }
-        let mut body = json!({ "contents": contents });
+        Ok(encoded)
+    }
+
+    fn coalesces_rows(&self) -> bool {
+        true
+    }
+
+    fn push_row(&self, rows: &mut Vec<Value>, mut row: Value) {
+        if let Value::Array(parts) = row["parts"].take()
+            && let Some(role) = row["role"].as_str()
+        {
+            push_coalesced(rows, role, parts);
+        }
+    }
+
+    fn encode_fields(
+        &self,
+        req: &CompletionRequest,
+        _: Option<u32>,
+        _: bool,
+    ) -> Result<Value, ProviderError> {
+        let mut body = json!({ "contents": [] });
         if let Some(system) = req.system.as_deref().filter(|s| !s.is_empty()) {
             body["systemInstruction"] = json!({"parts":[{"text": system}]});
         }
@@ -565,12 +593,61 @@ impl GoogleDecoder {
         });
         out
     }
+}
 
-    fn record_usage(&mut self, chunk: &Value) {
-        if let Some(usage) = google_usage(chunk) {
-            self.usage.merge(usage);
-        }
-    }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamChunk<'a> {
+    #[serde(default, borrow)]
+    candidates: Vec<Candidate<'a>>,
+    usage_metadata: Option<UsageMetadata>,
+    #[serde(borrow)]
+    error: Option<&'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Candidate<'a> {
+    #[serde(borrow)]
+    content: Option<ChunkContent<'a>>,
+    #[serde(borrow)]
+    finish_reason: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChunkContent<'a> {
+    #[serde(default, borrow)]
+    parts: Vec<ChunkPart<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkPart<'a> {
+    thought: Option<bool>,
+    #[serde(borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, alias = "thought_signature")]
+    thought_signature: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    function_call: Option<ChunkFunction<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChunkFunction<'a> {
+    #[serde(borrow)]
+    name: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    args: Option<Value>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UsageMetadata {
+    cached_content_token_count: u64,
+    thoughts_token_count: u64,
+    prompt_token_count: u64,
+    candidates_token_count: u64,
 }
 
 impl Decoder for GoogleDecoder {
@@ -579,24 +656,35 @@ impl Decoder for GoogleDecoder {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let chunk: Value = serde_json::from_str(data)?;
-        self.record_usage(&chunk);
+        let chunk: StreamChunk<'_> = serde_json::from_str(data)?;
+        if let Some(error) = chunk.error {
+            let error: Value = serde_json::from_str(error.get())?;
+            return Err(
+                hya_provider_openai_core::codec::stream_error::classify_error_frame(
+                    &error,
+                    &Value::Null,
+                    "provider returned an error",
+                ),
+            );
+        }
+        if let Some(usage) = chunk.usage_metadata {
+            self.usage.merge(google_usage(usage));
+        }
         let (session, message) = (self.session, self.message);
         let mut out = Vec::new();
-        let Some(cand) = chunk
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-        else {
+        let Some(cand) = chunk.candidates.into_iter().next() else {
             return Ok(out);
         };
-        if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
-            for part in parts {
-                let thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-                let sig = extract_thought_signature(part);
+        if let Some(content) = cand.content {
+            for part in content.parts {
+                let thought = part.thought == Some(true);
+                let sig = part
+                    .thought_signature
+                    .as_deref()
+                    .filter(|value| !value.is_empty());
                 if thought {
                     self.end_text(&mut out);
-                    let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+                    let text = part.text.as_deref().unwrap_or_default();
                     if !text.is_empty() || sig.is_some() {
                         let reason = self
                             .reasoning_effort
@@ -627,16 +715,13 @@ impl Decoder for GoogleDecoder {
                             self.reasoning_signature = Some(sig.to_string());
                         }
                     }
-                } else if let Some(fc) = part.get("functionCall") {
+                } else if let Some(fc) = part.function_call {
                     self.end_reasoning(&mut out);
                     self.end_text(&mut out);
                     self.saw_tool = true;
-                    let name = fc.get("name").and_then(Value::as_str).unwrap_or_default();
-                    let args = fc.get("args").cloned().unwrap_or(Value::Null);
-                    let upstream_id = fc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty());
+                    let name = fc.name.as_deref().unwrap_or_default();
+                    let args = fc.args.unwrap_or(Value::Null);
+                    let upstream_id = fc.id.as_deref().filter(|id| !id.is_empty());
                     let mut meta = Map::new();
                     if let Some(id) = upstream_id {
                         meta.insert("call_id".to_string(), Value::String(id.to_string()));
@@ -666,9 +751,9 @@ impl Decoder for GoogleDecoder {
                         input: args,
                         provider_data,
                     });
-                } else if part.get("text").is_some() || sig.is_some() {
+                } else if part.text.is_some() || sig.is_some() {
                     self.end_reasoning(&mut out);
-                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                    if let Some(text) = part.text.as_deref()
                         && !text.is_empty()
                     {
                         let p = match self.text_part {
@@ -716,7 +801,7 @@ impl Decoder for GoogleDecoder {
                 }
             }
         }
-        if let Some(reason) = cand.get("finishReason").and_then(Value::as_str) {
+        if let Some(reason) = cand.finish_reason.as_deref() {
             out.extend(self.close(reason));
         }
         Ok(out)
@@ -733,32 +818,19 @@ impl Decoder for GoogleDecoder {
 /// (saturating). `candidatesTokenCount` excludes thoughts, so thinking
 /// (`thoughtsTokenCount`, 0 when absent) is added back into `output`. Gemini
 /// reports the split exactly, so it is never unknown.
-fn google_usage(chunk: &Value) -> Option<TokenUsage> {
-    let usage = chunk.get("usageMetadata")?;
-    let cache_read = usage
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thoughts = usage
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Some(TokenUsage {
+fn google_usage(usage: UsageMetadata) -> TokenUsage {
+    TokenUsage {
         input: usage
-            .get("promptTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .saturating_sub(cache_read),
+            .prompt_token_count
+            .saturating_sub(usage.cached_content_token_count),
         output: usage
-            .get("candidatesTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .saturating_add(thoughts),
-        reasoning: thoughts,
-        cache_read,
+            .candidates_token_count
+            .saturating_add(usage.thoughts_token_count),
+        reasoning: usage.thoughts_token_count,
+        cache_read: usage.cached_content_token_count,
         cache_write: 0,
         reasoning_unknown: false,
-    })
+    }
 }
 
 #[cfg(test)]

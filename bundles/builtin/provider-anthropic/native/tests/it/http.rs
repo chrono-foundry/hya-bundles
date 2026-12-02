@@ -5,18 +5,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::fixtures::{CatalogDiscoveryRequest, HttpProvider, discover_models};
+use crate::fixtures::{
+    catalog_headers, credential, fast_retry, request as req, sse_ok, start_scripted_server,
+};
 use futures::StreamExt as _;
-use hya_proto::{
+use hya_bundle_sdk::{
     AgentName, Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolCallId, ToolName,
     ToolPartState, ToolSchema,
 };
-use hya_provider::{
-    CatalogDiscoveryRequest, CompletionRequest, HttpProvider, Protocol, Provider as _,
-    ProviderError, ReasoningEffort, discover_models,
-};
 use hya_provider_anthropic::AnthropicMessagesProtocol;
-use hya_provider_test_support::{
-    catalog_headers, credential, fast_retry, request as req, sse_ok, start_scripted_server,
+use hya_provider_openai_core::codec::{
+    CompletionRequest, Protocol, ProviderError, ReasoningEffort,
 };
 use serde_json::{Value, json};
 
@@ -76,7 +76,7 @@ fn model_list_pagination_keeps_limit_and_cursor() {
         next,
         "https://api.anthropic.com/v1/models?after_id=cursor-1"
     );
-    let models = hya_provider::parse_catalog_payload(
+    let models = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
         &AnthropicMessagesProtocol,
         &json!({"data": [{"id": "claude-x", "display_name": "Claude X"}]}),
     )
@@ -150,7 +150,9 @@ async fn in_stream_error_frames_surface_once_without_replay() {
             };
             assert_eq!(*status, code, "{label}");
             if code == 400 {
-                assert!(!err.is_retryable_before_stream());
+                assert!(
+                    matches!(err, ProviderError::HttpStatus { message, .. } if message.starts_with("in-stream error"))
+                );
             }
         }
     }

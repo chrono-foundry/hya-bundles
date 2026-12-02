@@ -3,12 +3,10 @@
 
 use std::sync::Arc;
 
-use hya_proto::ModelRef;
-use hya_provider::{
-    CompletionRequest, HttpProvider, ModelLimitOverride, Protocol, Provider as _, ReasoningEffort,
-    RouteCredential,
-};
+use crate::fixtures::{Credential, HttpProvider, ModelLimitOverride};
+use hya_bundle_sdk::ModelRef;
 use hya_provider_anthropic::AnthropicMessagesProtocol;
+use hya_provider_openai_core::codec::{CompletionRequest, Protocol, ReasoningEffort};
 use serde_json::Value;
 
 const LIMITED: &str = "glm-5.3-flash";
@@ -19,7 +17,7 @@ fn route(protocol: impl Protocol + 'static, output: u32) -> HttpProvider {
         "12th",
         Arc::new(protocol),
         "https://api.12th.day/v1",
-        Some(RouteCredential::new("key", None)),
+        Some(Credential::new("key", None)),
         [LIMITED.to_string(), UNLIMITED.to_string()],
     )
     .unwrap()
@@ -36,7 +34,7 @@ fn request(model: &str, max: Option<u32>, reasoning: Option<ReasoningEffort>) ->
     CompletionRequest {
         max_output_tokens: max,
         reasoning,
-        ..hya_provider_test_support::request(model)
+        ..crate::fixtures::request(model)
     }
 }
 
@@ -46,7 +44,7 @@ fn body(route: &HttpProvider, req: CompletionRequest) -> Value {
 
 #[test]
 fn anthropic_prompt_cache_marks_only_system_last_tool_and_final_message_block() {
-    use hya_proto::{Message, MessageId, Part, PartId, ToolName, ToolSchema};
+    use hya_bundle_sdk::{Message, MessageId, Part, PartId, ToolName, ToolSchema};
     use serde_json::json;
 
     let mut req = request(LIMITED, None, None);
@@ -93,7 +91,7 @@ fn anthropic_prompt_cache_marks_only_system_last_tool_and_final_message_block() 
     assert!(!disabled.to_string().contains("cache_control"));
     assert_eq!(disabled["system"], "shared prefix");
     let other = body(
-        &route(hya_provider::OpenAiChatProtocol, 0).with_prompt_cache(true),
+        &route(hya_provider_openai_core::OpenAiResponsesProtocol, 0).with_prompt_cache(true),
         req,
     );
     assert!(!other.to_string().contains("cache_control"));
@@ -107,7 +105,7 @@ fn prompt_cache_changes_anthropic_route_capabilities() {
     assert!(enabled.capabilities(&model).unwrap().prompt_caching);
     assert!(!disabled.capabilities(&model).unwrap().prompt_caching);
     assert!(
-        !route(hya_provider::OpenAiChatProtocol, 0)
+        !route(hya_provider_openai_core::OpenAiResponsesProtocol, 0)
             .capabilities(&model)
             .unwrap()
             .prompt_caching
@@ -180,7 +178,7 @@ fn anthropic_thinking_budget_stays_below_the_known_output_limit() {
 
 #[test]
 fn only_a_model_declared_to_take_images_gets_tool_result_images() {
-    use hya_proto::{
+    use hya_bundle_sdk::{
         AgentName, Message, MessageId, Part, PartId, ToolCallId, ToolName, ToolPartState,
     };
     use serde_json::json;
