@@ -28,6 +28,8 @@ pub struct ChatGptAuthFlow {
 }
 
 impl Auth for ChatGptAuthFlow {
+    const HOST_REVISION: u32 = 2;
+
     fn registration() -> Option<p::OAuthRegistration> {
         Some(p::OAuthRegistration {
             oauth_type: "chatgpt-plan".into(),
