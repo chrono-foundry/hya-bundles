@@ -55,17 +55,13 @@ jobs:
           pip install PyYAML==6.0.3
           cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
           xtask="$PWD/hya-host/target/debug/xtask"
-          bash scripts/fetch-abi-sdk.sh \
-            --target x86_64-unknown-linux-gnu \
-            --out sdk \
-            --xtask "$xtask" \
-            --allow-build-fallback
-          bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz
+          bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" \
+            --target x86_64-unknown-linux-gnu --out sdk
           export HYA_BIN="$PWD/hya-host/target/debug/hya"
           export CARGO_TARGET_DIR="$PWD/target"
-          cargo test --workspace --exclude hya-bundle
+          cargo test --workspace
           python3 scripts/package.py "$xtask" portable dist
-          python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
+          python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
           cargo build --manifest-path .abi-sdk-v3/Cargo.toml -p hya-bundle-sdk --example native_v3
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist

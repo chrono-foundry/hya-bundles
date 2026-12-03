@@ -12,9 +12,8 @@ jobs:
     outputs:
       hya_repo: ${{ steps.read.outputs.hya_repo }}
       hya_ref: ${{ steps.read.outputs.hya_ref }}
-      abi_release_tag: ${{ steps.read.outputs.abi_release_tag }}
       abi_semver: ${{ steps.read.outputs.abi_semver }}
-      abi_contract_digest: ${{ steps.read.outputs.abi_contract_digest }}
+      sdk_version: ${{ steps.read.outputs.sdk_version }}
       rust_toolchain: ${{ steps.read.outputs.rust_toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,7 +22,7 @@ jobs:
           python3 - abi-pin.json <<'PY' >> "$GITHUB_OUTPUT"
           import json, sys
           pin = json.load(open(sys.argv[1]))
-          for key in ("hya_repo", "hya_ref", "abi_release_tag", "abi_semver", "abi_contract_digest", "rust_toolchain"):
+          for key in ("hya_repo", "hya_ref", "abi_semver", "sdk_version", "rust_toolchain"):
               print(f"{key}={pin[key]}")
           PY
   build:
@@ -76,15 +75,9 @@ jobs:
           xtask="$PWD/hya-host/target/debug/xtask"
           mkdir dist
           if [[ "$MODE" == native ]]; then
-            bash scripts/fetch-abi-sdk.sh \
-              --target "$TARGET" \
-              --out sdk \
-              --xtask "$xtask" \
-              --allow-build-fallback
-            bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz
-            python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
-            cp sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
-            cp sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz dist/
+            bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" --target "$TARGET" --out sdk
+            python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
+            cp sdk/hya-abi-v3-sdk-*.tar.gz dist/
           else
             python3 scripts/package.py "$xtask" portable dist
           fi
@@ -121,23 +114,14 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          HYA_REPO: ${{ needs.pin.outputs.hya_repo }}
+          HYA_REF: ${{ needs.pin.outputs.hya_ref }}
           ABI_SEMVER: ${{ needs.pin.outputs.abi_semver }}
-          ABI_CONTRACT_DIGEST: ${{ needs.pin.outputs.abi_contract_digest }}
-          ABI_RELEASE_TAG: ${{ needs.pin.outputs.abi_release_tag }}
+          SDK_VERSION: ${{ needs.pin.outputs.sdk_version }}
         run: |
           notes="$(mktemp)"
-          {
-            printf "Includes 19 Native ABI v3 bundles and 12 portable bundles. Legacy ABI SDK pin \`v%s\` (\`%s\`, contract \`%s\`).\n\n" \
-              "$ABI_SEMVER" "$ABI_RELEASE_TAG" "${ABI_CONTRACT_DIGEST:0:16}"
-            printf "| Target | ABI ID | Rustc |\n| --- | --- | --- |\n"
-            for manifest in dist/abi-manifest-*.json; do
-              python3 - "$manifest" <<'PY'
-          import json, sys
-          m = json.load(open(sys.argv[1]))
-          print(f"| `{m['target']}` | `{m['abi_id']}` | `{m['rustc']}` |")
-          PY
-            done
-          } > "$notes"
+          printf "Includes 19 Native ABI v3 bundles and 12 portable bundles, built against Native ABI \`v%s\` with \`hya-bundle-sdk\` \`%s\` from \`%s@%s\`.\n" \
+            "$ABI_SEMVER" "$SDK_VERSION" "$HYA_REPO" "${HYA_REF:0:12}" > "$notes"
           cd dist
           sha256sum -- * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \

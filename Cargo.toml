@@ -1,10 +1,8 @@
 [workspace]
 resolver = "3"
-exclude = [".abi-sdk-v3/crates/hya-bundle-sdk", ".abi-sdk-v3/crates/hya-native-v3-wire", "vendor/sevenz-rust2-0.20.2", ".abi-sdk/crates/hya-proto", ".abi-sdk/crates/hya-provider", ".abi-sdk/crates/hya-runtime-abi", ".abi-sdk/crates/hya-tool"]
+exclude = [".abi-sdk-v3/crates/hya-bundle-sdk", ".abi-sdk-v3/crates/hya-native-v3-wire"]
 members = [
-    "crates/hya-bundle",
     "crates/hya-bundle-native-v3",
-    "crates/hya-bundle-trust",
     "bundles/builtin/agent-channels/native",
     "bundles/builtin/agent-channels/native/core",
     "bundles/builtin/coding-extras/native",
@@ -40,14 +38,9 @@ rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", default-features = false, features = ["compress"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-hya-bundle-trust = { path = "crates/hya-bundle-trust" }
-ed25519-dalek = "2"
 hya-bundle-native-v3 = { path = "crates/hya-bundle-native-v3" }
 hya-bundle-sdk = { path = ".abi-sdk-v3/crates/hya-bundle-sdk" }
 hya-native-v3-wire = { path = ".abi-sdk-v3/crates/hya-native-v3-wire" }
-hya-proto = { version = "=0.0.0" }
 hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
 hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
 hya-bundle-team-contract = { path = "bundles/shared/team-contract" }

@@ -1,5 +1,5 @@
 //! Model-backed and hook-backed loop verifiers, planners, and `loop.should_stop`
-//! consults built strictly on [`hya_runtime_abi::HostRuntime`].
+//! consults built on the host's ABI v3 reverse RPCs.
 
 use std::sync::Arc;
 

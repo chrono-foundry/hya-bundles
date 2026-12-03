@@ -14,42 +14,12 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
-def verify_abi_pin(snapshot):
-    pin_path = Path("abi-pin.json")
-    if not pin_path.is_file() or os.environ.get("HYA_ABI_SKIP_PIN_CHECK") == "1":
-        return
-    pin = json.loads(pin_path.read_text())
-    if snapshot.get("abi_semver") != pin["abi_semver"]:
-        raise ValueError(
-            f"SDK abi_semver {snapshot.get('abi_semver')!r} != pinned {pin['abi_semver']!r}"
-        )
-    if snapshot.get("abi_contract_digest") != pin["abi_contract_digest"]:
-        raise ValueError(
-            f"SDK abi_contract_digest {snapshot.get('abi_contract_digest')!r} "
-            f"!= pinned {pin['abi_contract_digest']!r}"
-        )
-
-
-def verify_v2_digest(lib, snapshot, bundle_id):
-    symbol = lib.hya_native_abi_v2
-    # The ABI export fills caller-owned storage with the 32 byte digest.
-    digest = (ctypes.c_ubyte * 32)()
-    symbol.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
-    symbol.restype = None
-    symbol(digest)
-    if bytes(digest).hex() != snapshot["abi_digest"]:
-        raise ValueError(f"{bundle_id}: ABI digest differs from the SDK")
-
-
 def main():
     xtask, mode, dist, *sdk_args = sys.argv[1:]
     dist = Path(dist)
     dist.mkdir(exist_ok=True)
     native = mode == "native"
-    snapshot = json.loads(Path(sdk_args[0]).read_text()) if native else None
-    if native:
-        verify_abi_pin(snapshot)
-    target = snapshot["target"] if snapshot else "any"
+    target = json.loads(Path(sdk_args[0]).read_text())["target"] if native else "any"
     libraries = {}
     if native:
         command = ["cargo", "build", "--release", "--lib", "--message-format=json-render-diagnostics"]
@@ -77,21 +47,16 @@ def main():
         artifact = dist / filename
         if native:
             library = libraries[(manifest.parent / runtime["crate_dir"] / "Cargo.toml").resolve()]
-            lib = ctypes.CDLL(str(library))
-            abi = runtime["abi_version"]
-            if abi == 2:
-                verify_v2_digest(lib, snapshot, bundle_id)
-            elif abi == 3:
-                getattr(lib, "hya_v3_entry")
-            else:
-                raise ValueError(f"{bundle_id}: unsupported native ABI {abi}")
+            if runtime["abi_version"] != 3:
+                raise ValueError(f"{bundle_id}: official native bundles must use ABI v3")
+            ctypes.CDLL(str(library)).hya_v3_entry
             run(xtask, "package-native-tool-library", manifest.parent, library, artifact)
         else:
             if hya := os.environ.get("HYA_BIN"):
                 run(hya, "bundle", "pack", manifest.parent, artifact)
             else:
                 run(xtask, "package-bundle", manifest.parent, artifact)
-        if native and abi == 3 and (hya := os.environ.get("HYA_BIN")):
+        if native and (hya := os.environ.get("HYA_BIN")):
             run(hya, "bundle", "verify", artifact)
         if not native and "abi_version" in runtime:
             raise ValueError(f"{bundle_id}: portable bundles cannot declare a native ABI")
@@ -103,11 +68,10 @@ def main():
             subdir=str(manifest.parent), crate_dir=runtime.get("crate_dir"), filename=filename,
         )
         if native:
-            record["abi_version"] = abi
-            if abi == 3:
-                record.update({key: runtime[key] for key in
-                               ("encoding", "required_interfaces", "optional_interfaces")
-                               if key in runtime})
+            record["abi_version"] = 3
+            record.update({key: runtime[key] for key in
+                           ("encoding", "required_interfaces", "optional_interfaces")
+                           if key in runtime})
         records.append(record)
     expected = 19 if native else 12
     if len(records) != expected:

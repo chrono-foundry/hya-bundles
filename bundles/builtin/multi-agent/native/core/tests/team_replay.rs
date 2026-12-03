@@ -23,8 +23,8 @@ async fn recorded_team_states_match_v2_bytes_and_reclaim_handles() {
     use hya_bundle_sdk::test_host::TestHost;
     use hya_bundle_sdk::wire::bundle as b;
 
-    const FIXTURE: &str = include_str!("../../tests/it/fixtures/core_team_log.json");
-    const EXPECTED: &[u8] = include_bytes!("../../tests/it/fixtures/team_state_v2.json");
+    const FIXTURE: &str = include_str!("fixtures/core_team_log.json");
+    const EXPECTED: &[u8] = include_bytes!("fixtures/team_state_v2.json");
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     let host = TestHost::new(BUNDLE_ID);
     let context = host.context();
