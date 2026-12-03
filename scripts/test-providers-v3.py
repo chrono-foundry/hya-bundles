@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise packaged provider codecs through the real Hya host and local HTTP."""
 import argparse
+from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,8 +12,9 @@ import selectors
 import ssl
 import subprocess
 import tempfile
+import time
 from threading import Thread
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 PROVIDERS = {
@@ -20,7 +22,17 @@ PROVIDERS = {
     "google": ("google", "gemini-3-pro"),
     "openai": ("openai-response", "gpt-5.4"),
     "grok": ("grok-build", "grok-4.5"),
+    "chatgpt": ("openai-chatgpt", "gpt-6.2-sol"),
 }
+
+
+CHATGPT_SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+CHATGPT_CLIENT = "oaiapp_test"
+CHATGPT_ORIGIN = "https://auth.openai.com"
+
+
+def b64url(data):
+    return urlsafe_b64encode(data).rstrip(b"=")
 
 
 def api(base, path, body):
@@ -30,6 +42,8 @@ def api(base, path, body):
 
 
 def frames(name, call):
+    if name == "chatgpt":
+        call = False
     if name == "anthropic":
         yield {"type": "message_start", "message": {"usage": {"input_tokens": 45}}}
         if call:
@@ -92,6 +106,10 @@ def upstream():
                     assert self.headers["x-grok-client-identifier"] == "grok-cli", dict(self.headers)
                     if not self.path.endswith("/responses/compact"):
                         assert "reasoning.encrypted_content" in body["include"]
+                if name == "chatgpt":
+                    assert self.path == "/chatgpt/v1/responses", self.path
+                    assert body["stream"] is True and body["store"] is False, body
+                    assert all(item.get("role") != "system" for item in body["input"]), body
                 calls = self.server.requests.setdefault(name, [])
                 calls.append(body)
                 if self.path.endswith("/responses/compact"):
@@ -205,6 +223,25 @@ def oauth_proxy(root):
             if path == "/oauth2/device/code":
                 assert "grok-cli%3Aaccess" in body
                 payload = {"device_code": "grok-code", "user_code": "CODE", "interval": 1}
+            elif path == "/api/accounts/oauth/token":
+                form = parse_qs(body)
+                assert form["grant_type"] == ["authorization_code"], form
+                assert form["client_id"] == [CHATGPT_CLIENT], form
+                assert form["resource"] == ["https://api.openai.com/v1"], form
+                assert form["redirect_uri"] == ["http://127.0.0.1:1455/auth/callback"], form
+                assert len(form["code_verifier"][0]) >= 43, form
+                nonce = form["code"][0]
+                header = {"alg": "none"}
+                claims = {
+                    "iss": CHATGPT_ORIGIN, "aud": CHATGPT_CLIENT, "sub": "fixture-account",
+                    "nonce": nonce, "iat": int(time.time()), "exp": int(time.time()) + 3600,
+                }
+                id_token = b".".join(b64url(json.dumps(item).encode()) for item in (header, claims))
+                payload = {
+                    "access_token": "fixture-key", "refresh_token": "fixture-refresh",
+                    "id_token": id_token.decode() + ".",
+                    "scope": CHATGPT_SCOPE, "expires_in": 3600,
+                }
             else:
                 form = parse_qs(body)
                 assert path == "/oauth2/token" and form["device_code"] == ["grok-code"], form
@@ -240,6 +277,7 @@ def verify_oauth(hya, env, project, root, endpoint):
         child_env.update(proxy_env)
         for name, kind in [
             ("grok", "grok-build"),
+            ("chatgpt", "chatgpt-plan"),
         ]:
             args = [hya, "--bundles", "full", "auth", "login", name,
                     "--oauth", kind, "--no-browser", "--base-url",
@@ -247,6 +285,23 @@ def verify_oauth(hya, env, project, root, endpoint):
             with subprocess.Popen(args, env=child_env, cwd=project, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as proc:
                 try:
+                    if name == "chatgpt":
+                        with selectors.DefaultSelector() as selector:
+                            selector.register(proc.stderr, selectors.EVENT_READ)
+                            assert selector.select(20), "ChatGPT loopback prompt timed out"
+                            line = proc.stderr.readline().decode()
+                        match = re.search(r"https://auth\.openai\.com/api/accounts/authorize\?\S+", line)
+                        assert match, line
+                        params = parse_qs(urlparse(match.group()).query)
+                        assert params["client_id"] == ["dynamic_agent_client"], params
+                        assert params["redirect_uri"] == ["http://127.0.0.1:1455/auth/callback"], params
+                        # The fake authorization code carries the nonce to the fixture token endpoint.
+                        query = urlencode({
+                            "state": params["state"][0], "code": params["nonce"][0],
+                            "client_id": CHATGPT_CLIENT, "scope": CHATGPT_SCOPE,
+                        })
+                        with urlopen(f"{params['redirect_uri'][0]}?{query}", timeout=5):
+                            pass
                     out, err = proc.communicate(timeout=30)
                     assert proc.returncode == 0, (name, out.decode(), err.decode())
                 finally:
@@ -255,6 +310,7 @@ def verify_oauth(hya, env, project, root, endpoint):
                         proc.wait(timeout=5)
             print(f"PASS {name}: OAuth credentials issued and saved by the real host", flush=True)
         assert oauth_requests.count("/oauth2/token") == 1, oauth_requests
+        assert oauth_requests.count("/api/accounts/oauth/token") == 1, oauth_requests
 
 
 def main():
@@ -286,6 +342,9 @@ def main():
             path = archives / f"hya--provider-{name}-{target}.hyabundle"
             subprocess.run([hya, "bundle", "install", "-y", path], cwd=project, env=env,
                            check=True, capture_output=True, timeout=40)
+        chatgpt_archive = archives / f"hya--openai-oauth-{target}.hyabundle"
+        subprocess.run([hya, "bundle", "install", "-y", chatgpt_archive], cwd=project, env=env,
+                       check=True, capture_output=True, timeout=40)
         if args.compaction_archive:
             subprocess.run([hya, "bundle", "install", "-y", args.compaction_archive.resolve()],
                            cwd=project, env=env, check=True, capture_output=True, timeout=40)
@@ -318,6 +377,13 @@ def main():
                     })
                     session = created["session"]["id"]
                     route = f"/v2/sessions/{session}/turns"
+                    if name == "chatgpt":
+                        turn = api(base, route, {"prompt": {"text": "Complete one streamed turn."}})["turn"]
+                        result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
+                        assert result["state"] == "TURN_STATE_FINISHED", result
+                        assert len(requests.get(name, [])) == 1, requests
+                        print("PASS chatgpt: authenticated chunked SSE completion", flush=True)
+                        continue
                     for prompt in ("Read proof.txt before answering.", "Continue with a second turn."):
                         turn = api(base, route, {"prompt": {"text": prompt}})["turn"]
                         result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})

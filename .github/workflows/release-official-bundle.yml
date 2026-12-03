@@ -120,7 +120,7 @@ jobs:
           SDK_VERSION: ${{ needs.pin.outputs.sdk_version }}
         run: |
           notes="$(mktemp)"
-          printf "Includes 19 Native ABI v3 bundles and 12 portable bundles, built against Native ABI \`v%s\` with \`hya-bundle-sdk\` \`%s\` from \`%s@%s\`.\n" \
+          printf "Includes 20 Native ABI v3 bundles and 12 portable bundles, built against Native ABI \`v%s\` with \`hya-bundle-sdk\` \`%s\` from \`%s@%s\`.\n" \
             "$ABI_SEMVER" "$SDK_VERSION" "$HYA_REPO" "${HYA_REF:0:12}" > "$notes"
           cd dist
           sha256sum -- * > SHA256SUMS
