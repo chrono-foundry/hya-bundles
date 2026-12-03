@@ -1,6 +1,4 @@
-/.abi-sdk/
 /.abi-sdk-v3/
-/.cargo/config.toml
 /Cargo.lock
 /dist/
 /sdk/

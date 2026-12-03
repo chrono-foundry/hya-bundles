@@ -11,7 +11,7 @@ use hya_bundle_sdk::SessionId;
 use crate::claims::MULTI_AGENT_BUNDLE_ID;
 use crate::model::{ArchivedEntry, MemberProjection, RosterEntry, TeamState, scope};
 
-/// Canonical service id registered with ABI v2.
+/// Canonical service id exported to the host.
 pub const MULTI_AGENT_SERVICE_ID: &str = "multi-agent";
 
 const MAX_LINEAGE_DEPTH: usize = 64;

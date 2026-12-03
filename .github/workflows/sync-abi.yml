@@ -1,11 +1,9 @@
 name: Sync Native ABI pin
 on:
-  repository_dispatch:
-    types: [hya-abi-changed]
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: "Tag on chrono-foundry/hya carrying the new ABI (e.g. abi-v2.0.0 or v0.53.0)"
+      hya_ref:
+        description: "chrono-foundry/hya tag, branch, or commit carrying the new Native ABI v3 (e.g. v0.57.0)"
         required: true
 permissions:
   contents: write
@@ -15,60 +13,49 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Update abi-pin.json from published hya ABI lock
+      - id: repo
+        run: python3 -c 'import json; print("hya_repo=" + json.load(open("abi-pin.json"))["hya_repo"])' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.repo.outputs.hya_repo }}
+          ref: ${{ inputs.hya_ref }}
+          path: hya-host
+          persist-credentials: false
+      - name: Update abi-pin.json from the host revision
         id: sync
         env:
-          GH_TOKEN: ${{ github.token }}
-          DISPATCH_TAG: ${{ github.event.client_payload.release_tag || inputs.release_tag }}
-          DISPATCH_SEMVER: ${{ github.event.client_payload.abi_semver || '' }}
-          DISPATCH_CONTRACT: ${{ github.event.client_payload.abi_contract_digest || '' }}
+          HYA_REF_NAME: ${{ inputs.hya_ref }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="$DISPATCH_TAG"
-          test -n "$tag"
-          hya_repo=$(python3 -c 'import json; print(json.load(open("abi-pin.json"))["hya_repo"])')
-          lock_tmp=$(mktemp)
-          trap 'rm -f "$lock_tmp"' EXIT
-          curl -fsSL "https://raw.githubusercontent.com/${hya_repo}/${tag}/abi-contract.lock" -o "$lock_tmp"
-          python3 - abi-pin.json "$lock_tmp" "$tag" "$DISPATCH_SEMVER" "$DISPATCH_CONTRACT" <<'PY' > "$GITHUB_OUTPUT"
-          import json, pathlib, sys
-          pin_path, lock_path, tag, dispatch_semver, dispatch_contract = sys.argv[1:6]
+          sha=$(git -C hya-host rev-parse HEAD)
+          python3 - abi-pin.json hya-host "$sha" "$HYA_REF_NAME" <<'PY' > "$GITHUB_OUTPUT"
+          import json, pathlib, re, sys
+          pin_path, host, sha, ref_name = sys.argv[1:5]
+          host = pathlib.Path(host)
+
+          def field(path, key):
+              return re.search(rf'^{key} = "([^"]+)"$', (host / path).read_text(), re.M)[1]
+
+          abi_semver = field("versions.toml", "abi_version")
+          if abi_semver.split(".", 1)[0] != "3":
+              raise SystemExit(f"{ref_name} carries Native ABI {abi_semver}; official bundles are ABI v3 only")
+          toolchain = field("rust-toolchain.toml", "channel")
           pin = json.loads(pathlib.Path(pin_path).read_text())
-          lock = json.loads(pathlib.Path(lock_path).read_text())
-          abi_semver = lock["abi_semver"]
-          contract = lock["abi_contract_digest"]
-          toolchain = lock["rust_toolchain"]
-          if dispatch_semver and dispatch_semver != abi_semver:
-              raise SystemExit(f"payload abi_semver {dispatch_semver} != lock {abi_semver}")
-          if dispatch_contract and dispatch_contract != contract:
-              raise SystemExit(f"payload abi_contract_digest {dispatch_contract} != lock {contract}")
-
-          updated = dict(pin)
-          updated["abi_release_tag"] = tag
-          updated["abi_semver"] = abi_semver
-          updated["abi_contract_digest"] = contract
-          if abi_semver.split(".", 1)[0] != "2":
-              raise SystemExit("abi-contract.lock must describe the lockstep ABI v2 SDK")
-          updated["rust_toolchain"] = toolchain
-
+          updated = dict(pin, hya_ref=sha, abi_semver=abi_semver,
+                         sdk_version=field("crates/hya-bundle-sdk/Cargo.toml", "version"),
+                         rust_toolchain=toolchain)
           changed = updated != pin
           if changed:
               pathlib.Path(pin_path).write_text(json.dumps(updated, indent=2) + "\n")
               tc_path = pathlib.Path("rust-toolchain.toml")
-              if tc_path.is_file():
-                  lines = []
-                  for line in tc_path.read_text().splitlines():
-                      if line.strip().startswith("channel"):
-                          lines.append(f'channel = "{toolchain}"')
-                      else:
-                          lines.append(line)
-                  tc_path.write_text("\n".join(lines) + "\n")
+              tc_path.write_text(re.sub(r'^channel = ".*"$', f'channel = "{toolchain}"',
+                                        tc_path.read_text(), flags=re.M))
           print(f"changed={'true' if changed else 'false'}")
           print(f"abi_semver={abi_semver}")
-          print(f"abi_contract_digest={contract}")
-          print(f"release_tag={tag}")
-          print(f"branch=abi/sync-v{abi_semver}")
+          print(f"sdk_version={updated['sdk_version']}")
+          print(f"hya_ref={sha}")
+          print(f"branch=abi/sync-{re.sub(r'[^A-Za-z0-9._-]', '-', ref_name)}")
           PY
       - name: Open or update ABI sync pull request
         if: steps.sync.outputs.changed == 'true'
@@ -76,8 +63,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.sync.outputs.branch }}
           ABI_SEMVER: ${{ steps.sync.outputs.abi_semver }}
-          CONTRACT: ${{ steps.sync.outputs.abi_contract_digest }}
-          RELEASE_TAG: ${{ steps.sync.outputs.release_tag }}
+          SDK_VERSION: ${{ steps.sync.outputs.sdk_version }}
+          HYA_REF: ${{ steps.sync.outputs.hya_ref }}
+          HYA_REF_NAME: ${{ inputs.hya_ref }}
         shell: bash
         run: |
           set -euo pipefail
@@ -85,10 +73,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
           git add abi-pin.json rust-toolchain.toml
-          git commit -m "chore(abi): sync Native ABI pin to v${ABI_SEMVER} (${RELEASE_TAG})"
+          title="chore(abi): sync Native ABI pin to v${ABI_SEMVER} (${HYA_REF_NAME})"
+          git commit -m "$title"
           git push --force-with-lease origin "$BRANCH"
-          title="chore(abi): sync Native ABI pin to v${ABI_SEMVER} (${RELEASE_TAG})"
-          body="Updates \`abi-pin.json\` for Native Runtime ABI \`v${ABI_SEMVER}\` published at \`chrono-foundry/hya@${RELEASE_TAG}\` (contract \`${CONTRACT}\`). Once CI passes, merge and tag a new \`v*\` release to publish signed bundles for this ABI."
+          body="Pins \`chrono-foundry/hya@${HYA_REF}\` (\`${HYA_REF_NAME}\`): Native ABI \`v${ABI_SEMVER}\`, \`hya-bundle-sdk\` \`${SDK_VERSION}\`. Once CI passes, merge and tag a new \`v*\` release to publish signed bundles for this ABI."
           if gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
             gh pr edit "$BRANCH" --title "$title" --body "$body"
           else

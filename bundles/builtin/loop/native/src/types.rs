@@ -16,10 +16,10 @@ use crate::predicate::LoopPredicate;
 /// Canonical bundle identity of the built-in loop bundle.
 pub const LOOP_BUNDLE_ID: &str = "hya/loop";
 
-/// Stable driver identifier registered on [`hya_runtime_abi::NativeRegistrations::loop_drivers`].
+/// Stable name of the exported `hya.native.v3.bundle.Driver`.
 pub const LOOP_DRIVER_ID: &str = "loop";
 
-/// Stable service identifier registered on [`hya_runtime_abi::NativeRegistrations::services`].
+/// Stable name of the exported `hya.native.v3.bundle.Service`.
 pub const LOOP_SERVICE_ID: &str = "loop";
 
 /// Hook points `hya/loop` declares, as local names; other bundles implement

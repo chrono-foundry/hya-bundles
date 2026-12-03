@@ -1,7 +1,5 @@
 [package]
 name = "hya-multi-agent"
-# Multi-bundle lifecycle tests run against the packaged host in scripts/test-native-v3.py.
-autotests = false
 version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true

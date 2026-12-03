@@ -1,4 +1,4 @@
-//! Recorded provider inputs used by the ABI v2 capture and ABI v3 replay.
+//! Recorded provider inputs replayed against the golden outputs.
 use hya_bundle_sdk::{
     AgentName, Message, MessageId, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState,
     ToolSchema,
