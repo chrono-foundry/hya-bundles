@@ -15,12 +15,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$host" && -n "$xtask" && -n "$target" && -n "$out" ]] || { echo "$usage" >&2; exit 2; }
+mkdir -p "$out"
 host=$(realpath "$host")
 xtask=$(realpath "$xtask")
-out=$(realpath -m "$out")
+out=$(realpath "$out")
 cd "$(dirname "$0")/.."
 
-mkdir -p "$out"
 "$xtask" package-abi-v3-sdk --out "$out"
 archives=("$out"/hya-abi-v3-sdk-*-"$target".tar.gz)
 [[ "${#archives[@]}" == 1 && -f "${archives[0]}" ]] || {
