@@ -614,6 +614,7 @@ fn open_turn_events(session: SessionId, projection: &Projection, reason: &str) -
                     call: *call,
                     message_text: reason.to_owned(),
                     value: Some(json!({ "code": "STALE_ACTOR_CLAIM" })),
+                    authorization: None,
                 });
             }
         }
