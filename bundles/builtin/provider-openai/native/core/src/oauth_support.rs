@@ -220,6 +220,7 @@ pub async fn save(
                 id_token: response.tokens.get("id_token").copied(),
                 expires_at_millis: Some(expires_at_millis),
                 account_id,
+                client_id: None,
             }),
         )
         .await?;

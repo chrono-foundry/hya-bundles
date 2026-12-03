@@ -69,6 +69,7 @@ impl Auth for CodexAuthFlow {
             supports_loopback: true,
             protocol_handle: 2,
             http_origins: vec![ISSUER.into()],
+            ..Default::default()
         })
     }
 
@@ -418,6 +419,7 @@ mod flow_tests {
                 Packet::new(p::AdvanceRequest {
                     flow: reply.flow,
                     redirect_token: Some(28),
+                    ..Default::default()
                 }),
             )
             .await
@@ -447,6 +449,7 @@ mod flow_tests {
                 Packet::new(p::AdvanceRequest {
                     flow,
                     redirect_token: Some(28),
+                    ..Default::default()
                 }),
             )
             .await
