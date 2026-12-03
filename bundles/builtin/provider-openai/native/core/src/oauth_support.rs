@@ -1,4 +1,4 @@
-//! OAuth helpers shared by the Codex and Grok login flows.
+//! Shared helpers for provider OAuth flows.
 
 const MAX_OAUTH_ERROR_CODE_CHARS: usize = 64;
 const MAX_OAUTH_ERROR_DETAIL_CHARS: usize = 160;
