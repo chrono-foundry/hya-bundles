@@ -1,20 +1,13 @@
-//! `hya/provider-openai`: the OpenAI Responses (`kind: openai-response`) and
-//! ChatGPT Codex subscription (`kind: openai-codex`) provider kinds, with the
-//! Codex OAuth login (`--type openai-codex`).
+//! `hya/provider-openai` exports the OpenAI Responses provider (`kind: openai-response`).
 
 use std::sync::Arc;
 
 use hya_provider_openai_core::codec::{
     Protocol,
-    abi::{ProviderBundle, Providers},
+    abi::{NoAuth, ProviderBundle, Providers},
 };
 
-mod oauth;
-mod protocol;
-
 pub use hya_provider_openai_core::OpenAiResponsesProtocol;
-pub use oauth::CodexAuthFlow;
-pub use protocol::OpenAiCodexProtocol;
 
 /// The provider kinds exported by this bundle.
 pub struct BundleProviders;
@@ -22,17 +15,14 @@ pub struct BundleProviders;
 pub type Bundle = ProviderBundle<BundleProviders>;
 
 impl Providers for BundleProviders {
-    type Auth = CodexAuthFlow;
+    type Auth = NoAuth;
 
     fn protocols(_: &str) -> Vec<Arc<dyn Protocol>> {
-        vec![
-            Arc::new(OpenAiResponsesProtocol),
-            Arc::new(OpenAiCodexProtocol),
-        ]
+        vec![Arc::new(OpenAiResponsesProtocol)]
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Bundle, id = "hya/provider-openai", version = "0.2.0");
+hya_bundle_sdk::export_native_bundle_v3!(Bundle, id = "hya/provider-openai", version = "0.3.0");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -46,17 +36,6 @@ async fn golden_openai_response_abi_v2_parity() {
         "openai-response",
         1,
         include_str!("../core/tests/golden/openai-response.json"),
-    )
-    .await;
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn golden_openai_codex_abi_v2_parity() {
-    parity::assert_parity::<Bundle>(
-        "openai-codex",
-        2,
-        include_str!("../core/tests/golden/openai-codex.json"),
     )
     .await;
 }

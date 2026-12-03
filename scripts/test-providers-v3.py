@@ -12,14 +12,13 @@ import ssl
 import subprocess
 import tempfile
 from threading import Thread
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 
 PROVIDERS = {
     "anthropic": ("anthropic", "claude-opus-4-6"),
     "google": ("google", "gemini-3-pro"),
     "openai": ("openai-response", "gpt-5.4"),
-    "codex": ("openai-codex", "gpt-5.3-codex"),
     "grok": ("grok-build", "grok-4.5"),
 }
 
@@ -89,8 +88,6 @@ def upstream():
                 if name == "anthropic":
                     assert self.headers["anthropic-version"] == "2023-06-01"
                     assert "cache_control" in data.decode(), body
-                if name == "codex":
-                    assert self.headers["chatgpt-account-id"] == "fixture-account", dict(self.headers)
                 if name == "grok":
                     assert self.headers["x-grok-client-identifier"] == "grok-cli", dict(self.headers)
                     if not self.path.endswith("/responses/compact"):
@@ -172,11 +169,11 @@ def oauth_proxy(root):
     cert, key, csr = (root / name for name in ("oauth.pem", "oauth.key", "oauth.csr"))
     extensions = root / "oauth.ext"
     extensions.write_text("basicConstraints=CA:FALSE\n"
-                          "subjectAltName=DNS:auth.openai.com,DNS:auth.x.ai\n")
+                          "subjectAltName=DNS:auth.x.ai\n")
     commands = [
         ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=Provider E2E CA", "-keyout", ca_key, "-out", ca],
-        ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=auth.openai.com",
+        ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=auth.x.ai",
          "-keyout", key, "-out", csr],
         ["x509", "-req", "-CA", ca, "-CAkey", ca_key, "-set_serial", "1", "-days", "1",
          "-in", csr, "-extfile", extensions, "-out", cert],
@@ -193,7 +190,7 @@ def oauth_proxy(root):
             pass
 
         def do_CONNECT(self):
-            assert self.path in ("auth.openai.com:443", "auth.x.ai:443"), self.path
+            assert self.path == "auth.x.ai:443", self.path
             self.send_response_only(200)
             self.end_headers()
             self.wfile.flush()
@@ -205,29 +202,13 @@ def oauth_proxy(root):
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
             path = self.path
             status = 200
-            if path.endswith("/deviceauth/usercode"):
-                assert json.loads(body)["client_id"].startswith("app_")
-                payload = {"device_auth_id": "device-id", "user_code": "CODE", "interval": "1"}
-            elif path.endswith("/deviceauth/token"):
-                assert json.loads(body) == {"device_auth_id": "device-id", "user_code": "CODE"}
-                payload = {"authorization_code": "device-code", "code_verifier": "device-verifier"}
-            elif path == "/oauth2/device/code":
+            if path == "/oauth2/device/code":
                 assert "grok-cli%3Aaccess" in body
                 payload = {"device_code": "grok-code", "user_code": "CODE", "interval": 1}
             else:
                 form = parse_qs(body)
-                if path == "/oauth/token":
-                    assert form["grant_type"] == ["authorization_code"], form
-                    if form["code"] == ["device-code"]:
-                        assert form["code_verifier"] == ["device-verifier"]
-                    else:
-                        assert form["code"] == ["loopback-code"] and len(form["code_verifier"][0]) >= 43
-                        assert form["redirect_uri"] == ["http://localhost:1455/auth/callback"]
-                else:
-                    assert path == "/oauth2/token" and form["device_code"] == ["grok-code"], form
+                assert path == "/oauth2/token" and form["device_code"] == ["grok-code"], form
                 payload = {"access_token": "fixture-key", "refresh_token": "fixture-refresh", "expires_in": 3600}
-                if path == "/oauth/token":
-                    payload["account_id"] = "fixture-account"
             data = json.dumps(payload).encode()
             self.server.requests.append(path)
             self.send_response(status)
@@ -257,30 +238,15 @@ def verify_oauth(hya, env, project, root, endpoint):
         child_env = {key: value for key, value in env.items()
                      if key.lower() not in ("https_proxy", "http_proxy", "all_proxy", "no_proxy")}
         child_env.update(proxy_env)
-        for name, kind, loopback in [
-            ("codex-device", "openai-codex", False),
-            ("codex", "openai-codex", True),
-            ("grok", "grok-build", False),
+        for name, kind in [
+            ("grok", "grok-build"),
         ]:
             args = [hya, "--bundles", "full", "auth", "login", name,
                     "--oauth", kind, "--no-browser", "--base-url",
-                    f"{endpoint}/{'codex' if name == 'codex-device' else name}/v1"]
-            if loopback:
-                args.append("--loopback")
+                    f"{endpoint}/{name}/v1"]
             with subprocess.Popen(args, env=child_env, cwd=project, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as proc:
                 try:
-                    if loopback:
-                        with selectors.DefaultSelector() as selector:
-                            selector.register(proc.stderr, selectors.EVENT_READ)
-                            assert selector.select(20), "Codex loopback prompt timed out"
-                            line = proc.stderr.readline().decode()
-                        match = re.search(r"https://auth\.openai\.com/oauth/authorize\?\S+", line)
-                        assert match, line
-                        params = parse_qs(urlparse(match.group()).query)
-                        query = urlencode({"state": params["state"][0], "code": "loopback-code"})
-                        with urlopen(f"http://127.0.0.1:1455/auth/callback?{query}", timeout=5):
-                            pass
                     out, err = proc.communicate(timeout=30)
                     assert proc.returncode == 0, (name, out.decode(), err.decode())
                 finally:
@@ -288,8 +254,7 @@ def verify_oauth(hya, env, project, root, endpoint):
                         proc.kill()
                         proc.wait(timeout=5)
             print(f"PASS {name}: OAuth credentials issued and saved by the real host", flush=True)
-        assert oauth_requests.count("/oauth/token") == 2, oauth_requests
-        assert "/oauth2/token" in oauth_requests, oauth_requests
+        assert oauth_requests.count("/oauth2/token") == 1, oauth_requests
 
 
 def main():
@@ -366,7 +331,7 @@ def main():
                     result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
                     assert result["state"] == "TURN_STATE_FINISHED", result
                     assert len(requests[name]) > previous, requests[name]
-                    if args.compaction_archive and name in ("openai", "codex", "grok"):
+                    if args.compaction_archive and name in ("openai", "grok"):
                         assert compact["strategy"] == "native", compact
                         assert "compact-fixture" in json.dumps(requests[name][-1]), compact
                     else:

@@ -525,7 +525,7 @@ impl Encoder {
         let mut reply = Packet::new(p::EncodedRequest {
             url: codec.endpoint_url(
                 input.base_url.trim_end_matches('/'),
-                &bare_model(&fields.model),
+                bare_model(&fields.model),
             ),
             ..Default::default()
         });
