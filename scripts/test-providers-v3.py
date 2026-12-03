@@ -42,8 +42,6 @@ def api(base, path, body):
 
 
 def frames(name, call):
-    if name == "chatgpt":
-        call = False
     if name == "anthropic":
         yield {"type": "message_start", "message": {"usage": {"input_tokens": 45}}}
         if call:
@@ -73,6 +71,7 @@ def frames(name, call):
             yield {"type": "response.output_item.done", "output_index": 1, "item": {
                 "type": "function_call", "name": "read", "call_id": "tool_1",
                 "arguments": '{"path":"proof.txt"}',
+                **({"namespace": "hya"} if name == "chatgpt" else {}),
             }}
         else:
             yield {"type": "response.output_text.delta", "output_index": 1,
@@ -110,6 +109,9 @@ def upstream():
                     assert self.path == "/chatgpt/v1/responses", self.path
                     assert body["stream"] is True and body["store"] is False, body
                     assert all(item.get("role") != "system" for item in body["input"]), body
+                    assert [tool["type"] for tool in body["tools"]] == ["namespace"], body["tools"]
+                    replayed = [item for item in body["input"] if item.get("type") == "function_call"]
+                    assert all(item.get("namespace") == "hya" for item in replayed), replayed
                 calls = self.server.requests.setdefault(name, [])
                 calls.append(body)
                 if self.path.endswith("/responses/compact"):
@@ -187,7 +189,7 @@ def oauth_proxy(root):
     cert, key, csr = (root / name for name in ("oauth.pem", "oauth.key", "oauth.csr"))
     extensions = root / "oauth.ext"
     extensions.write_text("basicConstraints=CA:FALSE\n"
-                          "subjectAltName=DNS:auth.x.ai\n")
+                          "subjectAltName=DNS:auth.openai.com,DNS:auth.x.ai\n")
     commands = [
         ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=Provider E2E CA", "-keyout", ca_key, "-out", ca],
@@ -208,7 +210,7 @@ def oauth_proxy(root):
             pass
 
         def do_CONNECT(self):
-            assert self.path == "auth.x.ai:443", self.path
+            assert self.path in ("auth.openai.com:443", "auth.x.ai:443"), self.path
             self.send_response_only(200)
             self.end_headers()
             self.wfile.flush()
@@ -378,11 +380,12 @@ def main():
                     session = created["session"]["id"]
                     route = f"/v2/sessions/{session}/turns"
                     if name == "chatgpt":
-                        turn = api(base, route, {"prompt": {"text": "Complete one streamed turn."}})["turn"]
+                        turn = api(base, route, {"prompt": {"text": "Read proof.txt before answering."}})["turn"]
                         result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
                         assert result["state"] == "TURN_STATE_FINISHED", result
-                        assert len(requests.get(name, [])) == 1, requests
-                        print("PASS chatgpt: authenticated chunked SSE completion", flush=True)
+                        assert len(requests.get(name, [])) == 2, requests
+                        assert "proof of local tool execution" in json.dumps(requests[name][1]), requests[name][1]
+                        print("PASS chatgpt: namespaced tool call round trip over chunked SSE", flush=True)
                         continue
                     for prompt in ("Read proof.txt before answering.", "Continue with a second turn."):
                         turn = api(base, route, {"prompt": {"text": prompt}})["turn"]
