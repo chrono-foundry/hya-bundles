@@ -57,7 +57,7 @@ impl Auth for GrokAuthFlow {
                     &[],
                 )
                 .await?;
-                Ok((None, save(context, flow, response, Some(token)).await?))
+                Ok((None, save(context, flow, response, Some(token), None).await?))
             }
             OAuthOperation::OauthOperationLogin if !input.loopback => {
                 let response = post(
@@ -131,7 +131,7 @@ impl Auth for GrokAuthFlow {
             Some("authorization_pending") => {}
             Some("slow_down") => self.interval = self.interval.saturating_add(5).min(30),
             _ if response.tokens.contains_key("access_token") => {
-                return save(context, input.flow, response, None).await;
+                return save(context, input.flow, response, None, None).await;
             }
             _ if !(200..300).contains(&response.status) => return Err(response.error()),
             _ => {}
