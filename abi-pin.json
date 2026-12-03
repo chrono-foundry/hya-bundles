@@ -4,7 +4,7 @@
   "abi_release_tag": "abi-v2.1.0",
   "abi_semver": "2.1.0",
   "abi_contract_digest": "e1b77b5879e4533a6afd9de7fa69b1f7f8750a91479d664f96bf63046b14c2fa",
-  "hya_ref": "40e05e3f0453099965aa4f7af3a194691d859c33",
+  "hya_ref": "7110f2833d415003f5aee71de15d76239acbbee1",
   "rust_toolchain": "1.100.1",
   "v3_sdk_version": "0.1.0"
 }
