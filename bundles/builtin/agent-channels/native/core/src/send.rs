@@ -4,21 +4,12 @@
 //! revived through `hya/multi-agent`, which commits the mail with the
 //! revival.
 
-use std::sync::Arc;
-
 use crate::mail::{ChannelKind, MailEndpoint, MailKind, mint_channel_id};
 use crate::model::{
     BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, TeamProjection, scope, team_projection,
 };
 use crate::team_reducer::ChannelsTeamReducer;
-use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::{AgentName, EventSeq, SessionId};
-use hya_runtime_abi::{
-    AppendBatch, ExtensionEventContext, HostError, HostRuntime, NativeApiEndpoint,
-    NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest, ProjectionReducer as _,
-    SESSION_FENCE_CLAIMS,
-};
+use hya_bundle_sdk::{AgentName, CallContext, CallError, EventSeq, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -115,7 +106,9 @@ fn apply_created(team: &mut TeamProjection, events: &[ExtensionEvent]) {
             ..
         } = event
         {
-            let state = team.channels.entry(channel.clone()).or_default();
+            let state = std::sync::Arc::make_mut(&mut team.channels)
+                .entry(channel.clone())
+                .or_default();
             state.kind = *kind;
             if unit.is_some() {
                 state.unit.clone_from(unit);
@@ -135,13 +128,13 @@ const MAX_CONFLICTS: u32 = 16;
 /// decides again, up to [`MAX_CONFLICTS`] times.
 ///
 /// # Errors
-/// Authorization refusals ([`HostError::InvalidInput`]), a refused revival,
+/// Authorization refusals ([`CallError`]), a refused revival,
 /// or store failures.
 pub async fn send(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     from_session: SessionId,
     request: SendRequest,
-) -> Result<Value, HostError> {
+) -> Result<Value, CallError> {
     let root = AgentChannelsService::team_root(host, from_session).await?;
     if request.harness {
         return notice(host, root, &request.to, request.body).await;
@@ -155,7 +148,12 @@ pub async fn send(
             Ok(Attempt::Refused(error)) => return Err(error),
             // The team's own writes (registrations, activity) move the root
             // log while members start; decide again on the new log.
-            Err(HostError::Conflict(_)) if conflicts < MAX_CONFLICTS => conflicts += 1,
+            Err(err)
+                if err.code == hya_bundle_sdk::status::STATUS_ABORTED
+                    && conflicts < MAX_CONFLICTS =>
+            {
+                conflicts += 1
+            }
             Err(error) => return Err(error),
         }
     }
@@ -166,17 +164,17 @@ enum Attempt {
     /// The peer was live again before its revival; decide again on the new log.
     Revived,
     /// `hya/multi-agent` refused the revival; not a moved log to retry.
-    Refused(HostError),
+    Refused(CallError),
 }
 
 async fn attempt(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     root: SessionId,
     from_session: SessionId,
     request: &SendRequest,
     revived: bool,
-) -> Result<Attempt, HostError> {
-    let projection = host.session_store().read_projection(root).await?;
+) -> Result<Attempt, CallError> {
+    let projection = crate::rpc::read_team(host, root).await?;
     let seq = EventSeq(projection.last_seq);
     let mut team = team_projection(&projection)?;
     // The commit would copy a projection still held here.
@@ -190,7 +188,7 @@ async fn attempt(
     } else if from_session == root {
         crate::MAIN_HANDLE.to_owned()
     } else {
-        return Err(HostError::InvalidInput(
+        return Err(hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
             "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
                 .to_string(),
         ));
@@ -210,21 +208,20 @@ async fn attempt(
             );
         }
         Decision::Revive { target, .. } => {
-            return Err(HostError::Internal(format!(
-                "`{target}` is still archived after its revival"
-            )));
+            return Err(hya_bundle_native_v3::error(
+                hya_bundle_sdk::status::STATUS_INTERNAL,
+                format!("`{target}` is still archived after its revival"),
+            ));
         }
     };
-    host.session_store()
-        .append_batch(AppendBatch {
-            expect: vec![(root, seq)],
-            events: events
-                .into_iter()
-                .map(|event| (root, event.into_event()))
-                .collect(),
-            ..AppendBatch::default()
-        })
-        .await?;
+    crate::rpc::append_batch(
+        host,
+        root,
+        Some(seq),
+        None,
+        events.into_iter().map(ExtensionEvent::into_event),
+    )
+    .await?;
     Ok(Attempt::Sent(reply))
 }
 
@@ -244,14 +241,14 @@ enum Decision {
 /// into `team` so a later decision on the same state sees them. Sessions in
 /// `fenced` take their fences in the caller's batch.
 async fn decide(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     root: SessionId,
     from_session: SessionId,
     from: &str,
     team: &mut TeamProjection,
     request: &SendRequest,
     fenced: &[SessionId],
-) -> Result<Decision, HostError> {
+) -> Result<Decision, CallError> {
     let mut events = Vec::new();
     let channel = match MailEndpoint::parse(&request.to) {
         MailEndpoint::Channel(channel) => channel.trim().to_owned(),
@@ -282,13 +279,16 @@ async fn decide(
         && peer
             .strip_prefix(from)
             .is_some_and(|rest| rest.starts_with(scope::PATH_SEPARATOR))
-        && team_contract::stopped_by_user(host, root, peer)?
+        && team_contract::stopped_by_user(host, root, peer).await?
     {
-        return Err(HostError::InvalidInput(format!(
-            "the user stopped `{peer}`; it stays stopped until the user prompts or steers it. Do not try to restart it: tell the user what you need from it instead"
-        )));
+        return Err(hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            format!(
+                "the user stopped `{peer}`; it stays stopped until the user prompts or steers it. Do not try to restart it: tell the user what you need from it instead"
+            ),
+        ));
     }
-    let policy = team_contract::policy(host, from_session)?;
+    let policy = team_contract::policy(host, from_session).await?;
     let (kind, recipients) = match authorize_channel_mail(
         host,
         root,
@@ -349,7 +349,7 @@ pub struct PendingMember {
 
 impl PendingMember {
     /// The `agent_registered` its batch commits on `root`'s log.
-    fn registration(&self, root: SessionId) -> hya_proto::Event {
+    fn registration(&self, root: SessionId) -> ExtensionEvent {
         ExtensionEvent::AgentRegistered {
             session: root,
             agent_session: self.session,
@@ -358,7 +358,6 @@ impl PendingMember {
             agent_type: self.agent_type.clone(),
             mode: self.mode,
         }
-        .into_event()
     }
 }
 
@@ -371,42 +370,39 @@ impl PendingMember {
 /// # Errors
 /// As [`send`]; a mail to an archived member is refused (no revival).
 pub async fn prepare(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     from_session: SessionId,
     request: PrepareRequest,
-) -> Result<Value, HostError> {
+) -> Result<Value, CallError> {
     let root = AgentChannelsService::team_root(host, from_session).await?;
-    let projection = host.session_store().read_projection(root).await?;
+    let projection = crate::rpc::read_team(host, root).await?;
     // Decide on the state the caller's registrations fold to: a revived
     // member is back on the roster and in its unit group.
     let mut team = if request.pending.is_empty() {
         team_projection(&projection)?
     } else {
-        let mut state = projection.extensions.get(BUNDLE_CHANNELS).cloned();
-        let state = state.get_or_insert_with(|| ChannelsTeamReducer.initial_state());
+        let mut overlay = projection
+            .extensions
+            .get(BUNDLE_CHANNELS)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| {
+                hya_bundle_native_v3::error(
+                    hya_bundle_sdk::status::STATUS_INTERNAL,
+                    err.to_string(),
+                )
+            })?
+            .unwrap_or_default();
         for member in &request.pending {
-            let hya_proto::Event::Extension {
-                session,
-                bundle,
-                kind,
-                payload,
-            } = member.registration(root)
-            else {
-                unreachable!("a registration is an extension event")
-            };
-            ChannelsTeamReducer.apply(
-                state,
-                &ExtensionEventContext {
-                    session,
-                    seq: EventSeq(projection.last_seq),
-                    ts_millis: 0,
-                    bundle,
-                    kind,
-                    payload,
-                },
-            )?;
+            ChannelsTeamReducer::fold(&mut overlay, member.registration(root));
         }
-        TeamProjection::from_state(Some(state))?
+        for (handle, cursor) in overlay.cursors.iter() {
+            if let Some(entry) = std::sync::Arc::make_mut(&mut overlay.roster).get_mut(handle) {
+                entry.resident_cursor = entry.resident_cursor.max(*cursor);
+            }
+        }
+        overlay
     };
     let fenced: Vec<SessionId> = request.pending.iter().map(|entry| entry.session).collect();
     // The lead's own registration may be in the caller's batch: nothing is
@@ -419,8 +415,9 @@ pub async fn prepare(
         Some(entry) => entry.handle.clone(),
         None if from_session == root => scope::ROOT_HANDLE.to_owned(),
         None => {
-            return Err(HostError::InvalidInput(
-                "the sender has no team handle".into(),
+            return Err(hya_bundle_native_v3::error(
+                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                "the sender has no team handle",
             ));
         }
     };
@@ -428,8 +425,9 @@ pub async fn prepare(
     let mut replies = Vec::with_capacity(request.mails.len());
     for mail in &request.mails {
         if mail.harness {
-            return Err(HostError::InvalidInput(
-                "a harness notice cannot be prepared".into(),
+            return Err(hya_bundle_native_v3::error(
+                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                "a harness notice cannot be prepared",
             ));
         }
         match decide(host, root, from_session, &from, &mut team, mail, &fenced).await? {
@@ -453,7 +451,9 @@ pub async fn prepare(
         .into_iter()
         .map(|event| serde_json::to_value(event.into_event()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| HostError::Internal(error.to_string()))?;
+        .map_err(|error| {
+            hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INTERNAL, error.to_string())
+        })?;
     Ok(json!({
         "events": events,
         "expect": [[root, projection.last_seq]],
@@ -463,23 +463,19 @@ pub async fn prepare(
 
 /// A harness notice to the live resident member `handle` of `root`'s team.
 async fn notice(
-    host: &dyn HostRuntime,
+    host: &CallContext<'_>,
     root: SessionId,
     handle: &str,
     body: String,
-) -> Result<Value, HostError> {
-    let team = team_projection(&*host.session_store().read_projection(root).await?)?;
+) -> Result<Value, CallError> {
+    let team = team_projection(&crate::rpc::read_team(host, root).await?)?;
     let reject =
         |reason: String| mail_rejected(scope::HARNESS_HANDLE, &format!("direct:{handle}"), &reason);
     let entry = team
         .roster
         .get(handle)
         .ok_or_else(|| reject(format!("unknown mail target `{handle}`")))?;
-    let claimed = host
-        .bundle_storage()
-        .read_claim(SESSION_FENCE_CLAIMS, &entry.session.to_string())
-        .await?
-        .is_some();
+    let claimed = crate::rpc::read_claim(host, entry.session).await?.is_some();
     if entry.session == root
         || entry.mode != SubagentMode::Resident
         || !entry.accepts_mail()
@@ -504,91 +500,4 @@ async fn notice(
     )
     .await?;
     Ok(json!({ "from": scope::HARNESS_HANDLE, "to": to, "recipients": 1 }))
-}
-
-/// `POST /send` over [`send`].
-pub struct SendApiHandler {
-    service: Arc<AgentChannelsService>,
-    endpoints: Vec<NativeApiEndpoint>,
-}
-
-impl SendApiHandler {
-    /// The handler over `service`'s host.
-    #[must_use]
-    pub fn new(service: Arc<AgentChannelsService>) -> Self {
-        Self {
-            service,
-            endpoints: vec![
-                NativeApiEndpoint {
-                    id: "channels.send".to_owned(),
-                    method: ApiMethod::Post,
-                    scope: ApiScope::Session,
-                    path: "/send".to_owned(),
-                    description: "Send mail as the session (`{to, kind, body, user_steer}`) or a harness notice (`{to, body, harness: true}`).".to_owned(),
-                },
-                NativeApiEndpoint {
-                    id: "channels.send.prepare".to_owned(),
-                    method: ApiMethod::Post,
-                    scope: ApiScope::Session,
-                    path: crate::contract::SEND_PREPARE_PATH.to_owned(),
-                    description: "Decide mail as the session without sending it (`{pending, mails}`); reply `{events, expect}` for the caller's own batch.".to_owned(),
-                },
-            ],
-        }
-    }
-}
-
-fn reply(status: u16, code: &str, message: String) -> NativeBundleApiReply {
-    NativeBundleApiReply {
-        status,
-        body: json!({ "error": { "code": code, "message": message } }),
-    }
-}
-
-#[async_trait]
-impl NativeBundleApiHandler for SendApiHandler {
-    fn id(&self) -> &str {
-        "agent-channels-send"
-    }
-
-    fn endpoints(&self) -> &[NativeApiEndpoint] {
-        &self.endpoints
-    }
-
-    async fn handle(
-        &self,
-        request: NativeBundleApiRequest,
-    ) -> Result<NativeBundleApiReply, HostError> {
-        let Some(session) = request.session else {
-            return Ok(reply(
-                400,
-                "invalid_argument",
-                "a session scope is required".into(),
-            ));
-        };
-        let host = self.service.runtime()?;
-        let result = if request.path == crate::contract::SEND_PREPARE_PATH {
-            match serde_json::from_value::<PrepareRequest>(request.body) {
-                Ok(body) => prepare(host.as_ref(), session, body).await,
-                Err(error) => return Ok(reply(400, "invalid_argument", error.to_string())),
-            }
-        } else {
-            match serde_json::from_value::<SendRequest>(request.body) {
-                Ok(body) => send(host.as_ref(), session, body).await,
-                Err(error) => return Ok(reply(400, "invalid_argument", error.to_string())),
-            }
-        };
-        Ok(match result {
-            Ok(body) => NativeBundleApiReply { status: 200, body },
-            Err(HostError::InvalidInput(message) | HostError::PermissionDenied(message)) => {
-                reply(400, "invalid_argument", message)
-            }
-            Err(HostError::NotFound(message)) => reply(404, "not_found", message),
-            Err(HostError::Conflict(message) | HostError::StaleClaim(message)) => {
-                reply(409, "failed_precondition", message)
-            }
-            Err(HostError::Unavailable(message)) => reply(503, "unavailable", message),
-            Err(error) => reply(500, "internal", error.to_string()),
-        })
-    }
 }

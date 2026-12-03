@@ -1,6 +1,6 @@
 [package]
 name = "hya-session-title"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,9 +12,11 @@ crate-type = ["rlib", "cdylib"]
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
-hya-proto = { workspace = true }
-hya-runtime-abi = { workspace = true }
+futures = { workspace = true }
+hya-bundle-sdk = { workspace = true }
+hya-bundle-native-v3 = { workspace = true }
+hya-native-v3-wire = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

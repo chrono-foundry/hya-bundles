@@ -4,18 +4,21 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../../../provider-openai/native/core/tests/support/fixtures.rs"]
+mod fixtures;
+#[path = "../../../../provider-openai/native/core/tests/support/registration.rs"]
+mod registration;
+
 use std::sync::Arc;
 
-use futures::StreamExt as _;
-use hya_proto::{Event, FinishReason, MessageId, ModelRef, SessionId};
-use hya_provider::{
-    CatalogDiscoveryRequest, HttpProvider, Provider as _, ProviderError, ReasoningEffort,
-    discover_models,
-};
-use hya_provider_grok::GrokBuildProtocol;
-use hya_provider_test_support::{
+use crate::fixtures::{CatalogDiscoveryRequest, HttpProvider, discover_models};
+use crate::fixtures::{
     catalog_headers, credential, request as req, sse_ok, start_scripted_server, start_sse_server,
 };
+use futures::StreamExt as _;
+use hya_bundle_sdk::{Event, FinishReason, MessageId, ModelRef, SessionId};
+use hya_provider_grok::GrokBuildProtocol;
+use hya_provider_openai_core::codec::{ProviderError, ReasoningEffort};
 use serde_json::{Value, json};
 
 const CLIENT_VERSION: &str = "1.2.3";
@@ -33,17 +36,21 @@ fn grok(base_url: &str, token: Option<&str>, model: &str) -> HttpProvider {
 
 #[test]
 fn registers_kind_grok_build() {
-    let mut kinds = hya_provider::ProviderKinds::core();
-    for entry in hya_provider_grok::provider_kinds(CLIENT_VERSION) {
-        kinds.register("hya/provider-grok", entry).unwrap();
-    }
-    assert_eq!(kinds.protocol("grok-build").unwrap().kind(), "grok-build");
-    let hya_provider::OAuthKind { protocol, flow } = kinds.oauth_kind("grok-build").unwrap();
-    assert_eq!(protocol.kind(), "grok-build");
-    assert_eq!(flow.oauth_type(), "grok-build");
-    assert!(!flow.supports_loopback());
+    let protocols = registration::protocols::<hya_provider_grok::Bundle>();
+    assert_eq!(protocols.len(), 1);
+    assert_eq!(protocols[0].kind, "grok-build");
+    assert!(
+        protocols
+            .iter()
+            .all(|codec| codec.compact && codec.min_output_tokens == 16)
+    );
+    let flows = registration::oauth::<hya_provider_grok::Bundle>();
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].protocol_handle, 1);
+    assert_eq!(flows[0].oauth_type, "grok-build");
+    assert_eq!(flows[0].supports_loopback, false);
     assert_eq!(
-        flow.default_base_url(),
+        flows[0].default_base_url,
         "https://cli-chat-proxy.grok.com/v1"
     );
 }
@@ -98,9 +105,11 @@ fn catalog_rows_deduplicate_keep_reasoning_and_skip_media() {
             {"name": "grok-name"},
         ]
     });
-    let models =
-        hya_provider::parse_catalog_payload(&GrokBuildProtocol::new(CLIENT_VERSION), &payload)
-            .unwrap();
+    let models = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &GrokBuildProtocol::new(CLIENT_VERSION),
+        &payload,
+    )
+    .unwrap();
     let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(
         ids,

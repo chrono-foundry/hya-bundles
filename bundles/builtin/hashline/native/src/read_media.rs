@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::media::{max_image_attachment_bytes, sniff_image_mime};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hya_tool::path::display_path;
+use hya_bundle_native_v3::path::display_path;
 use image::{ImageFormat, ImageReader, ImageResult};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;

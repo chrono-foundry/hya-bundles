@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::closed_obj_schema;
@@ -6,12 +6,10 @@ use crate::hashline::{
     HashlineMutation, HashlineRuntime, MAX_READ_BYTES, MutationBeginError, MutationText,
     MutationWriteError, append_bounded_notices, bound_output,
 };
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
-use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
-use hya_tool::{Action, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,13 +41,8 @@ impl WriteTool {
     }
 }
 
-#[async_trait]
-impl Tool for WriteTool {
-    fn name(&self) -> &str {
-        "write"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl WriteTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "write",
             concat!(
@@ -67,69 +60,39 @@ impl Tool for WriteTool {
         )
     }
 
-    fn result_policy(&self) -> ToolResultPolicy {
-        ToolResultPolicy::Coding
-    }
-
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         check_cancel(ctx)?;
         let input: WriteInput =
             serde_json::from_value(input).map_err(|error| ToolError::Input(error.to_string()))?;
 
-        // Delegate non-internal URI schemes generically through `HandleRouter`.
-        if let Some((scheme, _)) = input.path.split_once("://")
-            && !SchemeRegistry::is_internal_scheme(scheme)
-        {
-            let router = ctx.handles();
-            let Some(handler) = router.uri_handler(scheme) else {
-                return Err(crate::map_handle_error(HandleError::UnknownScheme(
-                    scheme.to_string(),
-                )));
-            };
-            if !handler.writable() {
-                return Err(crate::map_handle_error(HandleError::SchemeNotWritable(
-                    scheme.to_string(),
-                )));
+        if let Some((scheme, _)) = input.path.split_once("://") {
+            let (content, _) = strip_hashline_display_prefixes(&input.content);
+            let reply = crate::write_uri(ctx, &input.path, &content).await?;
+            let output = reply
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Wrote {} bytes to {}.", content.len(), input.path));
+            let mut result = json!({
+                "ok": true,
+                "bytes": content.len(),
+                "title": input.path,
+                "output": output,
+                "metadata": { "path": input.path, "bytes": content.len(), "diagnostics": {} },
+            });
+            if scheme.eq_ignore_ascii_case("local") {
+                result["metadata"]["handle"] = json!(input.path);
             }
-            ctx.permission
-                .assert(Action::Edit, Resource::Path(input.path.clone()))
-                .await?;
-            check_cancel(ctx)?;
-            let (content, _stripped) = strip_hashline_display_prefixes(&input.content);
-            return match router.write_uri(ctx.session, &input.path, &content).await {
-                Ok(WriteHandleOutcome::Handled(reply)) => {
-                    let output = reply
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            format!("Wrote {} bytes to {}.", content.len(), input.path)
-                        });
-                    Ok(json!({
-                            "ok": true,
-                            "bytes": content.len(),
-                            "title": input.path,
-                            "output": output,
-                            "metadata": {
-                                "path": input.path,
-                                "bytes": content.len(),
-                                "diagnostics": {},
-                            },
-                    }))
-                }
-                Ok(WriteHandleOutcome::LocalPath(_)) => unreachable!("checked non-internal scheme"),
-                Err(error) => Err(crate::map_handle_error(error)),
-            };
+            return Ok(result);
         }
 
         let workdir = normalize(&absolutize(&ctx.workdir));
-        let (requested_path, is_handle) = resolve_write_target(ctx, &workdir, &input.path)?;
-
-        // Judge the Project-root boundary (symlinks resolved) before any I/O.
-        crate::assert_external_directory(ctx, &requested_path, false).await?;
-        ctx.permission
-            .assert(Action::Edit, Resource::Path(display_path(&requested_path)))
-            .await?;
+        let requested_path = resolve_file(&workdir, &input.path);
+        let reservation = crate::reserve_file(ctx, &requested_path).await?;
         check_cancel(ctx)?;
 
         let mut mutation = self
@@ -164,19 +127,22 @@ impl Tool for WriteTool {
             return Err(reconcile_cancelled_after_commit(&mut mutation).await);
         }
 
-        let mut post_write_warnings = Vec::new();
-        let mut post_write_normalized = false;
-        if !is_handle
-            && let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
-            && !plane.is_empty()
-        {
-            let outcome = plane.normalize(&workdir, mutation.target_path()).await;
-            post_write_warnings = outcome.warnings;
-            post_write_normalized = true;
-            if ctx.cancel.is_cancelled() {
+        let outcome = match crate::post_write(ctx, reservation, mutation.target_path()).await {
+            Ok(outcome) => outcome,
+            Err(_) if ctx.cancel.is_cancelled() => {
                 return Err(reconcile_cancelled_after_commit(&mut mutation).await);
             }
-        }
+            Err(error) => {
+                return Err(reconcile_after_commit(
+                    &mut mutation,
+                    "post-write normalization",
+                    error.to_string(),
+                )
+                .await);
+            }
+        };
+        let post_write_normalized = outcome.is_some();
+        let post_write_warnings = outcome.map_or_else(Vec::new, |outcome| outcome.warnings);
 
         let final_text = match mutation.reload().await {
             Ok(final_text) => final_text,
@@ -220,36 +186,14 @@ impl Tool for WriteTool {
             stripped,
             post_write_warnings,
             post_write_normalized,
-            handle: is_handle.then_some(input.path.as_str()),
+            handle: None,
             workdir: &workdir,
         }))
     }
 }
 
-/// Resolve what a Write call should create: a `local://` payload, or a path.
-///
-/// Returns `(resolved_path, is_handle)` so scratch payloads keep permission
-/// checks and atomic writes while skipping filesystem post-write normalizers
-/// and marking their handle metadata.
-fn resolve_write_target(
-    ctx: &ToolCtx,
-    workdir: &Path,
-    requested: &str,
-) -> Result<(PathBuf, bool), ToolError> {
-    let reference = match requested.parse::<HandleRef>() {
-        Ok(reference) => reference,
-        Err(HandleError::NotAHandle(_)) => return Ok((resolve_file(workdir, requested), false)),
-        Err(error) => return Err(ToolError::Input(error.to_string())),
-    };
-    let target = ctx
-        .handles()
-        .write_target(&reference)
-        .map_err(|error| ToolError::Input(error.to_string()))?;
-    Ok((target, true))
-}
-
 /// Return a cancellation error when a Write call has been cancelled.
-fn check_cancel(ctx: &ToolCtx) -> Result<(), ToolError> {
+fn check_cancel(ctx: &ToolContext<'_, '_>) -> Result<(), ToolError> {
     if ctx.cancel.is_cancelled() {
         Err(ToolError::Cancelled)
     } else {

@@ -11,7 +11,16 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use hya_runtime_abi::{DriverReport, NativeBundleApiReply, NativeBundleApiRequest};
+use crate::api::{ApiReply, ApiRequest};
+use hya_bundle_sdk::CallContext;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct DriverReport {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+}
 use serde_json::{Value, json};
 
 use crate::catalog::{WorkflowCatalog, WorkflowCatalogRoots};
@@ -26,13 +35,14 @@ use crate::service::{WorkflowInvocation, WorkflowService};
 
 /// Run one `cli_*` endpoint and reply its [`DriverReport`] with status 200.
 pub(crate) async fn handle(
+    host: &CallContext<'_>,
     service: &Arc<WorkflowService>,
     endpoint: &str,
-    request: &NativeBundleApiRequest,
-) -> NativeBundleApiReply {
+    request: &ApiRequest,
+) -> ApiReply {
     // Scope diagnostics print first, as `warning:` lines, even on failure.
     let mut warnings = String::new();
-    let mut report = match run(service, endpoint, request, &mut warnings).await {
+    let mut report = match run(host, service, endpoint, request, &mut warnings).await {
         Ok(report) => report,
         Err(message) => DriverReport {
             stdout: String::new(),
@@ -41,16 +51,17 @@ pub(crate) async fn handle(
         },
     };
     report.stderr.insert_str(0, &warnings);
-    NativeBundleApiReply {
+    ApiReply {
         status: 200,
         body: json!(report),
     }
 }
 
 async fn run(
+    host: &CallContext<'_>,
     service: &Arc<WorkflowService>,
     endpoint: &str,
-    request: &NativeBundleApiRequest,
+    request: &ApiRequest,
     warnings: &mut String,
 ) -> Result<DriverReport, String> {
     let args = &request.body["args"];
@@ -58,7 +69,7 @@ async fn run(
     let name = args["name"].as_str().map(str::to_owned);
     let (command, is_run) = match endpoint {
         "cli_list" => {
-            let catalog = cli_catalog(service, cwd(request)?, warnings).await?;
+            let catalog = cli_catalog(host, service, cwd(request)?, warnings).await?;
             return finish(
                 &WorkflowCommandResult::List {
                     workflows: catalog.summaries(),
@@ -69,7 +80,7 @@ async fn run(
         }
         "cli_info" => {
             let name = name.ok_or("workflow info requires NAME")?;
-            let catalog = cli_catalog(service, cwd(request)?, warnings).await?;
+            let catalog = cli_catalog(host, service, cwd(request)?, warnings).await?;
             let workflow = catalog.describe(&name).map_err(coded)?;
             return finish(&WorkflowCommandResult::Info { workflow }, json, false);
         }
@@ -111,10 +122,17 @@ async fn run(
     let invocation = WorkflowInvocation {
         caller: None,
         operation: None,
+        actor_claim: None,
         delivery: WorkflowDelivery::Finished,
     };
     let result = service
-        .execute_detached(session, invocation, command)
+        .execute(
+            host,
+            session,
+            invocation,
+            command,
+            tokio_util::sync::CancellationToken::new(),
+        )
         .await
         .map_err(|error| {
             let (_, code) = error.http_status_and_v2_code();
@@ -125,11 +143,12 @@ async fn run(
 
 /// The catalog of `cwd`'s scope; its diagnostics go to `warnings`.
 async fn cli_catalog(
+    host: &CallContext<'_>,
     service: &Arc<WorkflowService>,
     cwd: &Path,
     warnings: &mut String,
 ) -> Result<Arc<WorkflowCatalog>, String> {
-    let scope = service.cli_scope(cwd).await.map_err(coded)?;
+    let scope = service.cli_scope(host, cwd).await.map_err(coded)?;
     for diagnostic in &scope.diagnostics {
         let _ = writeln!(warnings, "warning: {diagnostic}");
     }
@@ -139,7 +158,7 @@ async fn cli_catalog(
     ))
 }
 
-fn cwd(request: &NativeBundleApiRequest) -> Result<&Path, String> {
+fn cwd(request: &ApiRequest) -> Result<&Path, String> {
     let raw = request.body["cwd"].as_str().unwrap_or_default();
     let path = Path::new(raw);
     if !path.is_absolute() {
@@ -482,7 +501,7 @@ const fn route_failure_name(class: WorkflowRouteFailureClass) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_proto::{AgentName, MemberId, ModelRef, OwnerRunId, SessionId};
+    use hya_bundle_sdk::{AgentName, MemberId, ModelRef, OwnerRunId, SessionId};
 
     use super::*;
     use crate::model::{

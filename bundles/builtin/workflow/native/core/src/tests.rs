@@ -1,58 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::unwrap_used)]
+use super::*;
+use crate::model::{WorkflowIdentity, WorkflowRevision, WorkflowRunId, WorkflowSourceId};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope, Bundle, BundleSource, PreparedAgent, SourceFile};
-use hya_bundle_prepare::prepare_package;
-use hya_proto::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, MemberId, ModelRef, OwnerRunId, Projection,
-    SessionId, SessionKind,
-};
-use hya_runtime_abi::{
-    BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
-    NativeBundleApiRequest, NativeService, ProjectionReducer, ResolvedModelRoute,
-    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
-    TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStartRequest,
-    TurnStatus,
-};
-use hya_tool::{AgentDef, SkillCatalogEntry};
-use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
-use tokio_util::sync::CancellationToken;
-
-use crate::api::WorkflowBundleApiHandler;
-use crate::catalog::{
-    WorkflowCatalog, WorkflowCatalogRoots, bundle_workflow_revision,
-    discover_workflow_files_in_root, load_workflow_file, workflow_dirs_for_workdir,
-    workflow_project_dir,
-};
-use crate::compile::{WorkflowSource, compile};
-use crate::error::{
-    WorkflowControlError, WorkflowError, map_workflow_error_with_detail,
-    map_workflow_preflight_error,
-};
-use crate::events::WorkflowEvent;
-use crate::model::{
-    WorkflowCommand, WorkflowCommandResult, WorkflowDelivery, WorkflowIdentity, WorkflowMemberRole,
-    WorkflowProjection, WorkflowRevision, WorkflowRouteFailureClass, WorkflowRunId,
-    WorkflowRunStatus, WorkflowSourceId, WorkflowStageStatus,
-};
-use crate::reducer::{
-    WorkflowProjectionReducer, decode_workflow_projection, extension_event_parts,
-    workflow_event_run,
-};
-use crate::service::{
-    WORKFLOW_BUNDLE_ID, WorkflowInvocation, WorkflowService, workflow_request_hash,
-};
-
 fn test_root(label: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -62,560 +14,6 @@ fn test_root(label: &str) -> PathBuf {
         std::process::id()
     ))
 }
-
-#[derive(Default)]
-struct MockState {
-    owner: Option<OwnerRunId>,
-    sessions: BTreeMap<SessionId, Vec<Envelope>>,
-    workdir: PathBuf,
-    bundles: Vec<Bundle>,
-    activations: Vec<String>,
-    /// Spawned member sessions and their agents.
-    members: BTreeMap<String, String>,
-    route_outcomes: Vec<TurnRouteOutcome>,
-    activation_replies: Mutex<Vec<String>>,
-    deny_agent: Option<String>,
-    project_roots: Vec<PathBuf>,
-    diagnostics: Vec<String>,
-    /// Root-activity leases released with `DELETE /members/root-activity/{id}`.
-    released_activities: Vec<String>,
-}
-
-struct MockHostRuntime {
-    state: Arc<Mutex<MockState>>,
-    bus: broadcast::Sender<Envelope>,
-}
-
-impl MockHostRuntime {
-    fn new(workdir: PathBuf) -> Self {
-        let (bus, _) = broadcast::channel(64);
-        let mut st = MockState {
-            owner: Some(OwnerRunId::new()),
-            workdir,
-            ..Default::default()
-        };
-        st.bundles = Vec::new();
-        Self {
-            state: Arc::new(Mutex::new(st)),
-            bus,
-        }
-    }
-
-    fn seed_session(&self, session: SessionId, agent: &str, workdir: &Path) {
-        let mut st = self.state.lock().unwrap();
-        let env = Envelope {
-            seq: EventSeq(1),
-            ts_millis: 1,
-            event: Event::SessionCreated {
-                session,
-                parent: None,
-                agent: AgentName::new(agent),
-                model: ModelRef::new("fake/model"),
-                workdir: workdir.display().to_string(),
-                project: None,
-                kind: SessionKind::Project,
-            },
-        };
-        st.sessions.insert(session, vec![env]);
-    }
-
-    fn push_reply(&self, text: &str) {
-        let st = self.state.lock().unwrap();
-        st.activation_replies.lock().unwrap().push(text.to_string());
-    }
-}
-
-impl HostRuntime for MockHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self
-    }
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self
-    }
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self
-    }
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self
-    }
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self
-    }
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self
-    }
-}
-
-#[async_trait]
-impl HostSessionStore for MockHostRuntime {
-    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        Ok(self.state.lock().unwrap().sessions.contains_key(&session))
-    }
-
-    async fn read_events(
-        &self,
-        session: SessionId,
-        _after_seq: Option<EventSeq>,
-        _limit: Option<usize>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&session)
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    async fn append_events(
-        &self,
-        session: SessionId,
-        _claim: Option<ActorClaim>,
-        events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        let mut st = self.state.lock().unwrap();
-        let log = st.sessions.entry(session).or_default();
-        let mut out = Vec::new();
-        for event in events {
-            let seq = EventSeq((log.len() + 1) as u64);
-            let env = Envelope {
-                seq,
-                ts_millis: 100,
-                event,
-            };
-            log.push(env.clone());
-            let _ = self.bus.send(env.clone());
-            out.push(env);
-        }
-        Ok(out)
-    }
-
-    async fn append_extension_event(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError> {
-        let mut out = self
-            .append_events(
-                session,
-                claim,
-                vec![Event::Extension {
-                    session,
-                    bundle: bundle.to_string(),
-                    kind: kind.to_string(),
-                    payload,
-                }],
-            )
-            .await?;
-        Ok(out.remove(0))
-    }
-
-    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
-        let events = self.read_events(session, None, None).await?;
-        let mut proj = Projection::from_events(&events);
-        let reducer = WorkflowProjectionReducer;
-        let mut ext_state = reducer.initial_state();
-        for env in &events {
-            if let Event::Extension {
-                session: ev_sess,
-                bundle,
-                kind,
-                payload,
-            } = &env.event
-                && bundle == WORKFLOW_BUNDLE_ID
-            {
-                reducer.apply(
-                    &mut ext_state,
-                    &ExtensionEventContext {
-                        session: *ev_sess,
-                        seq: env.seq,
-                        ts_millis: env.ts_millis,
-                        bundle: bundle.clone(),
-                        kind: kind.clone(),
-                        payload: payload.clone(),
-                    },
-                )?;
-            }
-        }
-        if !ext_state.is_null() {
-            proj.extensions
-                .insert(WORKFLOW_BUNDLE_ID.to_string(), ext_state);
-        }
-        Ok(Arc::new(proj))
-    }
-
-    async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        let proj = self.read_projection(session).await?;
-        Ok(proj.extensions.get(bundle).cloned())
-    }
-
-    async fn session_metadata(
-        &self,
-        _session: SessionId,
-    ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        Ok(None)
-    }
-
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Ok(Vec::new())
-    }
-
-    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        self.state.lock().unwrap().owner
-    }
-
-    async fn find_sessions_with_extension(
-        &self,
-        bundle: &str,
-        kind: &str,
-    ) -> Result<Vec<SessionId>, HostError> {
-        let st = self.state.lock().unwrap();
-        let mut out = Vec::new();
-        for (sess, log) in &st.sessions {
-            if log.iter().any(|env| {
-                matches!(
-                    &env.event,
-                    Event::Extension {
-                        bundle: b,
-                        kind: k,
-                        ..
-                    } if b == bundle && k == kind
-                )
-            }) {
-                out.push(*sess);
-            }
-        }
-        Ok(out)
-    }
-}
-
-#[async_trait]
-impl HostBundleStorage for MockHostRuntime {
-    async fn get_state(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-    ) -> Result<Option<BundleStateEntry>, HostError> {
-        Ok(None)
-    }
-    async fn put_state(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: Value,
-        _: Option<u64>,
-    ) -> Result<BundleStateEntry, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-    async fn delete_state(&self, _: &str, _: &str, _: &str) -> Result<bool, HostError> {
-        Ok(false)
-    }
-    async fn list_state(
-        &self,
-        _: &str,
-        _: &str,
-        _: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn acquire_claim(&self, _: BundleClaimRequest) -> Result<BundleClaimLease, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-    async fn renew_claim(
-        &self,
-        _: &BundleClaimLease,
-        _: u64,
-    ) -> Result<BundleClaimLease, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-    async fn release_claim(&self, _: &BundleClaimLease) -> Result<(), HostError> {
-        Ok(())
-    }
-    async fn read_claim(&self, _: &str, _: &str) -> Result<Option<BundleClaimLease>, HostError> {
-        Ok(None)
-    }
-}
-
-#[async_trait]
-impl HostTurnRunner for MockHostRuntime {
-    async fn spawn_session(&self, _: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        Ok(SessionId::new())
-    }
-    async fn run_turn(
-        &self,
-        req: TurnStartRequest,
-        _: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Ok(TurnOutcome {
-            session: req.session,
-            message_id: None,
-            finish_reason: None,
-            output_text: "ok".into(),
-            error: None,
-            route_outcomes: Vec::new(),
-        })
-    }
-    async fn spawn_session_and_run(
-        &self,
-        _: TurnSpawnRequest,
-        _: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Ok(TurnOutcome {
-            session: SessionId::new(),
-            message_id: None,
-            finish_reason: None,
-            output_text: "ok".into(),
-            error: None,
-            route_outcomes: Vec::new(),
-        })
-    }
-    async fn steer_turn(&self, _: SessionId, _: String) -> Result<(), HostError> {
-        Ok(())
-    }
-    async fn cancel_turn(&self, _: SessionId, _: Option<String>) -> Result<bool, HostError> {
-        Ok(false)
-    }
-    async fn turn_status(&self, _: SessionId) -> Result<TurnStatus, HostError> {
-        Ok(TurnStatus::Idle)
-    }
-}
-
-#[async_trait]
-impl HostModelCaller for MockHostRuntime {
-    async fn complete(
-        &self,
-        _: ModelCallRequest,
-        _: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-    async fn stream(
-        &self,
-        _: ModelCallRequest,
-        _: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-    async fn compact_window(
-        &self,
-        _: &ModelRef,
-        _: &[hya_proto::Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-    async fn model_window(&self, _: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
-    async fn resolve_model_route(
-        &self,
-        entries: &[ModelRouteEntry],
-    ) -> Result<ResolvedModelRoute, HostError> {
-        let candidates = entries
-            .iter()
-            .map(|e| ResolvedModelRouteCandidate {
-                model: e.model.clone(),
-                reasoning: e.reasoning.clone().unwrap_or_else(|| "off".into()),
-            })
-            .collect();
-        Ok(ResolvedModelRoute {
-            candidates,
-            selected_index: 0,
-        })
-    }
-}
-
-#[async_trait]
-impl HostEventBus for MockHostRuntime {
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        let _ = self.bus.send(envelope);
-        Ok(())
-    }
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
-        Ok(self.bus.subscribe())
-    }
-    async fn publish_extension(
-        &self,
-        _session: SessionId,
-        _bundle: &str,
-        _kind: &str,
-        _payload: Value,
-    ) -> Result<(), HostError> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl HostCatalogReader for MockHostRuntime {
-    async fn list_agents(&self, _: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn get_agent(
-        &self,
-        _: &AgentName,
-        _: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
-    }
-    async fn list_skills(&self, _: Option<SessionId>) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn get_bundle(&self, _: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(None)
-    }
-    async fn bundle_config(&self, _: &str) -> Result<Value, HostError> {
-        Ok(Value::Null)
-    }
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
-    }
-    async fn resolve_scope_catalog(
-        &self,
-        _session: Option<SessionId>,
-        directory: Option<&Path>,
-    ) -> Result<ScopeCatalogSnapshot, HostError> {
-        let st = self.state.lock().unwrap();
-        Ok(ScopeCatalogSnapshot {
-            workdir: directory
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| st.workdir.clone()),
-            project_roots: st.project_roots.clone(),
-            bundles: st.bundles.clone(),
-            runtime_fingerprint: "test-fingerprint-v1".to_string(),
-            diagnostics: st.diagnostics.clone(),
-        })
-    }
-    async fn authorize_agent_run(
-        &self,
-        _session: SessionId,
-        _caller: &AgentName,
-        agent: &AgentName,
-    ) -> Result<(), HostError> {
-        let st = self.state.lock().unwrap();
-        if st.deny_agent.as_deref() == Some(agent.as_str()) {
-            return Err(HostError::PermissionDenied(format!(
-                "agent `{agent}` not allowed"
-            )));
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl HostExtensionRegistry for MockHostRuntime {
-    async fn list_extensions(
-        &self,
-        _: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
-    async fn has_bundle(&self, _: &str) -> Result<bool, HostError> {
-        Ok(false)
-    }
-    /// Plays `hya/multi-agent`'s member endpoints.
-    async fn invoke_bundle_api(
-        &self,
-        invocation: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError> {
-        assert_eq!(invocation.bundle, "hya/multi-agent");
-        let ok = |body: Value| Ok(BundleApiResult { status: 200, body });
-        let path = invocation.path.as_str();
-        if path == "/members/spawn" {
-            let agent = invocation.body["agent"].as_str().unwrap().to_owned();
-            let session = SessionId::new();
-            self.state
-                .lock()
-                .unwrap()
-                .members
-                .insert(session.to_string(), agent.clone());
-            return ok(json!({
-                "session": session,
-                "handle": format!("member-{agent}"),
-                "member": MemberId::new(),
-            }));
-        }
-        if path.ends_with("/activate") {
-            let (reply, route_outcomes) = {
-                let mut st = self.state.lock().unwrap();
-                let member = path
-                    .trim_start_matches("/members/")
-                    .trim_end_matches("/activate");
-                let agent = st
-                    .members
-                    .get(member)
-                    .cloned()
-                    .unwrap_or_else(|| member.to_owned());
-                st.activations.push(agent.clone());
-                let mut replies = st.activation_replies.lock().unwrap();
-                let reply = if replies.is_empty() {
-                    format!("done:{agent}")
-                } else {
-                    replies.remove(0)
-                };
-                (reply, st.route_outcomes.clone())
-            };
-            return ok(json!({
-                "status": "done",
-                "output_text": reply,
-                "route_outcomes": route_outcomes,
-            }));
-        }
-        if let Some(id) = path.strip_prefix("/members/root-activity/") {
-            assert_eq!(invocation.method, hya_bundle::ApiMethod::Delete);
-            self.state
-                .lock()
-                .unwrap()
-                .released_activities
-                .push(id.to_owned());
-        }
-        ok(json!({ "id": "lease" }))
-    }
-    async fn invoke_tool(
-        &self,
-        _: Option<SessionId>,
-        _: &str,
-        _: Value,
-        _: CancellationToken,
-    ) -> Result<Value, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-}
-
-const DEMO_WORKFLOW: &str = r#"---
-kind: Workflow
-name: demo
-description: Two-stage demo workflow.
-inputs:
-  topic: Topic to process.
-nodes:
-  plan:
-    agent: planner
-    directive: "Plan {{input.topic}}"
-  execute:
-    agent: worker
-    directive: "Execute {{input.topic}}"
----
-flowchart TD
-  plan --> execute
-"#;
 
 #[test]
 fn markdown_workflow_compiles_and_discovers_from_disk() {
@@ -639,76 +37,6 @@ fn markdown_workflow_compiles_and_discovers_from_disk() {
 }
 
 #[test]
-fn process_command_changes_packaged_workflow_revision() {
-    let workflow_source = "---\nkind: Workflow\nname: demo\ndescription: Digest revision.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute.\n---\nflowchart TD\n  execute\n";
-    let prepare = |command: &str| {
-        let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{id: hya/demo, version: 1.0.0, publisher: hya}}\nagents: [{{id: worker, role: subagent}}]\nassets: [{{id: demo, path: workflows/demo.hya.md}}]\nruntime: {{kind: js, mode: process, command: [{command}]}}\n"
-        );
-        prepare_package(BundleSource::new(
-            "revision",
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new("workflows/demo.hya.md", workflow_source.as_bytes()),
-            ],
-        ))
-        .unwrap()
-    };
-    let before = prepare("provider-before");
-    let after = prepare("provider-after");
-    let compiled = compile(WorkflowSource::new(
-        "workflows/demo.hya.md",
-        workflow_source,
-    ))
-    .unwrap();
-    assert_ne!(
-        bundle_workflow_revision(&compiled, before.bundles()[0].digest()),
-        bundle_workflow_revision(&compiled, after.bundles()[0].digest()),
-    );
-}
-
-#[test]
-fn preflight_and_capacity_error_mapping() {
-    let invalid = map_workflow_preflight_error(WorkflowError::Invalid {
-        workflow: "demo".into(),
-        detail: "bad topology".into(),
-    });
-    assert_eq!(invalid.code(), "WORKFLOW_INVALID_SOURCE");
-
-    let cap_pre = map_workflow_preflight_error(WorkflowError::CapacityExceeded("full".into()));
-    let cap_run = map_workflow_error_with_detail(
-        WorkflowError::CapacityExceeded("full".into()),
-        "full".into(),
-    );
-    assert_eq!(cap_pre.code(), "WORKFLOW_OVERLOADED");
-    assert_eq!(cap_run.code(), "WORKFLOW_OVERLOADED");
-
-    let run = WorkflowRunId::new();
-    let (session, bundle, kind, payload) =
-        extension_event_parts(WorkflowEvent::WorkflowStageRouteOutcome {
-            session: SessionId::new(),
-            run,
-            stage: "execute".into(),
-            member: MemberId::new(),
-            role: WorkflowMemberRole::Worker,
-            iteration: 0,
-            step: 0,
-            candidate_index: 0,
-            model: ModelRef::new("fake/model"),
-            reasoning: "off".into(),
-            failure_class: WorkflowRouteFailureClass::None,
-        })
-        .unwrap();
-    let event = Event::Extension {
-        session,
-        bundle,
-        kind,
-        payload,
-    };
-    assert_eq!(workflow_event_run(&event), Some(run));
-}
-
-#[test]
 fn request_hash_is_deterministic_and_sensitive_to_fingerprint() {
     let wf = WorkflowIdentity {
         source: WorkflowSourceId::new("project:demo.hya.md"),
@@ -722,403 +50,14 @@ fn request_hash_is_deterministic_and_sensitive_to_fingerprint() {
     assert_eq!(h1, workflow_request_hash(&wf, "hya-main", &inputs, "fp-a"));
 }
 
-#[tokio::test]
-async fn service_executes_dag_persists_route_outcomes_and_replays_idempotently() {
-    let root = test_root("dag-exec");
-    let wf_dir = workflow_project_dir(&root);
-    std::fs::create_dir_all(&wf_dir).unwrap();
-    std::fs::write(wf_dir.join("demo.hya.md"), DEMO_WORKFLOW).unwrap();
-
-    let runtime = Arc::new(MockHostRuntime::new(root.clone()));
-    runtime
-        .state
-        .lock()
-        .unwrap()
-        .route_outcomes
-        .push(TurnRouteOutcome {
-            step: 0,
-            candidate_index: 1,
-            model: ModelRef::new("fake/fallback"),
-            reasoning: "medium".into(),
-            failure_class: TurnRouteFailureClass::Server,
-        });
-    let session = SessionId::new();
-    runtime.seed_session(session, "hya-main", &root);
-
-    let service = Arc::new(WorkflowService::new());
-    service.start(runtime.clone()).await.unwrap();
-
-    let run_id = WorkflowRunId::new();
-    let result = service
-        .execute(
-            session,
-            WorkflowInvocation {
-                caller: None,
-                operation: None,
-                delivery: WorkflowDelivery::Finished,
-            },
-            WorkflowCommand::Run {
-                name: Some("demo".into()),
-                expected_revision: None,
-                inputs: BTreeMap::from([("topic".into(), "extract".into())]),
-                run: Some(run_id),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-
-    let WorkflowCommandResult::Run { result } = result else {
-        panic!("expected Run result");
-    };
-    assert!(!result.replayed);
-    assert_eq!(result.run.status, WorkflowRunStatus::Completed);
-    assert_eq!(result.run.stages.len(), 2);
-    assert_eq!(result.run.stages[0].status, WorkflowStageStatus::Completed);
-    assert_eq!(result.run.stages[1].status, WorkflowStageStatus::Completed);
-    assert_eq!(result.run.stages[0].route_outcomes.len(), 1);
-    assert_eq!(
-        result.run.stages[0].route_outcomes[0].failure_class,
-        WorkflowRouteFailureClass::Server
-    );
-    assert_eq!(
-        runtime.state.lock().unwrap().activations,
-        vec!["planner", "worker"]
-    );
-
-    // Identical retry replays without re-running.
-    let replay = service
-        .execute(
-            session,
-            WorkflowInvocation::default(),
-            WorkflowCommand::Run {
-                name: Some("demo".into()),
-                expected_revision: None,
-                inputs: BTreeMap::from([("topic".into(), "extract".into())]),
-                run: Some(run_id),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let WorkflowCommandResult::Run { result: replay } = replay else {
-        panic!("expected Run replay");
-    };
-    assert!(replay.replayed);
-    assert_eq!(replay.run.id, run_id);
-
-    // Conflicting retry with different inputs is rejected.
-    let err = service
-        .execute(
-            session,
-            WorkflowInvocation::default(),
-            WorkflowCommand::Run {
-                name: Some("demo".into()),
-                expected_revision: None,
-                inputs: BTreeMap::from([("topic".into(), "different".into())]),
-                run: Some(run_id),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        WorkflowControlError::OperationConflict { .. }
-    ));
-
-    service.stop().await.unwrap();
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn service_recovers_stale_running_workflow_on_restart() {
-    let root = test_root("restart-recovery");
-    std::fs::create_dir_all(&root).unwrap();
-    let runtime = Arc::new(MockHostRuntime::new(root.clone()));
-    let session = SessionId::new();
-    runtime.seed_session(session, "hya-main", &root);
-
-    let prior_owner = OwnerRunId::new();
-    let stale_run = WorkflowRunId::new();
-    let (sess, bundle, kind, payload) = extension_event_parts(WorkflowEvent::WorkflowRunStarted {
-        session,
-        run: stale_run,
-        workflow: WorkflowIdentity {
-            source: WorkflowSourceId::new("project:demo.hya.md"),
-            name: "demo".into(),
-            revision: WorkflowRevision::from_bytes([1; 32]),
-        },
-        request_hash: "abc".into(),
-        owner: prior_owner,
-        stages: Vec::new(),
-    })
-    .unwrap();
-    runtime
-        .session_store()
-        .append_extension_event(sess, &bundle, &kind, payload, None)
-        .await
-        .unwrap();
-
-    let service = Arc::new(WorkflowService::new());
-    service.start(runtime.clone()).await.unwrap();
-
-    let state = decode_workflow_projection(
-        runtime
-            .session_store()
-            .read_extension_state(session, WORKFLOW_BUNDLE_ID)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(
-        state.run.as_ref().map(|r| r.status),
-        Some(WorkflowRunStatus::Interrupted)
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn bundle_api_handler_serves_workflows_state_and_commands() {
-    let root = test_root("bundle-api");
-    let wf_dir = workflow_project_dir(&root);
-    std::fs::create_dir_all(&wf_dir).unwrap();
-    std::fs::write(wf_dir.join("demo.hya.md"), DEMO_WORKFLOW).unwrap();
-
-    let runtime = Arc::new(MockHostRuntime::new(root.clone()));
-    let session = SessionId::new();
-    runtime.seed_session(session, "hya-main", &root);
-
-    let service = Arc::new(WorkflowService::new());
-    service.start(runtime.clone()).await.unwrap();
-    let api = WorkflowBundleApiHandler::new(Arc::clone(&service));
-
-    // Reject relative directory.
-    let bad = api
-        .handle(NativeBundleApiRequest {
-            api: "list_workflows".into(),
-            method: ApiMethod::Get,
-            scope: ApiScope::Global,
-            path: "/workflows".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::from([("directory".into(), "relative/path".into())]),
-            body: Value::Null,
-            session: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(bad.status, 400);
-    assert_eq!(bad.body["error"]["code"], "invalid_argument");
-
-    // List workflows in absolute directory.
-    let listed = api
-        .handle(NativeBundleApiRequest {
-            api: "list_workflows".into(),
-            method: ApiMethod::Get,
-            scope: ApiScope::Global,
-            path: "/workflows".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::from([("directory".into(), root.display().to_string())]),
-            body: Value::Null,
-            session: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(listed.status, 200);
-    assert_eq!(listed.body["workflows"][0]["name"], "demo");
-
-    // Select workflow via /command.
-    let selected = api
-        .handle(NativeBundleApiRequest {
-            api: "submit_workflow_command".into(),
-            method: ApiMethod::Post,
-            scope: ApiScope::Session,
-            path: "/command".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({ "select": { "name": "demo" } }),
-            session: Some(session),
-        })
-        .await
-        .unwrap();
-    assert_eq!(selected.status, 200);
-    assert_eq!(selected.body["selected"]["selection"]["name"], "demo");
-
-    // Read state via /state.
-    let state = api
-        .handle(NativeBundleApiRequest {
-            api: "get_workflow_state".into(),
-            method: ApiMethod::Get,
-            scope: ApiScope::Session,
-            path: "/state".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: Value::Null,
-            session: Some(session),
-        })
-        .await
-        .unwrap();
-    assert_eq!(state.status, 200);
-    let parsed: WorkflowProjection = serde_json::from_value(state.body).unwrap();
-    assert_eq!(
-        parsed.selection.as_ref().map(|s| s.name.as_str()),
-        Some("demo")
-    );
-
-    service.stop().await.unwrap();
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn loop_stage_iterates_until_verifier_accepts() {
-    let root = test_root("loop-stage");
-    let wf_dir = workflow_project_dir(&root);
-    std::fs::create_dir_all(&wf_dir).unwrap();
-    let loop_wf = r#"---
-kind: Workflow
-name: looped
-description: Loop stage with independent verifier.
-nodes:
-  refine:
-    agent: worker
-    mode: loop
-    directive: Produce refined answer.
-    verify:
-      agent: checker
-      until: Answer says READY.
-      max_iterations: 3
----
-flowchart TD
-  refine
-"#;
-    std::fs::write(wf_dir.join("looped.hya.md"), loop_wf).unwrap();
-
-    let runtime = Arc::new(MockHostRuntime::new(root.clone()));
-    let session = SessionId::new();
-    runtime.seed_session(session, "hya-main", &root);
-    runtime.push_reply("draft 1");
-    runtime.push_reply(r#"{"met": false, "reason": "missing READY"}"#);
-    runtime.push_reply("READY now");
-    runtime.push_reply(r#"{"met": true, "reason": "contains READY"}"#);
-
-    let service = Arc::new(WorkflowService::new());
-    service.start(runtime.clone()).await.unwrap();
-
-    let result = service
-        .execute(
-            session,
-            WorkflowInvocation::default(),
-            WorkflowCommand::Run {
-                name: Some("looped".into()),
-                expected_revision: None,
-                inputs: BTreeMap::new(),
-                run: None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let WorkflowCommandResult::Run { result } = result else {
-        panic!("expected Run");
-    };
-    assert_eq!(result.run.status, WorkflowRunStatus::Completed);
-    assert_eq!(
-        runtime.state.lock().unwrap().activations,
-        vec!["worker", "checker", "worker", "checker"]
-    );
-    service.stop().await.unwrap();
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 #[test]
-fn workflow_user_dir_honors_hya_config_home_and_xdg_config_home() {
-    use std::ffi::OsStr;
-
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(
-            Some(OsStr::new("/custom/hya")),
-            Some(OsStr::new("/xdg")),
-            Some(PathBuf::from("/home/u")),
-        ),
-        Some(PathBuf::from("/custom/hya/workflows"))
+fn run_id_from_operation_keeps_its_namespace() {
+    let tool_call = hya_bundle_sdk::ToolCallId::from_uuid(
+        uuid::Uuid::parse_str("018f032a-3d2f-7a21-a05c-2e61fc57dced").unwrap(),
     );
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(
-            Some(OsStr::new("")),
-            Some(OsStr::new("/xdg")),
-            Some(PathBuf::from("/home/u")),
-        ),
-        Some(PathBuf::from("/xdg/hya/workflows"))
-    );
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(
-            None,
-            Some(OsStr::new("")),
-            Some(PathBuf::from("/home/u")),
-        ),
-        Some(PathBuf::from("/home/u/.config/hya/workflows"))
-    );
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(None, None, None),
-        None
-    );
-}
-
-#[test]
-fn workflow_service_caches_compiled_catalog_until_sources_change() {
-    let dir = std::env::temp_dir().join(format!("hya-wf-cache-{}", SessionId::new()));
-    let wf_dir = dir.join(".hya/workflows");
-    std::fs::create_dir_all(&wf_dir).unwrap();
-    let wf_file = wf_dir.join("cached.hya.md");
-    std::fs::write(
-        &wf_file,
-        "---\nkind: Workflow\nname: cached\ndescription: v1\nnodes:\n  run: { agent: hya-task, directive: v1 }\n---\nflowchart TD\n  run\n",
-    )
-    .unwrap();
-
-    let service = WorkflowService::new();
-    let roots = || WorkflowCatalogRoots::new(vec![wf_dir.clone()], None);
-    let first = service.cached_catalog(roots(), &[]);
-    let second = service.cached_catalog(roots(), &[]);
-    assert!(
-        Arc::ptr_eq(&first, &second),
-        "unchanged roots and bundles must reuse cached compiled WorkflowCatalog"
-    );
-
-    std::fs::write(
-        &wf_file,
-        "---\nkind: Workflow\nname: cached\ndescription: v2\nnodes:\n  run: { agent: hya-task, directive: v2 }\n---\nflowchart TD\n  run\n",
-    )
-    .unwrap();
-    let third = service.cached_catalog(roots(), &[]);
-    assert!(
-        !Arc::ptr_eq(&first, &third),
-        "modified workflow source must invalidate cached WorkflowCatalog"
-    );
-    assert_eq!(third.summaries()[0].description, "v2");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn shipped_bundle_workflows_are_valid_catalog_rows() {
-    let bundles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-    for (dir, name) in [
-        ("builtin/workflow", "plan-impl-review"),
-        ("examples/argus-example", "argus"),
-    ] {
-        let prepared =
-            prepare_package(BundleSource::read_directory(bundles.join(dir)).unwrap()).unwrap();
-        let catalog = WorkflowCatalog::from_bundles(
-            WorkflowCatalogRoots::new(Vec::new(), None),
-            prepared.bundles(),
-        );
-        let [summary] = catalog.summaries().try_into().unwrap();
-        assert_eq!(
-            (summary.name.as_str(), summary.error),
-            (name, None),
-            "{dir}"
-        );
-    }
+    let run = WorkflowRunId::from_operation(hya_bundle_sdk::OperationId::from_tool_call(tool_call));
+    assert_eq!(run.to_string(), "wfrun_aca1b2cc13e959b7a9132634e71a804b");
+    assert_eq!(run.to_string().parse::<WorkflowRunId>().unwrap(), run);
 }
 
 #[test]
@@ -1146,290 +85,852 @@ fn own_workflow_sources_match_the_shipped_assets() {
     assert_eq!(own, shipped);
 }
 
-/// An event log written with the pre-bundle `hya_tool` event types, and the
-/// projection `hya_tool`'s reducer folded from it.
-const RECORDED_EVENTS: &str = include_str!("../tests/fixtures/workflow_events.json");
+const DEMO_WORKFLOW: &str = r#"---
+kind: Workflow
+name: demo
+description: Two-stage demo workflow.
+inputs:
+  topic: Topic to process.
+nodes:
+  plan:
+    agent: planner
+    directive: "Plan {{input.topic}}"
+  execute:
+    agent: worker
+    directive: "Execute {{input.topic}}"
+---
+flowchart TD
+  plan --> execute
+"#;
 
-#[test]
-fn recorded_event_log_folds_to_the_recorded_projection() {
-    let recorded: Value = serde_json::from_str(RECORDED_EVENTS).unwrap();
-    let session: SessionId = serde_json::from_value(recorded["session"].clone()).unwrap();
-    let events = recorded["events"].as_array().unwrap();
-    let kinds: std::collections::BTreeSet<_> = events
-        .iter()
-        .map(|event| event["kind"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds.len(), 7, "{kinds:?}");
+use crate::api::WorkflowBundleApiHandler;
+use crate::events::WorkflowEvent;
+use crate::model::{
+    WorkflowCommand, WorkflowCommandResult, WorkflowProjection, WorkflowRouteFailureClass,
+    WorkflowRunProjection, WorkflowRunStatus, WorkflowStageStatus,
+};
+use crate::reducer::extension_event_parts;
+use crate::service::{WorkflowInvocation, WorkflowService};
+use hya_bundle_sdk::conversion::{decode_body, json as attachment};
+use hya_bundle_sdk::dispatch::{
+    bundle::bundle_api::Handler,
+    host::{busy_leases, catalog_reader, session_store},
+};
+use hya_bundle_sdk::test_host::{PeerReply, TestHost};
+use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
+use hya_bundle_sdk::{CallError, MemberId, OwnerRunId, Packet, SessionId};
+use serde_json::json;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
-    let mut state = WorkflowProjectionReducer.initial_state();
-    for event in events {
-        let kind = event["kind"].as_str().unwrap();
-        let decoded = WorkflowEvent::from_parts(session, kind, &event["payload"]).unwrap();
-        let (_, bundle, encoded_kind, payload) = extension_event_parts(decoded).unwrap();
-        assert_eq!(
-            (bundle.as_str(), encoded_kind.as_str(), &payload),
-            (event["bundle"].as_str().unwrap(), kind, &event["payload"]),
-            "re-encoded {kind}"
-        );
-        WorkflowProjectionReducer
-            .apply(
-                &mut state,
-                &ExtensionEventContext {
-                    session,
-                    seq: EventSeq(0),
-                    ts_millis: 0,
-                    bundle,
-                    kind: encoded_kind,
-                    payload,
-                },
-            )
-            .unwrap();
-    }
-    assert_eq!(state, recorded["projection"]);
+struct WorkflowHarness {
+    host: TestHost,
+    service: Arc<WorkflowService>,
+    session: SessionId,
+    root: PathBuf,
 }
 
-#[test]
-fn run_id_from_operation_keeps_its_namespace() {
-    let tool_call = hya_proto::ToolCallId::from_uuid(
-        uuid::Uuid::parse_str("018f032a-3d2f-7a21-a05c-2e61fc57dced").unwrap(),
-    );
-    let run = WorkflowRunId::from_operation(hya_proto::OperationId::from_tool_call(tool_call));
-    assert_eq!(run.to_string(), "wfrun_aca1b2cc13e959b7a9132634e71a804b");
-    assert_eq!(run.to_string().parse::<WorkflowRunId>().unwrap(), run);
-}
-
-#[tokio::test]
-async fn tool_without_a_started_service_reports_no_session() {
-    let tool = crate::tool::WorkflowTool::new(Arc::new(WorkflowService::new()));
-    let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-    let ctx = hya_tool::ToolCtx::new(test_root("tool"), permission, CancellationToken::new());
-    let error = hya_tool::Tool::execute(&tool, &ctx, json!({ "action": "list" }))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, hya_tool::ToolError::Other(message) if message == "workflow tool requires a session"),
-        "{error:?}"
-    );
-}
-
-async fn cli_call(
-    api: &WorkflowBundleApiHandler,
-    endpoint: &str,
-    session: Option<SessionId>,
-    args: Value,
-    cwd: &Path,
-) -> hya_runtime_abi::DriverReport {
-    let reply = api
-        .handle(NativeBundleApiRequest {
-            api: endpoint.into(),
-            method: ApiMethod::Post,
-            scope: if session.is_some() {
-                ApiScope::Session
-            } else {
-                ApiScope::Global
-            },
-            path: format!("/cli/{}", endpoint.trim_start_matches("cli_")),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({ "args": args, "cwd": cwd.display().to_string() }),
+impl WorkflowHarness {
+    fn new(label: &str, source: &str) -> Self {
+        let root = test_root(label);
+        let dir = workflow_project_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("demo.hya.md"), source).unwrap();
+        let host = TestHost::new(WORKFLOW_BUNDLE_ID);
+        let session = SessionId::new();
+        host.seed(session, Vec::new());
+        Self {
+            root,
+            host,
             session,
-        })
-        .await
-        .unwrap();
-    assert_eq!(reply.status, 200, "{}", reply.body);
-    serde_json::from_value(reply.body).unwrap()
+            service: Arc::new(WorkflowService::new()),
+        }
+    }
+
+    fn scope(&self, diagnostics: Vec<String>) -> Result<(), CallError> {
+        let root = self.root.as_os_str().as_encoded_bytes().to_vec();
+        self.host.script(
+            catalog_reader::RESOLVE_SCOPE_CATALOG,
+            Ok(Packet::new(h::ResolveScopeCatalogResponse {
+                workdir: root.clone(),
+                project_roots: vec![root],
+                runtime_fingerprint: "test-fingerprint".into(),
+                diagnostics,
+                ..Default::default()
+            })),
+        )
+    }
+
+    fn snapshot(&self, value: Option<&WorkflowProjection>) -> Result<(), CallError> {
+        let mut packet =
+            Packet::<h::ReadProjectionResponse, hya_bundle_sdk::AttachmentData>::default();
+        let mut projection = h::ProjectionView {
+            session: Some(h::SessionSummary {
+                session: self.session.to_string(),
+                agent: Some("hya-main".into()),
+                workdir: Some(self.root.as_os_str().as_encoded_bytes().to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if let Some(value) = value {
+            projection.extensions.push(h::ExtensionState {
+                bundle: WORKFLOW_BUNDLE_ID.into(),
+                value: Some(attachment(&mut packet, value)?),
+            });
+        }
+        packet.message.projection = Some(projection);
+        self.host.script(session_store::READ_PROJECTION, Ok(packet))
+    }
+
+    fn recovery_sessions(&self, sessions: Vec<String>) -> Result<(), CallError> {
+        self.host.script(
+            session_store::FIND_SESSIONS_WITH_EXTENSION,
+            Ok(Packet::new(h::FindSessionsWithExtensionResponse {
+                sessions,
+                next_cursor: Vec::new(),
+            })),
+        )
+    }
+
+    fn peer(&self, method: w::HttpMethod, path: &str, status: u32, body: Value) {
+        self.host.peer(
+            "hya/multi-agent",
+            method,
+            path,
+            PeerReply {
+                status,
+                body,
+                offers: vec![],
+            },
+        );
+    }
+
+    fn controller(&self, route_failure: bool, response_status: &str) {
+        let member = SessionId::new();
+        self.peer(w::HttpMethod::Post, "/members/preflight", 200, json!({}));
+        self.peer(
+            w::HttpMethod::Post,
+            "/members/root-activity",
+            200,
+            json!({"id":"activity"}),
+        );
+        self.peer(
+            w::HttpMethod::Delete,
+            "/members/root-activity/activity",
+            200,
+            json!({}),
+        );
+        self.peer(
+            w::HttpMethod::Post,
+            "/members/spawn",
+            200,
+            json!({"session":member,"handle":"main/child","member":MemberId::new()}),
+        );
+        self.peer(w::HttpMethod::Post, &format!("/members/{member}/activate"), 200, json!({
+            "status":response_status, "output_text":"worker evidence", "route_outcomes": if route_failure {
+                json!([{"step":0,"candidate_index":1,"model":"fake/fallback","reasoning":"medium","failure_class":"server"}])
+            } else {
+                json!([])
+            }
+        }));
+        self.peer(
+            w::HttpMethod::Delete,
+            &format!("/members/{member}"),
+            200,
+            json!({}),
+        );
+    }
+
+    fn authorize(&self, count: usize) -> Result<(), CallError> {
+        for _ in 0..count {
+            self.host
+                .script(catalog_reader::AUTHORIZE_AGENT_RUN, Ok(Packet::default()))?;
+        }
+        Ok(())
+    }
+
+    fn fixture_scope(&self) -> Result<(), CallError> {
+        self.snapshot(None)?;
+        self.scope(vec![])?;
+        Ok(())
+    }
+
+    fn terminal(&self, id: WorkflowRunId, status: WorkflowRunStatus) -> Result<(), CallError> {
+        self.snapshot(Some(&WorkflowProjection {
+            run: Some(WorkflowRunProjection {
+                id,
+                status,
+                workflow: test_identity(),
+                request_hash: "fixture".into(),
+                owner: OwnerRunId::new(),
+                stages: vec![],
+                error: None,
+            }),
+            ..Default::default()
+        }))
+    }
+
+    fn events(&self) -> Vec<WorkflowEvent> {
+        self.host
+            .events(self.session)
+            .iter()
+            .filter_map(|record| WorkflowEvent::from_event(&record.event))
+            .collect()
+    }
+
+    async fn run(
+        &self,
+        id: WorkflowRunId,
+        topic: &str,
+    ) -> Result<WorkflowCommandResult, WorkflowControlError> {
+        self.service
+            .execute(
+                &self.host.context(),
+                self.session,
+                WorkflowInvocation::default(),
+                WorkflowCommand::Run {
+                    name: Some("demo".into()),
+                    expected_revision: None,
+                    inputs: BTreeMap::from([("topic".into(), topic.into())]),
+                    run: Some(id),
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    async fn cli(
+        &self,
+        command: &str,
+        session: Option<SessionId>,
+        args: Value,
+    ) -> Result<Value, CallError> {
+        let mut request = Packet::new(b::HandleRequest {
+            api: command.into(),
+            session: session.map(|id| id.to_string()),
+            ..Default::default()
+        });
+        request.message.body = Some(attachment(
+            &mut request,
+            &json!({"cwd":self.root,"args":args}),
+        )?);
+        let api = WorkflowBundleApiHandler::new(self.service.clone());
+        let reply = api.handle(&self.host.context(), request).await?;
+        assert_eq!(reply.message.status, 200);
+        Ok(decode_body(&reply, &reply.message.body)?.unwrap())
+    }
+}
+
+impl Drop for WorkflowHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn test_identity() -> WorkflowIdentity {
+    WorkflowIdentity {
+        source: WorkflowSourceId::new("project:demo.hya.md"),
+        name: "demo".into(),
+        revision: WorkflowRevision::from_bytes([1; 32]),
+    }
 }
 
 #[tokio::test]
-async fn cli_endpoints_print_what_hya_workflow_printed() {
-    let root = test_root("cli");
-    let wf_dir = workflow_project_dir(&root);
-    std::fs::create_dir_all(&wf_dir).unwrap();
-    std::fs::write(wf_dir.join("demo.hya.md"), DEMO_WORKFLOW).unwrap();
-    let runtime = Arc::new(MockHostRuntime::new(root.clone()));
-    let session = SessionId::new();
-    runtime.seed_session(session, "hya-main", &root);
-    runtime.push_reply("planned");
-    runtime.push_reply("executed");
-    let service = Arc::new(WorkflowService::new());
-    service.start(runtime.clone()).await.unwrap();
-    let api = WorkflowBundleApiHandler::new(Arc::clone(&service));
+async fn service_executes_dag_persists_route_outcomes_and_replays_idempotently()
+-> Result<(), CallError> {
+    let f = WorkflowHarness::new("dag-exec", DEMO_WORKFLOW);
+    f.controller(true, "done");
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    let run = WorkflowRunId::new();
+    f.fixture_scope()?;
+    f.terminal(run, WorkflowRunStatus::Completed)?;
+    f.authorize(2)?;
+    f.host.script(
+        busy_leases::ACQUIRE,
+        Ok(Packet::new(h::AcquireResponse { lease: 1 })),
+    )?;
+    f.host.script(busy_leases::RELEASE, Ok(Packet::default()))?;
 
-    let list = cli_call(&api, "cli_list", None, json!({}), &root).await;
-    assert_eq!(list.exit_code, 0, "{list:?}");
-    assert!(list.stdout.starts_with("demo\n"), "{}", list.stdout);
+    let first = f.run(run, "rust").await.unwrap();
     assert!(
-        list.stdout.contains("(Stages: plan, execute)"),
-        "{}",
-        list.stdout
+        matches!(first, WorkflowCommandResult::Run { result } if !result.replayed && result.run.status == WorkflowRunStatus::Completed)
     );
-    let json_list = cli_call(&api, "cli_list", None, json!({ "json": true }), &root).await;
-    let parsed: WorkflowCommandResult = serde_json::from_str(&json_list.stdout).unwrap();
+    let rows = f.host.events(f.session);
+    let stored = historical_run(&rows, run).unwrap();
+    assert_eq!(stored.status, WorkflowRunStatus::Completed);
+    assert_eq!(stored.stages.len(), 2);
     assert!(
-        matches!(parsed, WorkflowCommandResult::List { workflows } if workflows[0].name == "demo")
+        stored
+            .stages
+            .iter()
+            .all(|stage| stage.status == WorkflowStageStatus::Completed)
     );
-    assert!(json_list.stdout.ends_with("}\n"));
-
-    let info = cli_call(&api, "cli_info", None, json!({ "name": "demo" }), &root).await;
-    assert!(
-        info.stdout
-            .contains("execute (after plan) <- Agent `worker` [once]"),
-        "{}",
-        info.stdout
-    );
-    let missing = cli_call(&api, "cli_info", None, json!({ "name": "nope" }), &root).await;
     assert_eq!(
-        (
-            missing.stdout.as_str(),
-            missing.stderr.as_str(),
-            missing.exit_code
-        ),
-        (
-            "",
-            "Error: WORKFLOW_NOT_FOUND: Workflow `nope` was not found\n",
-            1
+        stored.stages[0].route_outcomes[0].failure_class,
+        WorkflowRouteFailureClass::Server
+    );
+    let order: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::WorkflowStageStarted { stage, .. } => Some(format!("start {stage}")),
+            WorkflowEvent::WorkflowStageFinished { stage, .. } => Some(format!("finish {stage}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "start plan",
+            "finish plan",
+            "start execute",
+            "finish execute"
+        ]
+    );
+
+    f.fixture_scope()?;
+    let second = f.run(run, "rust").await.unwrap();
+    assert!(
+        matches!(second, WorkflowCommandResult::Run { result } if result.replayed && result.run == stored)
+    );
+    f.fixture_scope()?;
+    assert!(matches!(
+        f.run(run, "different").await.unwrap_err(),
+        WorkflowControlError::OperationConflict { .. }
+    ));
+    assert_eq!(f.host.events(f.session), rows);
+    f.service.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_recovers_stale_running_workflow_on_restart() -> Result<(), CallError> {
+    let f = WorkflowHarness::new("restart", DEMO_WORKFLOW);
+    let run = WorkflowRunId::new();
+    let stale = OwnerRunId::new();
+    let (session, bundle, kind, payload) =
+        extension_event_parts(WorkflowEvent::WorkflowRunStarted {
+            session: f.session,
+            run,
+            workflow: test_identity(),
+            request_hash: "recorded-hash".into(),
+            owner: stale,
+            stages: vec![],
+        })
+        .unwrap();
+    crate::rpc::append_workflow(&f.host.context(), session, bundle, kind, payload, None).await?;
+    let state = WorkflowProjection {
+        run: historical_run(&f.host.events(f.session), run),
+        ..Default::default()
+    };
+    assert_eq!(
+        state.run.as_ref().unwrap().status,
+        WorkflowRunStatus::Running
+    );
+    f.recovery_sessions(vec![session.to_string()])?;
+    let mut reply = Packet::new(h::ReadExtensionStateResponse::default());
+    reply.message.value = Some(attachment(&mut reply, &state)?);
+    f.host
+        .script(session_store::READ_EXTENSION_STATE, Ok(reply))?;
+    f.service.start(&f.host.context()).await?;
+    let restored = historical_run(&f.host.events(f.session), run).unwrap();
+    assert_eq!(restored.status, WorkflowRunStatus::Interrupted);
+    assert_eq!(restored.error.as_deref(), Some("backend startup recovery"));
+    f.service.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_endpoints_print_what_hya_workflow_printed() -> Result<(), CallError> {
+    let f = WorkflowHarness::new("cli", DEMO_WORKFLOW);
+    f.scope(vec![])?;
+    let list = f.cli("cli_list", None, json!({})).await?;
+    assert!(list["stdout"].as_str().unwrap().contains("demo\n"));
+    assert!(
+        list["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("(Stages: plan, execute)")
+    );
+    f.scope(vec![])?;
+    let list_json = f.cli("cli_list", None, json!({"json":true})).await?;
+    assert!(
+        matches!(serde_json::from_str::<WorkflowCommandResult>(list_json["stdout"].as_str().unwrap()).unwrap(),
+        WorkflowCommandResult::List { workflows } if workflows[0].name == "demo")
+    );
+    f.scope(vec![])?;
+    let info = f.cli("cli_info", None, json!({"name":"demo"})).await?;
+    assert!(
+        info["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("execute (after plan) <- Agent `worker` [once]")
+    );
+    f.scope(vec!["test scope warning".into()])?;
+    let missing = f.cli("cli_info", None, json!({"name":"missing"})).await?;
+    assert_eq!(missing["exit_code"], 1);
+    assert!(
+        missing["stderr"]
+            .as_str()
+            .unwrap()
+            .starts_with("warning: test scope warning\nError: WORKFLOW_NOT_FOUND")
+    );
+    let bad_revision = f
+        .cli(
+            "cli_use",
+            Some(f.session),
+            json!({"name":"demo","revision":"zz"}),
         )
-    );
-
-    let bad_revision = cli_call(
-        &api,
-        "cli_use",
-        Some(session),
-        json!({ "name": "demo", "revision": "zz", "session": session.to_string() }),
-        &root,
-    )
-    .await;
-    assert_eq!(
-        bad_revision.stderr,
-        "Error: invalid Workflow revision `zz`: Workflow revision must contain exactly 64 hexadecimal characters\n"
-    );
-    let selected = cli_call(
-        &api,
-        "cli_use",
-        Some(session),
-        json!({ "name": "demo", "session": session.to_string() }),
-        &root,
-    )
-    .await;
-    assert_eq!(selected.exit_code, 0, "{selected:?}");
+        .await?;
     assert!(
-        selected
-            .stdout
-            .starts_with("selected workflow: demo (revision "),
-        "{}",
-        selected.stdout
+        bad_revision["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("64 hexadecimal characters")
     );
-
-    let nameless = cli_call(
-        &api,
-        "cli_run",
-        Some(session),
-        json!({ "input": ["topic=x"] }),
-        &root,
-    )
-    .await;
+    let nameless = f
+        .cli("cli_run", Some(f.session), json!({"input":["topic=x"]}))
+        .await?;
     assert_eq!(
-        nameless.stderr,
+        nameless["stderr"],
         "Error: workflow run requires NAME unless --session identifies an owning Session\n"
     );
-    let run = cli_call(
-        &api,
-        "cli_run",
-        Some(session),
-        json!({ "input": ["topic=rust"], "session": session.to_string() }),
-        &root,
-    )
-    .await;
+    let run = WorkflowRunId::new();
+    f.terminal(run, WorkflowRunStatus::Completed)?;
+    let state = f.cli("cli_state", Some(f.session), json!({})).await?;
     assert!(
-        run.stdout.starts_with("workflow demo: completed\n"),
-        "{run:?}"
+        state["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("latest run: demo (")
     );
-    assert_eq!((run.stderr.as_str(), run.exit_code), ("", 0));
-
-    let state = cli_call(
-        &api,
-        "cli_state",
-        Some(session),
-        json!({ "session": session.to_string() }),
-        &root,
-    )
-    .await;
-    assert!(
-        state.stdout.contains("latest run: demo ("),
-        "{}",
-        state.stdout
-    );
-    let unknown = cli_call(&api, "cli_state", Some(SessionId::new()), json!({}), &root).await;
-    assert!(
-        unknown
-            .stderr
-            .starts_with("Error: session_not_found: Session `"),
-        "{unknown:?}"
-    );
-
-    service.stop().await.unwrap();
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(state["exit_code"], 0);
+    Ok(())
 }
 
 #[tokio::test]
-async fn cli_list_and_info_read_project_roots_from_a_subdirectory_and_print_diagnostics() {
-    let root = test_root("cli-scope");
-    let (first, second) = (root.join("first"), root.join("second"));
-    let nested = first.join("src/nested");
-    std::fs::create_dir_all(&nested).unwrap();
-    let second_workflows = workflow_project_dir(&second);
-    std::fs::create_dir_all(&second_workflows).unwrap();
-    std::fs::write(second_workflows.join("demo.hya.md"), DEMO_WORKFLOW).unwrap();
-    let runtime = Arc::new(MockHostRuntime::new(root.clone()));
-    {
-        let mut st = runtime.state.lock().unwrap();
-        st.project_roots = vec![first.clone(), second.clone()];
-        st.diagnostics = vec!["project bundle /p/broken: invalid".into()];
-    }
-    let service = Arc::new(WorkflowService::new());
-    service.start(runtime.clone()).await.unwrap();
-    let api = WorkflowBundleApiHandler::new(Arc::clone(&service));
+async fn a_failed_predecessor_skips_its_successor_and_workflow_ends_failed() -> Result<(), CallError>
+{
+    let f = WorkflowHarness::new("dag-failed", DEMO_WORKFLOW);
+    f.controller(false, "failed");
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    let id = WorkflowRunId::new();
+    f.fixture_scope()?;
+    f.terminal(id, WorkflowRunStatus::Failed)?;
+    f.authorize(2)?;
+    f.host.script(
+        busy_leases::ACQUIRE,
+        Ok(Packet::new(h::AcquireResponse { lease: 1 })),
+    )?;
+    f.host.script(busy_leases::RELEASE, Ok(Packet::default()))?;
+    f.run(id, "blocked").await.unwrap();
+    let state = historical_run(&f.host.events(f.session), id).unwrap();
+    assert_eq!(state.status, WorkflowRunStatus::Failed);
+    assert_eq!(state.stages[0].status, WorkflowStageStatus::Failed);
+    assert_eq!(state.stages[1].status, WorkflowStageStatus::Skipped);
+    assert!(state.stages[1].members.is_empty());
+    f.service.stop().await?;
+    Ok(())
+}
 
-    let list = cli_call(&api, "cli_list", None, json!({}), &nested).await;
-    assert_eq!(list.exit_code, 0, "{list:?}");
-    assert!(list.stdout.starts_with("demo\n"), "{}", list.stdout);
-    assert_eq!(list.stderr, "warning: project bundle /p/broken: invalid\n");
-    let missing = cli_call(&api, "cli_info", None, json!({ "name": "nope" }), &nested).await;
+#[tokio::test]
+async fn preflight_refuses_capacity_or_unauthorized_stages_before_durable_admission()
+-> Result<(), CallError> {
+    use hya_bundle_sdk::status::STATUS_PERMISSION_DENIED;
+    let f = WorkflowHarness::new("dag-preflight", DEMO_WORKFLOW);
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    f.fixture_scope()?;
+    f.host.script(
+        catalog_reader::AUTHORIZE_AGENT_RUN,
+        Err(STATUS_PERMISSION_DENIED.into()),
+    )?;
+    assert!(f.run(WorkflowRunId::new(), "blocked").await.is_err());
+    assert!(f.events().is_empty());
+    f.fixture_scope()?;
+    f.authorize(2)?;
+    f.peer(
+        w::HttpMethod::Post,
+        "/members/preflight",
+        409,
+        json!({"error":{"message":"team member capacity exceeded"}}),
+    );
+    let failure = f.run(WorkflowRunId::new(), "blocked").await.unwrap_err();
+    assert!(
+        failure.to_string().contains("capacity exceeded"),
+        "{failure}"
+    );
+    assert!(f.events().is_empty());
+    f.service.stop().await?;
+    Ok(())
+}
+
+fn script_peer(host: &TestHost, response: Value) -> Result<(), CallError> {
+    use hya_bundle_sdk::dispatch::host::extension_registry;
+    let mut packet = Packet::new(h::InvokeBundleApiResponse::default());
+    packet.message.result = Some(w::BundleApiResult {
+        status: 200,
+        body: Some(attachment(&mut packet, &response)?),
+        ..Default::default()
+    });
+    host.script(extension_registry::INVOKE_BUNDLE_API, Ok(packet))
+}
+
+#[tokio::test]
+async fn loop_stage_iterates_until_verifier_accepts() -> Result<(), CallError> {
+    let f = WorkflowHarness::new(
+        "loop-stage",
+        r#"---
+kind: Workflow
+name: demo
+description: Verify a worker before proceeding.
+inputs:
+  topic: Topic to process.
+nodes:
+  refine:
+    agent: worker
+    mode: loop
+    directive: "Refine {{input.topic}}"
+    verify:
+      agent: checker
+      until: Answer says READY.
+      max_iterations: 3
+---
+flowchart TD
+  refine
+"#,
+    );
+    let worker = MemberId::new();
+    let checker1 = MemberId::new();
+    let checker2 = MemberId::new();
+    let member = |member| json!({"session":SessionId::new(),"handle":"main/child","member":member});
+    let output = |text| json!({"status":"done","output_text":text,"route_outcomes":[]});
+    for response in [
+        json!({}),
+        json!({"id":"activity"}),
+        member(worker),
+        output("draft"),
+        member(checker1),
+        output(r#"{"met":false,"reason":"missing READY"}"#),
+        json!({}),
+        output("READY"),
+        member(checker2),
+        output(r#"{"met":true,"reason":"verified READY"}"#),
+        json!({}),
+        json!({}),
+        json!({}),
+    ] {
+        script_peer(&f.host, response)?;
+    }
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    let run = WorkflowRunId::new();
+    f.fixture_scope()?;
+    f.terminal(run, WorkflowRunStatus::Completed)?;
+    f.authorize(2)?;
+    f.host.script(
+        busy_leases::ACQUIRE,
+        Ok(Packet::new(h::AcquireResponse { lease: 1 })),
+    )?;
+    f.host.script(busy_leases::RELEASE, Ok(Packet::default()))?;
+    f.run(run, "answer").await.unwrap();
+    let projection = historical_run(&f.host.events(f.session), run).unwrap();
+    assert_eq!(projection.status, WorkflowRunStatus::Completed);
+    let links: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::WorkflowStageMemberLinked {
+                member,
+                role,
+                iteration,
+                ..
+            } => Some((member, role, iteration)),
+            _ => None,
+        })
+        .collect();
+    use crate::model::WorkflowMemberRole::{Verifier, Worker};
     assert_eq!(
-        (missing.stderr.as_str(), missing.exit_code),
-        (
-            "warning: project bundle /p/broken: invalid\nError: WORKFLOW_NOT_FOUND: Workflow `nope` was not found\n",
-            1
+        links,
+        [
+            (worker, Worker, 0),
+            (checker1, Verifier, 0),
+            (worker, Worker, 1),
+            (checker2, Verifier, 1)
+        ]
+    );
+    f.service.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_activity_is_released_before_the_finished_run_is_returned() -> Result<(), CallError> {
+    let f = WorkflowHarness::new("activity", DEMO_WORKFLOW);
+    f.controller(false, "done");
+    f.peer(
+        w::HttpMethod::Delete,
+        "/members/root-activity/activity",
+        503,
+        json!({"error":{"message":"root activity release failed"}}),
+    );
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    let run = WorkflowRunId::new();
+    f.fixture_scope()?;
+    f.terminal(run, WorkflowRunStatus::Completed)?;
+    f.authorize(2)?;
+    f.host.script(
+        busy_leases::ACQUIRE,
+        Ok(Packet::new(h::AcquireResponse { lease: 1 })),
+    )?;
+    f.host.script(busy_leases::RELEASE, Ok(Packet::default()))?;
+    let error = f.run(run, "answer").await.unwrap_err();
+    assert!(
+        error.to_string().contains("root activity release failed"),
+        "{error}"
+    );
+    assert_eq!(
+        historical_run(&f.host.events(f.session), run)
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Completed
+    );
+    f.service.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fan_out_starts_both_ancestors_before_admitting_the_join() -> Result<(), CallError> {
+    let source = DEMO_WORKFLOW
+        .replace(
+            "  execute:\n",
+            "  review:\n    agent: checker\n    directive: Review.\n  execute:\n",
         )
-    );
-    service.stop().await.unwrap();
-    let _ = std::fs::remove_dir_all(&root);
+        .replace(
+            "  plan --> execute",
+            "  plan --> execute\n  review --> execute",
+        );
+    let f = WorkflowHarness::new("dag-join", &source);
+    f.controller(false, "done");
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    let run = WorkflowRunId::new();
+    f.fixture_scope()?;
+    f.terminal(run, WorkflowRunStatus::Completed)?;
+    f.authorize(3)?;
+    f.host.script(
+        busy_leases::ACQUIRE,
+        Ok(Packet::new(h::AcquireResponse { lease: 1 })),
+    )?;
+    f.host.script(busy_leases::RELEASE, Ok(Packet::default()))?;
+    f.run(run, "answer").await.unwrap();
+    let order: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::WorkflowStageStarted { stage, .. } => Some((stage, true)),
+            WorkflowEvent::WorkflowStageFinished { stage, .. } => Some((stage, false)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order[0], ("plan".into(), true));
+    assert_eq!(order[1], ("review".into(), true));
+    assert!(order[2..4].iter().all(|(_, start)| !start));
+    assert_eq!(order[4], ("execute".into(), true));
+    assert_eq!(order[5], ("execute".into(), false));
+    f.service.stop().await?;
+    Ok(())
 }
 
-/// A run whose future is dropped (a cancelled turn) still releases the
-/// lead's root-activity lease; an ended one releases it once.
 #[tokio::test]
-async fn a_dropped_root_activity_releases_the_lead() {
-    let mock = Arc::new(MockHostRuntime::new(std::env::temp_dir()));
-    let runtime: Arc<dyn HostRuntime> = mock.clone();
-    let lead = SessionId::new();
-    let ended = crate::dag::members::root_activity(&runtime, lead)
+async fn bundle_api_handler_serves_workflows_state_and_commands() -> Result<(), CallError> {
+    let f = WorkflowHarness::new("api", DEMO_WORKFLOW);
+    let api = WorkflowBundleApiHandler::new(f.service.clone());
+    f.scope(vec![])?;
+    let reply = api
+        .handle(
+            &f.host.context(),
+            Packet::new(b::HandleRequest {
+                api: "list_workflows".into(),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let list: Value = decode_body(&reply, &reply.message.body)?.unwrap();
+    assert_eq!(list["workflows"][0]["name"], "demo");
+    f.snapshot(None)?;
+    let reply = api
+        .handle(
+            &f.host.context(),
+            Packet::new(b::HandleRequest {
+                api: "get_workflow_state".into(),
+                session: Some(f.session.to_string()),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let state: Value = decode_body(&reply, &reply.message.body)?.unwrap();
+    assert_eq!(state, json!({}));
+    let mut request = Packet::new(b::HandleRequest {
+        api: "submit_workflow_command".into(),
+        session: Some(f.session.to_string()),
+        ..Default::default()
+    });
+    request.message.body = Some(attachment(&mut request, &json!({"state":{}}))?);
+    f.snapshot(None)?;
+    let reply = api.handle(&f.host.context(), request).await?;
+    let result: Value = decode_body(&reply, &reply.message.body)?.unwrap();
+    assert_eq!(reply.message.status, 200, "{result}");
+    assert_eq!(result, json!({"state":{}}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_without_a_started_service_reports_no_session() -> Result<(), CallError> {
+    use hya_bundle_sdk::tools::{Tool, ToolRequest};
+    let host = TestHost::new(WORKFLOW_BUNDLE_ID);
+    let tool = WorkflowTool::new(Arc::new(WorkflowService::new()));
+    let mut packet = Packet::new(w::Empty {});
+    let args = attachment(&mut packet, &json!({"action":"list"}))?;
+    let request = ToolRequest {
+        message: b::ToolBatchItem {
+            call: Some(w::ToolInvocation {
+                arguments: Some(args),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        attachments: &packet.attachments,
+    };
+    let error = tool
+        .execute(&host.context(), 1, request)
         .await
+        .err()
         .unwrap();
-    ended.end().await;
-    drop(
-        crate::dag::members::root_activity(&runtime, lead)
-            .await
-            .unwrap(),
-    );
-    for _ in 0..100 {
-        if mock.state.lock().unwrap().released_activities.len() == 2 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    assert_eq!(error.code, hya_bundle_sdk::status::STATUS_INTERNAL);
+    assert_eq!(error.message, "workflow tool requires a session");
+    Ok(())
+}
+
+#[test]
+fn workflow_user_dir_honors_hya_config_home_and_xdg_config_home() {
+    use crate::catalog::workflow_user_dir_from;
+    use std::ffi::OsStr;
     assert_eq!(
-        mock.state.lock().unwrap().released_activities,
-        ["lease", "lease"]
+        workflow_user_dir_from(
+            Some(OsStr::new("/hya")),
+            Some(OsStr::new("/xdg")),
+            Some(PathBuf::from("/home/user"))
+        ),
+        Some(PathBuf::from("/hya/workflows"))
     );
+    assert_eq!(
+        workflow_user_dir_from(
+            None,
+            Some(OsStr::new("/xdg")),
+            Some(PathBuf::from("/home/user"))
+        ),
+        Some(PathBuf::from("/xdg/hya/workflows"))
+    );
+    assert_eq!(
+        workflow_user_dir_from(None, None, Some(PathBuf::from("/home/user"))),
+        Some(PathBuf::from("/home/user/.config/hya/workflows"))
+    );
+}
+
+#[test]
+fn workflow_service_caches_compiled_catalog_until_sources_change() {
+    let f = WorkflowHarness::new("cache", DEMO_WORKFLOW);
+    let roots = WorkflowCatalogRoots::for_scope(Some(&f.root), std::slice::from_ref(&f.root));
+    let first = f.service.cached_catalog(roots.clone(), &[]);
+    assert!(Arc::ptr_eq(
+        &first,
+        &f.service.cached_catalog(roots.clone(), &[])
+    ));
+    let source =
+        DEMO_WORKFLOW.replace("Execute {{input.topic}}", "Execute the new {{input.topic}}");
+    std::fs::write(workflow_project_dir(&f.root).join("demo.hya.md"), source).unwrap();
+    let changed = f.service.cached_catalog(roots, &[]);
+    assert!(!Arc::ptr_eq(&first, &changed));
+    let revision = |catalog: &WorkflowCatalog| catalog.resolve("demo").unwrap().identity().revision;
+    assert_ne!(revision(&first), revision(&changed));
+}
+
+#[tokio::test]
+async fn cli_list_and_info_read_project_roots_from_a_subdirectory_and_print_diagnostics()
+-> Result<(), CallError> {
+    let f = WorkflowHarness::new("multi-root", DEMO_WORKFLOW);
+    let nested = f.root.join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    let api = WorkflowBundleApiHandler::new(f.service.clone());
+    for (op, args) in [
+        ("cli_list", json!({})),
+        ("cli_info", json!({"name":"demo"})),
+    ] {
+        f.host.script(
+            catalog_reader::RESOLVE_SCOPE_CATALOG,
+            Ok(Packet::new(h::ResolveScopeCatalogResponse {
+                workdir: nested.as_os_str().as_encoded_bytes().to_vec(),
+                project_roots: vec![f.root.as_os_str().as_encoded_bytes().to_vec()],
+                runtime_fingerprint: "test-fingerprint".into(),
+                diagnostics: vec!["a declined project bundle".into()],
+                ..Default::default()
+            })),
+        )?;
+        let mut request = Packet::new(b::HandleRequest {
+            api: op.into(),
+            ..Default::default()
+        });
+        request.message.body = Some(attachment(
+            &mut request,
+            &json!({"cwd":nested,"args":args}),
+        )?);
+        let reply = api.handle(&f.host.context(), request).await?;
+        let body: Value = decode_body(&reply, &reply.message.body)?.unwrap();
+        assert_eq!(body["exit_code"], 0, "{body}");
+        assert!(body["stdout"].as_str().unwrap().starts_with("demo"));
+        assert_eq!(body["stderr"], "warning: a declined project bundle\n");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_does_not_interrupt_work_owned_by_the_current_runtime() -> Result<(), CallError> {
+    let f = WorkflowHarness::new("current-owner", DEMO_WORKFLOW);
+    let context = f.host.context();
+    let current_owner = crate::rpc::owner(&context).await?.unwrap();
+    let id = WorkflowRunId::new();
+    let (session, bundle, kind, payload) =
+        extension_event_parts(WorkflowEvent::WorkflowRunStarted {
+            session: f.session,
+            run: id,
+            workflow: test_identity(),
+            request_hash: "active".into(),
+            owner: current_owner,
+            stages: vec![],
+        })
+        .unwrap();
+    crate::rpc::append_workflow(&context, session, bundle, kind, payload, None).await?;
+    let state = WorkflowProjection {
+        run: historical_run(&f.host.events(f.session), id),
+        ..Default::default()
+    };
+    f.recovery_sessions(vec![session.to_string()])?;
+    let mut reply = Packet::new(h::ReadExtensionStateResponse::default());
+    reply.message.value = Some(attachment(&mut reply, &state)?);
+    f.host
+        .script(session_store::READ_EXTENSION_STATE, Ok(reply))?;
+    f.service.start(&context).await?;
+    assert_eq!(f.events().len(), 1);
+    assert_eq!(
+        historical_run(&f.host.events(f.session), id)
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Running
+    );
+    f.service.stop().await?;
+    Ok(())
 }

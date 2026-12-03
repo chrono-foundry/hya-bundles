@@ -1,5 +1,6 @@
 """Build an artifact inventory alongside the portable or native packages."""
 import ctypes
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,17 @@ def verify_abi_pin(snapshot):
             f"SDK abi_contract_digest {snapshot.get('abi_contract_digest')!r} "
             f"!= pinned {pin['abi_contract_digest']!r}"
         )
+
+
+def verify_v2_digest(lib, snapshot, bundle_id):
+    symbol = lib.hya_native_abi_v2
+    # The ABI export fills caller-owned storage with the 32 byte digest.
+    digest = (ctypes.c_ubyte * 32)()
+    symbol.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+    symbol.restype = None
+    symbol(digest)
+    if bytes(digest).hex() != snapshot["abi_digest"]:
+        raise ValueError(f"{bundle_id}: ABI digest differs from the SDK")
 
 
 def main():
@@ -66,27 +78,49 @@ def main():
         if native:
             library = libraries[(manifest.parent / runtime["crate_dir"] / "Cargo.toml").resolve()]
             lib = ctypes.CDLL(str(library))
-            symbol = lib.hya_native_abi_v2
-            # The ABI export fills caller-owned storage with the 32 byte digest.
-            digest = (ctypes.c_ubyte * 32)()
-            symbol.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
-            symbol.restype = None
-            symbol(digest)
-            if bytes(digest).hex() != snapshot["abi_digest"]:
-                raise ValueError(f"{bundle_id}: ABI digest differs from the SDK")
+            abi = runtime["abi_version"]
+            if abi == 2:
+                verify_v2_digest(lib, snapshot, bundle_id)
+            elif abi == 3:
+                getattr(lib, "hya_v3_entry")
+            else:
+                raise ValueError(f"{bundle_id}: unsupported native ABI {abi}")
             run(xtask, "package-native-tool-library", manifest.parent, library, artifact)
         else:
-            run(xtask, "package-bundle", manifest.parent, artifact)
-        records.append(dict(id=bundle_id, version=identity["version"],
-                            summary=bundle.get("description", identity.get("description", "")),
-                            capabilities=runtime.get("capabilities", []), runtime_kind=kind,
-                            has_tui="tui" in bundle, requires=bundle.get("requires", []),
-                            subdir=str(manifest.parent), crate_dir=runtime.get("crate_dir"),
-                            filename=filename))
+            if hya := os.environ.get("HYA_BIN"):
+                run(hya, "bundle", "pack", manifest.parent, artifact)
+            else:
+                run(xtask, "package-bundle", manifest.parent, artifact)
+        if native and abi == 3 and (hya := os.environ.get("HYA_BIN")):
+            run(hya, "bundle", "verify", artifact)
+        if not native and "abi_version" in runtime:
+            raise ValueError(f"{bundle_id}: portable bundles cannot declare a native ABI")
+        record = dict(
+            id=bundle_id, version=identity["version"],
+            summary=bundle.get("description", identity.get("description", "")),
+            capabilities=runtime.get("capabilities", []), runtime_kind=kind,
+            has_tui="tui" in bundle, requires=bundle.get("requires", []),
+            subdir=str(manifest.parent), crate_dir=runtime.get("crate_dir"), filename=filename,
+        )
+        if native:
+            record["abi_version"] = abi
+            if abi == 3:
+                record.update({key: runtime[key] for key in
+                               ("encoding", "required_interfaces", "optional_interfaces")
+                               if key in runtime})
+        records.append(record)
     expected = 19 if native else 12
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")
+    paths = sorted(dist.glob("*.hyabundle")) + sorted(dist.glob("inventory-*.json"))
+    with (dist / "SHA256SUMS").open("w") as checksums:
+        for path in paths:
+            digest = sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            checksums.write(f"{digest.hexdigest()}  {path.name}\n")
 
 
 if __name__ == "__main__":

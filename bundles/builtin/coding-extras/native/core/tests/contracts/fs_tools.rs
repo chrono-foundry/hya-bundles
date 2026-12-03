@@ -2,10 +2,12 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use hya_tool::{Action, ToolCtx, ToolError};
+use hya_bundle_native_v3::testing::TestToolContext as ToolCtx;
+use hya_bundle_sdk::Action;
+use hya_bundle_sdk::ToolError;
 use serde_json::json;
 
-use crate::common::{TempDirGuard, allow, ctx_with, deny, tempdir};
+use super::common::{TempDirGuard, allow, ctx_with, deny, tempdir};
 
 const MAX_GLOB_BYTES: usize = 4096;
 
@@ -28,7 +30,7 @@ async fn ls_lists_entries_with_type_size_default_cwd_and_permission() {
     let _guard = TempDirGuard::new(&dir);
     tokio::fs::write(dir.join("a.txt"), "hello").await.unwrap();
     tokio::fs::create_dir_all(dir.join("sub")).await.unwrap();
-    let ls = crate::coding_extras_registry().get("ls").unwrap();
+    let ls = super::coding_extras_registry().get("ls").unwrap();
 
     let ctx = ctx_with(vec![allow(Action::Read, "/**")], dir.clone());
     let out = ls.execute(&ctx, json!({ "path": dir })).await.unwrap();
@@ -74,7 +76,7 @@ async fn find_matches_relative_absolute_and_blocks_external_paths() {
     tokio::fs::write(outside.join("secret.txt"), "s")
         .await
         .unwrap();
-    let find = crate::coding_extras_registry().get("find").unwrap();
+    let find = super::coding_extras_registry().get("find").unwrap();
 
     let ctx = ctx_with(
         vec![
@@ -130,7 +132,7 @@ async fn glob_matching_negated_classes_cap_boundary_cancellation_and_validation(
     for name in ["a.txt", "b.txt", "c.txt"] {
         tokio::fs::write(dir.join(name), "x\n").await.unwrap();
     }
-    let glob = crate::coding_extras_registry().get("glob").unwrap();
+    let glob = super::coding_extras_registry().get("glob").unwrap();
     let ctx = search_ctx(dir.clone());
 
     // OpenCode output shape & rejects file target.
@@ -237,7 +239,7 @@ async fn glob_authorizes_external_path_before_metadata_probe() {
         ],
         dir,
     );
-    let glob = crate::coding_extras_registry().get("glob").unwrap();
+    let glob = super::coding_extras_registry().get("glob").unwrap();
     assert!(matches!(
         glob.execute(&ctx, json!({ "pattern": "*.txt", "path": nested }))
             .await,

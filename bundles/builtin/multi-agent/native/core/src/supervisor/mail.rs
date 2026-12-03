@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use hya_bundle::ApiMethod;
-use hya_proto::SessionId;
-use hya_runtime_abi::{BundleApiInvocation, HostError, HostRuntime};
+use crate::runtime_types::{BundleApiInvocation, HostError, HostRuntime};
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::bundle::ApiMethod;
 use serde_json::{Value, json};
 
-use hya_proto::{Event, EventSeq};
+use hya_bundle_sdk::{Event, EventSeq};
 
 use crate::contract::{SEND_PATH, SEND_PREPARE_PATH};
 use crate::model::CHANNELS_BUNDLE_ID;
@@ -25,7 +25,9 @@ async fn post_send(
     session: SessionId,
     body: Value,
 ) -> Result<Value, HostError> {
-    post(host, session, SEND_PATH, body).await
+    post(host, session, SEND_PATH, body)
+        .await
+        .map(|reply| reply.body)
 }
 
 async fn post(
@@ -33,7 +35,7 @@ async fn post(
     session: SessionId,
     path: &str,
     body: Value,
-) -> Result<Value, HostError> {
+) -> Result<crate::runtime_types::BundleApiResult, HostError> {
     let reply = host
         .extension_registry()
         .invoke_bundle_api(BundleApiInvocation {
@@ -46,7 +48,7 @@ async fn post(
         })
         .await?;
     if (200..300).contains(&reply.status) {
-        return Ok(reply.body);
+        return Ok(reply);
     }
     let message = reply
         .body
@@ -112,6 +114,12 @@ pub async fn steer(
 pub struct Prepared {
     /// Root-log events sending the mail.
     pub events: Vec<Event>,
+    /// Host-issued grants for these events.
+    pub grants: Vec<(
+        SessionId,
+        Event,
+        hya_bundle_sdk::wire::PreparedEventCapability,
+    )>,
     /// The root sequence the mail was decided on.
     pub expect: (SessionId, EventSeq),
     /// Each mail's `/send` reply, in order.
@@ -143,12 +151,13 @@ pub async fn prepare(
     let decode = |error: serde_json::Error| {
         HostError::Internal(format!("hya/agent-channels prepared mail: {error}"))
     };
-    let events = serde_json::from_value(reply["events"].clone()).map_err(decode)?;
+    let events = serde_json::from_value(reply.body["events"].clone()).map_err(decode)?;
     let (root, seq): (SessionId, u64) =
-        serde_json::from_value(reply["expect"][0].clone()).map_err(decode)?;
-    let replies = serde_json::from_value(reply["replies"].clone()).map_err(decode)?;
+        serde_json::from_value(reply.body["expect"][0].clone()).map_err(decode)?;
+    let replies = serde_json::from_value(reply.body["replies"].clone()).map_err(decode)?;
     Ok(Prepared {
         events,
+        grants: reply.prepared,
         expect: (root, EventSeq(seq)),
         replies,
     })

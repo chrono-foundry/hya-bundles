@@ -7,9 +7,10 @@
 //! bundle.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use hya_proto::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId, ToolCallId};
-use hya_runtime_abi::HostError;
+use crate::runtime_types::HostError;
+use hya_bundle_sdk::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId, ToolCallId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -595,7 +596,7 @@ pub struct Inbox {
     pub base: u64,
     /// Messages from `base` on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mail: Vec<MailMessage>,
+    pub mail: Arc<Vec<MailMessage>>,
 }
 
 impl Inbox {
@@ -625,22 +626,22 @@ impl Inbox {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TeamState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<MemberProjection>,
+    pub members: Arc<Vec<MemberProjection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<HandoffProjection>,
+    pub handoff: Option<Arc<HandoffProjection>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub roster: BTreeMap<String, RosterEntry>,
+    pub roster: Arc<BTreeMap<String, RosterEntry>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub archived: BTreeMap<String, ArchivedEntry>,
+    pub archived: Arc<BTreeMap<String, ArchivedEntry>>,
     /// Observed channel membership.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub channels: BTreeMap<String, ChannelView>,
+    pub channels: Arc<BTreeMap<String, ChannelView>>,
     /// Observed inboxes by handle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inboxes: BTreeMap<String, Inbox>,
+    pub inboxes: Arc<BTreeMap<String, Inbox>>,
     /// Observed `mail_consumed` cursors by handle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub cursors: BTreeMap<String, u64>,
+    pub cursors: Arc<BTreeMap<String, u64>>,
 }
 
 impl TeamState {

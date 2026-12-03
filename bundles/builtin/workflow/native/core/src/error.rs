@@ -1,7 +1,7 @@
 //! Error types and stable error-code mappings for `hya/workflow`.
 
-use hya_proto::SessionId;
-use hya_runtime_abi::HostError;
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::{CallError, status::STATUS_UNAVAILABLE};
 use thiserror::Error;
 
 use crate::compile::{WorkflowCompileError, WorkflowRenderError};
@@ -51,7 +51,7 @@ pub enum WorkflowError {
     },
     /// Host runtime failure during preflight or execution.
     #[error(transparent)]
-    Host(#[from] HostError),
+    Host(#[from] CallError),
 }
 
 /// Stable workflow control failures shared by tool, CLI, HTTP, and SDK surfaces.
@@ -128,7 +128,7 @@ pub enum WorkflowControlError {
     Execution(String),
     /// Host runtime failure.
     #[error(transparent)]
-    Host(#[from] HostError),
+    Host(#[from] CallError),
 }
 
 impl WorkflowControlError {
@@ -188,7 +188,9 @@ pub fn map_workflow_preflight_error(error: WorkflowError) -> WorkflowControlErro
         | WorkflowError::Compile(_)
         | WorkflowError::Invalid { .. } => WorkflowControlError::InvalidSource(detail),
         WorkflowError::CapacityExceeded(msg) => WorkflowControlError::Overloaded(msg),
-        WorkflowError::Host(HostError::Unavailable(msg)) => WorkflowControlError::Overloaded(msg),
+        WorkflowError::Host(err) if err.code == STATUS_UNAVAILABLE => {
+            WorkflowControlError::Overloaded(err.message)
+        }
         WorkflowError::Host(error) => WorkflowControlError::Host(error),
         WorkflowError::MaxDepth => WorkflowControlError::Execution(detail),
     }
@@ -204,7 +206,9 @@ pub fn map_workflow_error_with_detail(
         WorkflowError::Unauthorized { .. } => WorkflowControlError::Unauthorized(detail),
         WorkflowError::Render(_) => WorkflowControlError::InvalidInput(detail),
         WorkflowError::CapacityExceeded(msg) => WorkflowControlError::Overloaded(msg),
-        WorkflowError::Host(HostError::Unavailable(msg)) => WorkflowControlError::Overloaded(msg),
+        WorkflowError::Host(err) if err.code == STATUS_UNAVAILABLE => {
+            WorkflowControlError::Overloaded(err.message)
+        }
         WorkflowError::Host(error) => WorkflowControlError::Host(error),
         WorkflowError::MaxDepth
         | WorkflowError::Source { .. }

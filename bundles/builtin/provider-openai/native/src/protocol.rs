@@ -1,13 +1,14 @@
 //! The ChatGPT Codex subscription protocol: the Responses wire with Codex
 //! session headers and model list.
 
-use hya_proto::{MessageId, SessionId};
-use hya_provider::catalog_discovery::{
+use hya_bundle_sdk::{MessageId, SessionId};
+use hya_provider_openai_core::codec::catalog_discovery::{
     NAME_KEYS, RowShape, append_query, models_resource_url, parse_rows,
 };
-use hya_provider::{
-    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, Protocol,
-    ProviderError, ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential, bearer_header,
+use hya_provider_openai_core::codec::{
+    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, MessageContext,
+    MessageRows, Protocol, ProviderError, ReasoningEffort, RequestHeader, RequestPurpose,
+    RouteCredential, bearer_header,
 };
 use hya_provider_openai_core::{
     OpenAiResponsesProtocol, RESPONSES_MIN_OUTPUT_TOKENS, ResponsesCompactWire, level_labels,
@@ -46,15 +47,11 @@ impl Protocol for OpenAiCodexProtocol {
             .and_then(|credential| credential.account_id.as_deref())
             .filter(|account| !account.is_empty())
         {
-            headers.push(RequestHeader::new("chatgpt-account-id", account, true));
+            headers.push(RequestHeader::new("chatgpt-account-id", account));
         }
         if purpose == RequestPurpose::Catalog {
-            headers.push(RequestHeader::new(
-                "openai-beta",
-                "responses=experimental",
-                false,
-            ));
-            headers.push(RequestHeader::new("user-agent", "codex_cli_rs", false));
+            headers.push(RequestHeader::new("openai-beta", "responses=experimental"));
+            headers.push(RequestHeader::new("user-agent", "codex_cli_rs"));
         }
         headers
     }
@@ -94,7 +91,7 @@ impl Protocol for OpenAiCodexProtocol {
         parse_rows(payload, &CODEX_ROWS)
     }
 
-    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
+    fn reasoning_replay_policy(&self) -> hya_provider_openai_core::codec::ReasoningReplayPolicy {
         OpenAiResponsesProtocol.reasoning_replay_policy()
     }
 
@@ -102,17 +99,25 @@ impl Protocol for OpenAiCodexProtocol {
         OpenAiResponsesProtocol.reasoning_variant_labels()
     }
 
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        OpenAiResponsesProtocol.encode(req)
+    fn history_field(&self) -> &'static str {
+        OpenAiResponsesProtocol.history_field()
     }
 
-    fn encode_for_model(
+    fn encode_message(
+        &self,
+        message: &hya_bundle_sdk::Message,
+        context: &MessageContext<'_>,
+    ) -> Result<MessageRows, ProviderError> {
+        OpenAiResponsesProtocol.encode_message(message, context)
+    }
+
+    fn encode_fields(
         &self,
         req: &CompletionRequest,
-        output_limit: Option<u32>,
-        images: bool,
+        limit: Option<u32>,
+        replayed: bool,
     ) -> Result<Value, ProviderError> {
-        OpenAiResponsesProtocol.encode_for_model(req, output_limit, images)
+        OpenAiResponsesProtocol.encode_fields(req, limit, replayed)
     }
 
     fn decoder(

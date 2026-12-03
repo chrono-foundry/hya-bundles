@@ -1,7 +1,6 @@
 //! Private native hashline runtime shared by filesystem coding tools.
 //!
-//! This module is intentionally not exported from `hya-tool`. The source-derived
-//! behavior follows `pi-hashline-edit` 0.8.3 at git head
+//! The source-derived behavior follows `pi-hashline-edit` 0.8.3 at git head
 //! `ba7db9943d0f58499b24c1f6bd64722580f772a5` (MIT, tarball SHA-1
 //! `8985f24c3493be375cc225a5522ed54de8daabc9`). Adapters own permissions,
 //! events, and wire JSON; this module owns only pure hashline preparation,
@@ -11,15 +10,16 @@ mod apply;
 mod fs;
 mod hash;
 mod merge;
+mod paged;
 mod state;
 
 use self::apply::ApplyOutcome;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use hya_proto::SessionId;
+use hya_bundle_sdk::SessionId;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::MutexGuard;
@@ -271,6 +271,23 @@ pub(super) struct ReadResult {
     /// Bounded decoding and line-ending warnings.
     pub(super) warnings: Vec<String>,
 }
+impl ReadResult {
+    fn from_format(path: PathBuf, formatted: ReadFormat, warnings: Vec<String>) -> Self {
+        Self {
+            path,
+            output: formatted.output,
+            content: formatted.content,
+            line_start: formatted.line_start,
+            line_end: formatted.line_end,
+            total_lines: formatted.total_lines,
+            truncated: formatted.truncated,
+            next_offset: formatted.next_offset,
+            first_line_exceeds_limit: formatted.first_line_exceeds_limit,
+            warnings,
+        }
+    }
+}
+
 /// Normalized text and filesystem facts prepared for one Grep file group.
 pub(super) struct GrepText {
     /// Lexical path supplied by the adapter.
@@ -481,6 +498,39 @@ impl HashlineRuntime {
                 MutationBeginError::Io(error) => ReadRuntimeError::Io(error),
                 MutationBeginError::Cancelled => ReadRuntimeError::Cancelled,
             })?;
+        // Keep large read windows bounded and retain recoverable historical text
+        // on disk when it fits the original snapshot size limit.
+        let file_bytes = tokio::fs::metadata(&locked.resolved.path)
+            .await
+            .map_err(ReadRuntimeError::Io)?
+            .len();
+        if file_bytes > paged::SNAPSHOT_FILE_BYTES as u64 {
+            let path = locked.resolved.path.clone();
+            let scan_cancel = cancel.clone();
+            let retain_snapshot = !raw && file_bytes <= paged::MAX_SPOOLED_BYTES as u64;
+            let page = tokio::task::spawn_blocking(move || {
+                paged::read(&path, offset, limit, raw, &scan_cancel, retain_snapshot)
+            })
+            .await
+            .map_err(|error| ReadRuntimeError::Io(io::Error::other(error)))??;
+            if cancel.is_cancelled() {
+                return Err(ReadRuntimeError::Cancelled);
+            }
+            if !raw {
+                let key = state::StateKey::new(session, workdir, &locked.resolved.path);
+                self.with_state(|state| {
+                    state.reset_after_non_raw_read(&key);
+                    if let Some(snapshot) = page.snapshot {
+                        state.remember_spooled(key, snapshot.file, snapshot.bytes, snapshot.digest);
+                    }
+                });
+            }
+            return Ok(ReadResult::from_format(
+                requested_path.to_owned(),
+                page.format,
+                page.warnings,
+            ));
+        }
         let loaded = fs::load_resolved_text(requested_path, &locked.resolved)
             .await
             .map_err(ReadRuntimeError::Io)?;
@@ -497,18 +547,11 @@ impl HashlineRuntime {
         if !raw {
             self.reset_and_remember(&key, &loaded.text);
         }
-        Ok(ReadResult {
-            path: loaded.requested_path,
-            output: formatted.output,
-            content: formatted.content,
-            line_start: formatted.line_start,
-            line_end: formatted.line_end,
-            total_lines: formatted.total_lines,
-            truncated: formatted.truncated,
-            next_offset: formatted.next_offset,
-            first_line_exceeds_limit: formatted.first_line_exceeds_limit,
+        Ok(ReadResult::from_format(
+            loaded.requested_path,
+            formatted,
             warnings,
-        })
+        ))
     }
     /// Load normalized Grep text through the shared resolved-target policy.
     pub(super) async fn load_text_for_grep(
@@ -797,8 +840,8 @@ impl HashlineRuntime {
     }
 
     /// Return newest-first snapshots for one complete isolated target key.
-    fn snapshots(&self, key: &state::StateKey) -> Vec<Arc<str>> {
-        self.with_state(|state| state.snapshots(key))
+    fn snapshots(&self, key: &state::StateKey) -> Vec<state::SnapshotVersion> {
+        self.with_state(|state| state.versions(key))
     }
 
     /// Return whether one payload is a successful duplicate on current bytes.
@@ -968,7 +1011,13 @@ impl<'runtime> HashlineMutation<'runtime> {
         const CONFLICT_NOTE: &str = "(Recovery attempted: your anchors match an older read of this file, but replaying that edit conflicts with changes made since. Re-read to get current anchors.)";
 
         let mut candidate_applied = false;
-        for base in self.runtime.snapshots(&self.key) {
+        for snapshot in self.runtime.snapshots(&self.key) {
+            let base = snapshot.load().map_err(|error| {
+                HashlineError::new(
+                    "E_STALE_ANCHOR",
+                    format!("Unable to read the historical snapshot: {error}"),
+                )
+            })?;
             let Ok(mut candidate) = self.runtime.apply_hashline_edits(&base, request) else {
                 continue;
             };
@@ -1342,6 +1391,25 @@ pub(super) fn format_read(
     limit: usize,
     raw: bool,
 ) -> Result<ReadFormat, HashlineError> {
+    let lines = hash::visible_line_slices(text);
+    format_page(
+        lines.len(),
+        offset,
+        limit,
+        raw,
+        |index| (lines[index], false),
+        |index| hash::compute_line_hash_with_width(&lines, index, DEFAULT_HASH_LENGTH),
+    )
+}
+
+fn format_page<'a>(
+    total_lines: usize,
+    offset: usize,
+    limit: usize,
+    raw: bool,
+    line_at: impl Fn(usize) -> (&'a str, bool),
+    line_hash: impl Fn(usize) -> Result<String, HashlineError>,
+) -> Result<ReadFormat, HashlineError> {
     if offset == 0 || limit == 0 {
         return Err(HashlineError::new(
             "E_BAD_READ",
@@ -1349,8 +1417,6 @@ pub(super) fn format_read(
         ));
     }
 
-    let lines = hash::visible_line_slices(text);
-    let total_lines = lines.len();
     if total_lines == 0 {
         if offset != 1 {
             return Err(HashlineError::new(
@@ -1387,19 +1453,18 @@ pub(super) fn format_read(
     let requested_end = start_index
         .saturating_add(limit.min(DEFAULT_READ_LIMIT))
         .min(total_lines);
-    let selected = &lines[start_index..requested_end];
     let line_number_width = uncapped_requested_end.to_string().len();
     let mut emitted_count = 0usize;
     let mut truncated_by_bytes = false;
     let mut rendered = String::new();
     let mut content = String::new();
-    for (position, line) in selected.iter().enumerate() {
-        let line_number = offset + position;
+    for index in start_index..requested_end {
+        let line_number = index + 1;
+        let (line, oversized) = line_at(index);
         let hash_prefix = if raw {
             None
         } else {
-            let hash =
-                hash::compute_line_hash_with_width(&lines, line_number - 1, DEFAULT_HASH_LENGTH)?;
+            let hash = line_hash(index)?;
             Some(format!(
                 "{:>line_number_width$}#{hash}:",
                 line_number,
@@ -1410,7 +1475,7 @@ pub(super) fn format_read(
             .as_ref()
             .map_or(line.len(), |prefix| prefix.len().saturating_add(line.len()));
 
-        if candidate_len > MAX_READ_BYTES && emitted_count == 0 {
+        if (oversized || candidate_len > MAX_READ_BYTES) && emitted_count == 0 {
             if raw {
                 let mut prefix_end = MAX_READ_BYTES.min(line.len());
                 while prefix_end > 0 && !line.is_char_boundary(prefix_end) {
@@ -1438,7 +1503,7 @@ pub(super) fn format_read(
         }
 
         let additional = candidate_len.saturating_add(usize::from(emitted_count > 0));
-        if rendered.len().saturating_add(additional) > MAX_READ_BYTES {
+        if oversized || rendered.len().saturating_add(additional) > MAX_READ_BYTES {
             truncated_by_bytes = true;
             break;
         }
@@ -1582,4 +1647,16 @@ mod tests {
             );
         }
     }
+}
+
+pub(super) fn format_handle_lines(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+) -> Result<String, hya_bundle_sdk::ToolError> {
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    hash::format_hashline_region_with_width(lines, start, end, DEFAULT_HASH_LENGTH)
+        .map_err(|error| hya_bundle_sdk::ToolError::Input(error.diagnostic()))
 }

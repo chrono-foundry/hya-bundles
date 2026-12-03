@@ -8,24 +8,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::runtime_types::{
+    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleClaimLease,
+    BundleClaimRequest, BundleStateEntry, HostBundleStorage, HostCatalogReader, HostError,
+    HostEventBus, HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore,
+    HostTurnRunner, ModelCallRequest, ModelCallResponse, SESSION_FENCE_CLAIMS, SessionListFilter,
+    SessionSummaryMeta, TurnOutcome, TurnStartRequest, TurnStatus,
+};
 use async_trait::async_trait;
-use hya_bundle::{Bundle, PreparedAgent};
-use hya_proto::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, PartId, Projection, ProjectionReducerRegistry, Role, SessionId, SessionKind,
+use hya_bundle_sdk::bundle::PreparedAgent;
+use hya_bundle_sdk::{
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef,
+    OwnerRunId, PartId, Projection, Role, SessionId, SessionKind,
 };
-use hya_runtime_abi::{
-    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
-    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, ProjectionReducer as _,
-    SESSION_FENCE_CLAIMS, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
-    TurnStartRequest, TurnStatus,
-};
-use hya_tool::AgentDef;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::fold::TeamReducer;
@@ -47,43 +44,71 @@ impl Script {
     }
 }
 
-struct Bridge(&'static str);
+pub(crate) fn fold_log(
+    host: &hya_bundle_sdk::test_host::TestHost,
+    session: SessionId,
+) -> Projection {
+    use hya_bundle_sdk::reducer::Reducer;
 
-impl hya_proto::ProjectionReducer for Bridge {
-    fn bundle_id(&self) -> &str {
-        self.0
-    }
-
-    fn fold_extension(
-        &self,
-        projection: &mut Projection,
-        session: SessionId,
-        kind: &str,
-        payload: &Value,
-    ) {
-        let state = projection
+    let mut projection = host.projection(session);
+    let reducer = TeamReducer;
+    let empty = Arc::new(reducer.init(1, session, None).unwrap());
+    let state = reducer
+        .apply(1, empty.clone(), &host.events(session))
+        .unwrap()
+        .state;
+    if let Some(state) = state {
+        projection
             .extensions
-            .entry(BUNDLE_ID.to_owned())
-            .or_insert(Value::Null);
-        TeamReducer
-            .apply(
-                state,
-                &ExtensionEventContext {
-                    session,
-                    seq: EventSeq(0),
-                    ts_millis: 0,
-                    bundle: self.0.to_owned(),
-                    kind: kind.to_owned(),
-                    payload: payload.clone(),
-                },
-            )
-            .unwrap();
+            .insert(BUNDLE_ID.to_owned(), reducer.read(&state, None).unwrap());
+    }
+    projection
+}
+
+pub(crate) fn allow_task(host: &hya_bundle_sdk::test_host::TestHost) {
+    use hya_bundle_sdk::{
+        Packet,
+        dispatch::host::tool_host,
+        wire::{self as w, host as h},
+    };
+    for _ in 0..16 {
+        host.script(
+            tool_host::APPLY_EFFECTS,
+            Ok(Packet::new(h::ApplyEffectsResponse {
+                completions: vec![h::EffectCompletion {
+                    effect_id: 1,
+                    outcome: Some(h::effect_completion::Outcome::Permission(
+                        w::PermissionOutcome {
+                            decision: w::PermissionDecision::AllowOnce as i32,
+                            feedback: None,
+                        },
+                    )),
+                }],
+            })),
+        )
+        .unwrap();
+    }
+}
+
+pub(crate) fn tool_context<'a>(
+    host: &'a hya_bundle_sdk::CallContext<'a>,
+    session: Option<SessionId>,
+) -> crate::tool_context::ToolCtx<'a> {
+    crate::tool_context::ToolCtx {
+        host,
+        session,
+        roster: Vec::new(),
+        call: hya_bundle_sdk::ToolCallId::new(),
+        actor_claim: None,
+        guidance: None,
+        cancel: host.cancellation().clone(),
     }
 }
 
 type TransientKey = (String, SessionId, String);
 
 pub struct FakeHost {
+    pub(crate) sdk: hya_bundle_sdk::test_host::TestHost,
     owner: Mutex<OwnerRunId>,
     bus: broadcast::Sender<Envelope>,
     seq: AtomicU64,
@@ -107,7 +132,7 @@ pub struct FakeHost {
     pub channels: AtomicBool,
     pub denied: Mutex<HashSet<String>>,
     /// The host's drain cause ([`HostTurnRunner::drain_cause`]).
-    pub drain: Mutex<Option<hya_proto::FinishCause>>,
+    pub drain: Mutex<Option<hya_bundle_sdk::FinishCause>>,
     /// Sessions whose wake text passed [`HostTurnRunner::user_text`], which
     /// appends ` [hooked]`.
     pub hooked: Mutex<Vec<SessionId>>,
@@ -139,6 +164,7 @@ impl FakeHost {
 
     pub fn with_bus_capacity(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
+            sdk: hya_bundle_sdk::test_host::TestHost::new(BUNDLE_ID),
             owner: Mutex::new(OwnerRunId::new()),
             bus: broadcast::channel(capacity).0,
             seq: AtomicU64::new(0),
@@ -171,15 +197,15 @@ impl FakeHost {
     pub fn push(&self, session: SessionId, event: Event) -> Envelope {
         let envelope = Envelope {
             seq: EventSeq(self.seq.fetch_add(1, Ordering::SeqCst) + 1),
-            ts_millis: hya_proto::now_millis(),
+            ts_millis: hya_bundle_sdk::now_millis(),
             event,
         };
-        self.logs
-            .lock()
-            .unwrap()
-            .entry(session)
-            .or_default()
-            .push(envelope.clone());
+        {
+            let mut logs = self.logs.lock().unwrap();
+            let log = logs.entry(session).or_default();
+            log.push(envelope.clone());
+            self.sdk.seed(session, log.clone());
+        }
         let _ = self.bus.send(envelope.clone());
         envelope
     }
@@ -203,21 +229,11 @@ impl FakeHost {
     }
 
     pub fn fold(&self, session: SessionId) -> Projection {
-        let envelopes = self
-            .logs
-            .lock()
-            .unwrap()
-            .get(&session)
-            .cloned()
-            .unwrap_or_default();
-        let registry = ProjectionReducerRegistry::new()
-            .with_reducer(Arc::new(Bridge(BUNDLE_ID)))
-            .with_reducer(Arc::new(Bridge(CHANNELS_BUNDLE_ID)));
-        let mut projection = Projection::default();
-        for envelope in &envelopes {
-            projection.apply_with(envelope, &registry);
-        }
-        projection
+        fold_log(&self.sdk, session)
+    }
+
+    pub(crate) fn publish(&self, envelope: Envelope) {
+        let _ = self.bus.send(envelope);
     }
 
     /// A new process: a new runtime owner, no running turns.
@@ -445,11 +461,11 @@ impl HostSessionStore for FakeHost {
         Ok(Vec::new())
     }
 
-    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        Some(*self.owner.lock().unwrap())
+    async fn runtime_owner_id(&self) -> Result<Option<OwnerRunId>, HostError> {
+        Ok(Some(*self.owner.lock().unwrap()))
     }
 
-    fn stage_extension_event(
+    async fn stage_extension_event(
         &self,
         during: SessionId,
         target: SessionId,
@@ -507,7 +523,7 @@ impl HostSessionStore for FakeHost {
 
 #[async_trait]
 impl HostBundleStorage for FakeHost {
-    fn get_transient_state(
+    async fn get_transient_state(
         &self,
         bundle: &str,
         session: SessionId,
@@ -516,7 +532,7 @@ impl HostBundleStorage for FakeHost {
         Ok(self.transient(bundle, session, key))
     }
 
-    fn set_transient_state(
+    async fn set_transient_state(
         &self,
         bundle: &str,
         session: SessionId,
@@ -530,21 +546,6 @@ impl HostBundleStorage for FakeHost {
             .or_insert_with(|| watch::channel(None).0)
             .send_replace(value);
         Ok(())
-    }
-
-    fn subscribe_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-    ) -> Result<watch::Receiver<Option<Value>>, HostError> {
-        Ok(self
-            .transient
-            .lock()
-            .unwrap()
-            .entry((bundle.to_owned(), session, key.to_owned()))
-            .or_insert_with(|| watch::channel(None).0)
-            .subscribe())
     }
 
     async fn get_state(
@@ -565,24 +566,6 @@ impl HostBundleStorage for FakeHost {
         _expected: Option<u64>,
     ) -> Result<BundleStateEntry, HostError> {
         Err(HostError::Unavailable("unused".into()))
-    }
-
-    async fn delete_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
-    ) -> Result<bool, HostError> {
-        Ok(false)
-    }
-
-    async fn list_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        Ok(Vec::new())
     }
 
     async fn acquire_claim(
@@ -661,17 +644,13 @@ impl HostBundleStorage for FakeHost {
 
 #[async_trait]
 impl HostTurnRunner for FakeHost {
-    fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
-        *self.drain.lock().unwrap()
+    async fn drain_cause(&self) -> Result<Option<hya_bundle_sdk::FinishCause>, HostError> {
+        Ok(*self.drain.lock().unwrap())
     }
 
     async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
         self.hooked.lock().unwrap().push(session);
         Ok(format!("{text} [hooked]"))
-    }
-
-    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        Err(HostError::Unavailable("unused".into()))
     }
 
     async fn run_turn(
@@ -719,18 +698,6 @@ impl HostTurnRunner for FakeHost {
         })
     }
 
-    async fn spawn_session_and_run(
-        &self,
-        _request: TurnSpawnRequest,
-        _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        Err(HostError::Unavailable("unused".into()))
-    }
-
     async fn cancel_turn(
         &self,
         session: SessionId,
@@ -766,40 +733,20 @@ impl HostModelCaller for FakeHost {
             text: "HANDOFF".into(),
             reasoning: None,
             tool_calls: Vec::new(),
-            finish_reason: hya_proto::FinishReason::Stop,
-            usage: Some(hya_proto::TokenUsage {
+            finish_reason: hya_bundle_sdk::FinishReason::Stop,
+            usage: Some(hya_bundle_sdk::TokenUsage {
                 input: 30,
                 output: 7,
-                ..hya_proto::TokenUsage::default()
+                ..hya_bundle_sdk::TokenUsage::default()
             }),
         })
     }
 
-    async fn stream(
-        &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("no model in tests".into()))
-    }
-
-    async fn compact_window(
-        &self,
-        _model: &ModelRef,
-        _messages: &[Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_catalog(&self) -> Result<hya_runtime_abi::ModelCatalogSnapshot, HostError> {
-        Ok(hya_runtime_abi::ModelCatalogSnapshot {
+    async fn model_catalog(&self) -> Result<crate::runtime_types::ModelCatalogSnapshot, HostError> {
+        Ok(crate::runtime_types::ModelCatalogSnapshot {
             default_model: ModelRef::new("fake/model"),
             providers: vec!["fake".into()],
-            models: vec![hya_runtime_abi::ModelCatalogEntry {
+            models: vec![crate::runtime_types::ModelCatalogEntry {
                 provider_id: "fake".into(),
                 model_id: "model".into(),
                 servable: true,
@@ -812,12 +759,7 @@ impl HostModelCaller for FakeHost {
 
 #[async_trait]
 impl HostEventBus for FakeHost {
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        let _ = self.bus.send(envelope);
-        Ok(())
-    }
-
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         Ok(self.bus.subscribe())
     }
 
@@ -834,10 +776,6 @@ impl HostEventBus for FakeHost {
 
 #[async_trait]
 impl HostCatalogReader for FakeHost {
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-
     async fn get_agent(
         &self,
         name: &AgentName,
@@ -847,26 +785,7 @@ impl HostCatalogReader for FakeHost {
         Ok((name.as_str() != "missing").then(|| prepared(name, model_handoff)))
     }
 
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<hya_tool::SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(None)
-    }
-
     async fn bundle_config(&self, _bundle: &str) -> Result<Value, HostError> {
-        Ok(Value::Null)
-    }
-
-    async fn global_config(&self) -> Result<Value, HostError> {
         Ok(Value::Null)
     }
 
@@ -890,13 +809,6 @@ impl HostCatalogReader for FakeHost {
 
 #[async_trait]
 impl HostExtensionRegistry for FakeHost {
-    async fn list_extensions(
-        &self,
-        _kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
     async fn has_bundle(&self, bundle: &str) -> Result<bool, HostError> {
         Ok(bundle == CHANNELS_BUNDLE_ID && self.channels.load(Ordering::SeqCst))
     }
@@ -921,17 +833,11 @@ impl HostExtensionRegistry for FakeHost {
             json!({})
         };
         self.api_calls.lock().unwrap().push(call);
-        Ok(BundleApiResult { status: 200, body })
-    }
-
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
-        Err(HostError::Unavailable("unused".into()))
+        Ok(BundleApiResult {
+            status: 200,
+            body,
+            prepared: Vec::new(),
+        })
     }
 
     async fn invoke_hook(

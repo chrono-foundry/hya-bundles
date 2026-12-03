@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_proto::SessionId;
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolCtx};
+use hya_bundle_native_v3::testing::{Rule, TestToolContext as ToolCtx};
+use hya_bundle_sdk::{Action, SessionId};
 use tokio_util::sync::CancellationToken;
 
 pub fn allow(action: Action, pat: &str) -> Rule {
-    Rule::new(action, pat, Mode::Allow)
+    Rule::allow(action, pat)
 }
 
 pub fn deny(action: Action, pat: &str) -> Rule {
-    Rule::new(action, pat, Mode::Deny)
+    Rule::deny(action, pat)
 }
 
 pub fn tempdir(tag: &str) -> PathBuf {
@@ -45,8 +45,7 @@ impl Drop for TempDirGuard {
 }
 
 pub fn ctx_with(rules: Vec<Rule>, workdir: PathBuf) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(rules));
-    ToolCtx::new(workdir, permission, CancellationToken::new())
+    ToolCtx::new("hya/hashline", workdir, rules)
 }
 
 pub fn ctx_with_session(
@@ -58,9 +57,5 @@ pub fn ctx_with_session(
     let mut ctx = ctx_with(rules, workdir);
     ctx.cancel = cancel;
     ctx.session = session;
-    if let Some(sid) = session {
-        ctx.permission = ctx.permission.for_session(sid);
-        ctx.interaction = ctx.interaction.for_session(sid);
-    }
     ctx
 }

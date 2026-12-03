@@ -3,38 +3,17 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
 
-use hya_tool::{Action, Decision, PermissionInterceptor, Resource, ToolCtx, ToolError};
+use hya_bundle_native_v3::testing::TestToolContext as ToolCtx;
+use hya_bundle_sdk::{Action, ToolError};
 use serde_json::{Value, json};
 
-use crate::common::{TempDirGuard, allow, ctx_with, tempdir};
+use super::common::{TempDirGuard, allow, ctx_with, tempdir};
 
 const MAX_GREP_LOGICAL_LINE_BYTES: usize = 1024 * 1024;
 const MAX_GLOB_BYTES: usize = 4096;
 const MAX_IGNORE_RULES: usize = 10_000;
 const MAX_WARNING_BYTES: usize = 4096;
-
-struct RecordingPermissionInterceptor {
-    requests: Arc<Mutex<Vec<(Action, String)>>>,
-}
-
-#[async_trait::async_trait]
-impl PermissionInterceptor for RecordingPermissionInterceptor {
-    async fn intercept(
-        &self,
-        _session: Option<hya_proto::SessionId>,
-        action: Action,
-        resource: &Resource,
-    ) -> Option<Decision> {
-        let req = (action, resource.pattern());
-        match self.requests.lock() {
-            Ok(mut v) => v.push(req),
-            Err(p) => p.into_inner().push(req),
-        }
-        Some(Decision::Reject { feedback: None })
-    }
-}
 
 fn search_ctx(workdir: std::path::PathBuf) -> ToolCtx {
     ctx_with(
@@ -89,7 +68,7 @@ fn grep_anchor(result: &Value, line: usize, text: &str) -> String {
 
 #[tokio::test]
 async fn grep_schema_input_validation_and_context_clamping() {
-    let tool = crate::hashline_registry().get("grep").unwrap();
+    let tool = super::hashline_registry().get("grep").unwrap();
     let schema = tool.schema().input_schema;
     let props = schema["properties"].as_object().unwrap();
     assert_eq!(schema["additionalProperties"], false);
@@ -196,7 +175,7 @@ async fn grep_matching_modes_globs_deterministic_order_and_no_matches() {
     tokio::fs::write(dir.join("cases.txt"), "needle.*\nNEEDLE.*\nneedleX\n")
         .await
         .unwrap();
-    let tool = crate::hashline_registry().get("grep").unwrap();
+    let tool = super::hashline_registry().get("grep").unwrap();
     let ctx = search_ctx(dir);
 
     // Regex case-sensitivity + literal + single-file target.
@@ -276,7 +255,7 @@ async fn grep_context_merging_separators_and_limit_boundaries() {
         .await
         .unwrap();
 
-    let tool = crate::hashline_registry().get("grep").unwrap();
+    let tool = super::hashline_registry().get("grep").unwrap();
     let ctx = search_ctx(dir);
 
     let merged = tool
@@ -339,7 +318,7 @@ async fn grep_context_merging_separators_and_limit_boundaries() {
 
 #[tokio::test]
 async fn grep_ignore_negated_classes_binary_skip_and_over_budget_warnings() {
-    let tool = crate::hashline_registry().get("grep").unwrap();
+    let tool = super::hashline_registry().get("grep").unwrap();
 
     // 1) .gitignore, .ignore with negated classes, binary skip, and dangling symlink skip.
     {
@@ -443,7 +422,7 @@ async fn grep_ignore_negated_classes_binary_skip_and_over_budget_warnings() {
 async fn grep_hashline_rows_recovery_to_edit_and_cancellation_isolation() {
     let dir = tempdir("grep-hl");
     let _guard = TempDirGuard::new(&dir);
-    let registry = crate::hashline_registry();
+    let registry = super::hashline_registry();
     let grep = registry.get("grep").unwrap();
     let edit = registry.get("edit").unwrap();
     let ctx = search_ctx(dir.clone());
@@ -509,7 +488,7 @@ async fn grep_hashline_rows_recovery_to_edit_and_cancellation_isolation() {
     tokio::fs::write(&cancel_file, "alpha\nbeta\ngamma\ndelta\n")
         .await
         .unwrap();
-    let fresh_reg = crate::hashline_registry();
+    let fresh_reg = super::hashline_registry();
     let cctx = search_ctx(dir.clone());
     cctx.cancel.cancel();
     assert!(matches!(
@@ -543,30 +522,53 @@ async fn grep_external_permission_resource_is_file_directory_blind() {
     let outside_dir = outside.join("outside-dir");
     tokio::fs::write(&outside_file, "needle\n").await.unwrap();
     tokio::fs::create_dir(&outside_dir).await.unwrap();
-    let grep = crate::hashline_registry().get("grep").unwrap();
+    let grep = super::hashline_registry().get("grep").unwrap();
 
     let mut asked = Vec::new();
     for target in [&outside_file, &outside_dir] {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let mut ctx = ctx_with(vec![allow(Action::Grep, "*")], dir.clone());
-        ctx.permission =
-            ctx.permission
-                .clone()
-                .with_interceptor(Arc::new(RecordingPermissionInterceptor {
-                    requests: Arc::clone(&requests),
-                }));
+        let ctx = ctx_with(vec![allow(Action::Grep, "*")], dir.clone());
         let err = grep
             .execute(&ctx, json!({ "pattern": "needle", "path": target }))
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::Permission(_)));
-        let list = requests.lock().unwrap().clone();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].0, Action::ExternalDirectory);
-        asked.push(list[0].1.clone());
+        let requests = ctx.take_permission_requests();
+        let [(Action::Grep, _), (Action::ExternalDirectory, pattern)] = requests.as_slice() else {
+            panic!("expected a grep check followed by the external directory check: {requests:?}");
+        };
+        asked.push(pattern.clone());
     }
     assert_eq!(
         asked[0], asked[1],
         "external resource must not reveal file vs directory"
     );
+}
+
+#[tokio::test]
+async fn grep_skips_files_denied_by_the_host_read_policy() {
+    let dir = tempdir("grep-file-permission");
+    let _guard = TempDirGuard::new(&dir);
+    tokio::fs::write(dir.join("public.txt"), "needle public\n")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.join("secret.txt"), "needle secret\n")
+        .await
+        .unwrap();
+    let ctx = ctx_with(
+        vec![
+            allow(Action::Grep, "*"),
+            allow(Action::Read, "*"),
+            super::common::deny(Action::Read, "*secret.txt"),
+        ],
+        dir,
+    );
+    let result = super::hashline_registry()
+        .get("grep")
+        .unwrap()
+        .execute(&ctx, json!({"pattern": "needle"}))
+        .await
+        .unwrap();
+    let rendered = result["output"].as_str().unwrap();
+    assert!(rendered.contains("needle public"), "{rendered}");
+    assert!(!rendered.contains("secret"), "{rendered}");
 }

@@ -3,12 +3,10 @@ mod html;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use crate::NetworkCall;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hya_proto::ToolSchema;
-use hya_runtime_abi::HostRuntime;
-use hya_tool::tool::obj_schema;
-use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
+use hya_bundle_native_v3::permission;
+use hya_bundle_sdk::{Action, Resource, ToolError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,18 +22,16 @@ const MAX_REDIRECTS: usize = 10;
 /// Built-in `webfetch` tool owned by `hya/network`.
 pub struct WebFetchTool {
     plane: Arc<NetworkPlane>,
-    runtime: Option<Arc<dyn HostRuntime>>,
     #[cfg(test)]
     policy_override: Option<SsrfPolicy>,
 }
 
 impl WebFetchTool {
-    /// Construct a `webfetch` tool backed by `plane` and optional `runtime`.
+    /// Construct a `webfetch` tool backed by `plane`.
     #[must_use]
-    pub fn new(plane: Arc<NetworkPlane>, runtime: Option<Arc<dyn HostRuntime>>) -> Self {
+    pub fn new(plane: Arc<NetworkPlane>) -> Self {
         Self {
             plane,
-            runtime,
             #[cfg(test)]
             policy_override: None,
         }
@@ -77,40 +73,16 @@ struct WebFetchInput {
     timeout: Option<f64>,
 }
 
-#[async_trait]
-impl Tool for WebFetchTool {
-    fn name(&self) -> &str {
-        "webfetch"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        obj_schema(
-            "webfetch",
-            "Fetch content from an HTTP(S) URL as text, markdown, or raw HTML.",
-            json!({
-                "url": {
-                    "type": "string",
-                    "description": "The URL to fetch content from"
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["text", "markdown", "html"],
-                    "description": "The output format. Defaults to markdown."
-                },
-                "timeout": {
-                    "type": "number",
-                    "description": "Optional timeout in seconds, capped at 120."
-                }
-            }),
-            &["url"],
-        )
-    }
-
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if ctx.cancel.is_cancelled() {
+impl WebFetchTool {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &NetworkCall<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
+        if ctx.host.cancellation().is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let cfg = self.plane.effective_config(self.runtime.as_deref()).await;
+        let cfg = self.plane.config();
         if !cfg.webfetch.enabled {
             return Err(ToolError::Other(
                 "webfetch is disabled by hya/network configuration".to_string(),
@@ -119,12 +91,12 @@ impl Tool for WebFetchTool {
         let input: WebFetchInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         let mut current_url = parse_url(&input.url)?;
-        ctx.permission
-            .assert(
-                Action::WebFetch,
-                Resource::Url(current_url.as_str().to_string()),
-            )
-            .await?;
+        permission(
+            ctx.host,
+            Action::WebFetch,
+            Resource::Url(current_url.as_str().to_string()),
+        )
+        .await?;
 
         let timeout_secs = input
             .timeout
@@ -136,11 +108,16 @@ impl Tool for WebFetchTool {
         let mut response = {
             let mut hop = 0usize;
             loop {
-                if ctx.cancel.is_cancelled() {
+                if ctx.host.cancellation().is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
-                let pinned =
-                    ssrf::resolve_and_validate(&current_url, &policy, &ctx.cancel, timeout).await?;
+                let pinned = ssrf::resolve_and_validate(
+                    &current_url,
+                    &policy,
+                    ctx.host.cancellation(),
+                    timeout,
+                )
+                .await?;
                 let client = build_hop_client(pinned.as_ref())?;
                 let send_fut = client
                     .get(current_url.clone())
@@ -149,7 +126,7 @@ impl Tool for WebFetchTool {
                     .send();
                 let resp = tokio::select! {
                     biased;
-                    () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                    () = ctx.host.cancellation().cancelled() => return Err(ToolError::Cancelled),
                     res = send_fut => res.map_err(|e| ssrf::sanitize_transport_error("webfetch", e, &[]))?,
                 };
                 if resp.status().is_redirection() {
@@ -173,15 +150,21 @@ impl Tool for WebFetchTool {
                         .map_err(|e| ToolError::Other(format!("invalid redirect url: {e}")))?;
                     let next_url = parse_url(next_url.as_str())?;
                     // Re-check SSRF before checking or following the redirect target.
-                    ssrf::resolve_and_validate(&next_url, &policy, &ctx.cancel, timeout).await?;
+                    ssrf::resolve_and_validate(
+                        &next_url,
+                        &policy,
+                        ctx.host.cancellation(),
+                        timeout,
+                    )
+                    .await?;
                     // Re-check Action::WebFetch permission on cross-origin redirects.
                     if ssrf::origin_key(&next_url) != ssrf::origin_key(&current_url) {
-                        ctx.permission
-                            .assert(
-                                Action::WebFetch,
-                                Resource::Url(next_url.as_str().to_string()),
-                            )
-                            .await?;
+                        permission(
+                            ctx.host,
+                            Action::WebFetch,
+                            Resource::Url(next_url.as_str().to_string()),
+                        )
+                        .await?;
                     }
                     current_url = next_url;
                     hop += 1;
@@ -212,7 +195,7 @@ impl Tool for WebFetchTool {
         loop {
             let chunk = tokio::select! {
                 biased;
-                () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = ctx.host.cancellation().cancelled() => return Err(ToolError::Cancelled),
                 next = response.chunk() => next.map_err(|e| ssrf::sanitize_transport_error("webfetch", e, &[]))?,
             };
             let Some(chunk) = chunk else {

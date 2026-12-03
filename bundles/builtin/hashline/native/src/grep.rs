@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::closed_obj_schema;
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_bundle_sdk::ToolSchema;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,9 +25,9 @@ use crate::hashline::{
     HashlineRuntime, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_TARGETS, ReadRuntimeError,
 };
 use crate::read_media::{ReadFileKind, classify_file};
-use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
-use hya_tool::{Action, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_bundle_native_v3::ToolContext;
+use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
+use hya_bundle_sdk::{Action, Resource, ToolError};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -97,13 +97,8 @@ impl Default for GrepTool {
     }
 }
 
-#[async_trait]
-impl Tool for GrepTool {
-    fn name(&self) -> &str {
-        "grep"
-    }
-
-    fn schema(&self) -> ToolSchema {
+impl GrepTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "grep",
             "Search file contents with a regex or literal pattern.",
@@ -145,11 +140,12 @@ impl Tool for GrepTool {
             &["pattern"],
         )
     }
-    fn result_policy(&self) -> ToolResultPolicy {
-        ToolResultPolicy::Coding
-    }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         check_cancel(ctx)?;
         reject_null_fields(&input)?;
         let input: GrepInput =
@@ -174,8 +170,7 @@ impl Tool for GrepTool {
             .path
             .as_deref()
             .map_or_else(|| workdir.clone(), |path| resolve_file(&workdir, path));
-        ctx.permission
-            .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
+        ctx.permission(Action::Grep, Resource::Glob(input.pattern.clone()))
             .await?;
         check_cancel(ctx)?;
         assert_external_search_target(ctx, &root).await?;
@@ -203,7 +198,7 @@ impl Tool for GrepTool {
         } else {
             search_root.clone()
         };
-        let mut search = run_native_search(SearchRequest {
+        let mut search = run_native_search(ctx, |authorize| SearchRequest {
             search_root: search_root.clone(),
             explicit_file,
             ignore_base,
@@ -212,6 +207,7 @@ impl Tool for GrepTool {
             matcher,
             limit,
             cancel: ctx.cancel.clone(),
+            authorize,
         })
         .await?;
         check_cancel(ctx)?;
@@ -240,6 +236,9 @@ impl Tool for GrepTool {
 
         for (path, match_lines) in search.matches {
             check_cancel(ctx)?;
+            if !file_allowed(ctx, &path, !is_directory).await? {
+                continue;
+            }
             let kind = match classify_file(&path).await {
                 Ok(kind) => kind,
                 Err(_) => continue,
@@ -507,7 +506,7 @@ fn summary_text(matches: usize, files: usize, truncated: bool, limit: usize) -> 
 }
 
 /// Check the call cancellation token before any potentially expensive stage.
-fn check_cancel(ctx: &ToolCtx) -> Result<(), ToolError> {
+fn check_cancel(ctx: &ToolContext<'_, '_>) -> Result<(), ToolError> {
     if ctx.cancel.is_cancelled() {
         Err(ToolError::Cancelled)
     } else {
@@ -525,6 +524,7 @@ struct SearchRequest {
     matcher: Regex,
     limit: usize,
     cancel: CancellationToken,
+    authorize: mpsc::Sender<(PathBuf, oneshot::Sender<bool>)>,
 }
 
 /// Search output retaining only the bounded match events and deterministic paths.
@@ -539,32 +539,71 @@ struct SearchResult {
 enum SearchError {
     Cancelled,
     Io,
-    Worker(String),
 }
 
-/// Run native traversal without blocking the Tokio executor.
-async fn run_native_search(request: SearchRequest) -> Result<SearchResult, ToolError> {
-    let cancel = request.cancel.clone();
-    let worker = tokio::task::spawn_blocking(move || search_blocking(request));
-    let joined = tokio::select! {
-        result = worker => result.map_err(|error| SearchError::Worker(error.to_string())),
-        _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+/// The bundle shares a limited set of blocking scan slots across calls.
+static SCAN_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    Semaphore::new(cpus.min(8))
+});
+
+async fn file_allowed(
+    ctx: &ToolContext<'_, '_>,
+    path: &Path,
+    explicit: bool,
+) -> Result<bool, ToolError> {
+    let check = |path: &Path| {
+        ctx.check_permission(Action::Read, Resource::Path(display_path(path)), explicit)
     };
-    match joined {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(SearchError::Cancelled)) => Err(ToolError::Cancelled),
-        Ok(Err(SearchError::Io)) => Err(ToolError::Other(
-            "grep worker failed while reading".to_string(),
-        )),
-        Ok(Err(SearchError::Worker(error))) => {
-            Err(ToolError::Other(format!("grep worker failed: {error}")))
-        }
-        Err(SearchError::Cancelled) => Err(ToolError::Cancelled),
-        Err(SearchError::Io) => Err(ToolError::Other(
-            "grep worker failed while reading".to_string(),
-        )),
-        Err(SearchError::Worker(error)) => {
-            Err(ToolError::Other(format!("grep worker failed: {error}")))
+    match check(path).await {
+        Ok(()) => {}
+        Err(ToolError::Permission(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let canonical = match tokio::fs::canonicalize(path).await {
+        Ok(path) => path,
+        Err(_) => return Ok(false),
+    };
+    if canonical == path {
+        return Ok(true);
+    }
+    match check(&canonical).await {
+        Ok(()) => Ok(true),
+        Err(ToolError::Permission(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// A blocking scan requests permission before opening each candidate. The
+/// async side holds the scoped host context for the lifetime of the worker.
+async fn run_native_search(
+    ctx: &ToolContext<'_, '_>,
+    create_request: impl FnOnce(mpsc::Sender<(PathBuf, oneshot::Sender<bool>)>) -> SearchRequest,
+) -> Result<SearchResult, ToolError> {
+    let permit = tokio::select! {
+        _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+        permit = SCAN_SLOTS.acquire() => permit.map_err(|error| ToolError::Other(error.to_string()))?,
+    };
+    let (authorize, mut requests) = mpsc::channel(1);
+    let request = create_request(authorize);
+    let explicit = request.explicit_file.is_some();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        search_blocking(request)
+    });
+    loop {
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+            result = &mut worker => return match result {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(SearchError::Cancelled)) => Err(ToolError::Cancelled),
+                Ok(Err(SearchError::Io)) => Err(ToolError::Other("grep worker failed while reading".into())),
+                Err(error) => Err(ToolError::Other(format!("grep worker failed: {error}"))),
+            },
+            Some((path, reply)) = requests.recv() => {
+                let allowed = file_allowed(ctx, &path, explicit).await?;
+                let _ = reply.send(allowed);
+            }
         }
     }
 }
@@ -708,6 +747,19 @@ fn scan_file(
     if request.cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
+    let (reply, decision) = oneshot::channel();
+    if request
+        .authorize
+        .blocking_send((path.to_path_buf(), reply))
+        .is_err()
+    {
+        return Err(SearchError::Cancelled);
+    }
+    match decision.blocking_recv() {
+        Ok(true) => {}
+        Ok(false) => return Ok(true),
+        Err(_) => return Err(SearchError::Cancelled),
+    }
     let mut sample_file = match File::open(path) {
         Ok(file) => file,
         Err(_) => return Ok(true),
@@ -741,7 +793,6 @@ fn scan_file(
             Ok(line) => line,
             Err(SearchError::Cancelled) => return Err(SearchError::Cancelled),
             Err(SearchError::Io) => return Ok(true),
-            Err(error) => return Err(error),
         };
         match line_kind {
             StreamLine::Eof => break,
@@ -1128,7 +1179,6 @@ impl IgnoreRules {
                         skip_source = true;
                         break;
                     }
-                    Err(error) => return Err(error),
                 };
                 match line_kind {
                     StreamLine::Eof => break,

@@ -1,6 +1,6 @@
 //! Durable `hya/workflow` extension events and their `Event::Extension` wire form.
 
-use hya_proto::{Event, MemberId, ModelRef, OwnerRunId, SessionId};
+use hya_bundle_sdk::{Event, MemberId, ModelRef, OwnerRunId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

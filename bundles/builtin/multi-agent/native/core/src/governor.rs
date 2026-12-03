@@ -1,26 +1,38 @@
-//! Bounded subagent orchestration primitives (ADR-0002, ADR-0015).
-//!
-//! [`SubagentGovernor`] bounds concurrent provider streams across general and
-//! reserved stream classes while enforcing the fixed two-layer subagent depth
-//! ceiling ([`MAX_SUBAGENT_DEPTH`]).
+//! Team budgets and the host-native depth-tiered stream policy.
 
-use std::sync::Arc;
-
-use hya_runtime_abi::HostError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use crate::runtime_types::HostError;
+use hya_bundle_sdk::wire::host::{ConfigureRequest, StreamTier};
+use hya_bundle_sdk::{CallContext, CallError};
 
 /// Hardcoded subagent recursion depth limit (ADR-0015): root -> child -> grandchild.
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 
-const DEFAULT_GENERAL_STREAM_PERMITS: usize = 100;
-const MAX_GENERAL_STREAM_PERMITS: usize = DEFAULT_GENERAL_STREAM_PERMITS;
-const RESERVED_STREAM_PERMITS: usize = 28;
+/// Configure isolated host pools so recursive depth-1 and depth-2 turns
+/// cannot exhaust each other's stream capacity. The host applies its own
+/// configured capacities when an override is present.
+pub async fn configure_streams(host: &CallContext<'_>) -> Result<(), CallError> {
+    let capacities = [28, 50, 50];
+    let tiers = capacities
+        .into_iter()
+        .enumerate()
+        .map(|(depth, capacity)| StreamTier {
+            min_depth: depth as u32,
+            max_depth: (depth < 2).then_some(depth as u32),
+            capacity,
+            reserved: capacity,
+        })
+        .collect();
+    host.host()
+        .configure_stream_governor(ConfigureRequest {
+            tiers,
+            total_capacity: capacities.into_iter().sum(),
+        })
+        .await
+}
 
 /// Configurable caps for nested/parallel subagent execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubagentLimits {
-    /// Concurrent general streaming slots (clamped to `1..=100`).
-    pub max_concurrency: usize,
     /// Maximum live members per team root (including parked workflow actors).
     pub per_run_budget: u64,
     /// Maximum resident turns per team root.
@@ -32,7 +44,6 @@ pub struct SubagentLimits {
 impl Default for SubagentLimits {
     fn default() -> Self {
         Self {
-            max_concurrency: DEFAULT_GENERAL_STREAM_PERMITS,
             per_run_budget: 1024,
             per_team_turn_budget: 1024,
             per_team_message_budget: 1024,
@@ -40,67 +51,9 @@ impl Default for SubagentLimits {
     }
 }
 
-/// Enforces [`SubagentLimits`] at runtime using independent general and
-/// reserved provider-stream semaphores.
-#[derive(Clone, Debug)]
-pub struct SubagentGovernor {
-    limits: SubagentLimits,
-    general_stream_sem: Arc<Semaphore>,
-    reserved_stream_sem: Arc<Semaphore>,
-}
-
-impl SubagentGovernor {
-    /// Create a governor enforcing `limits` (`max_concurrency` clamped to `1..=100`).
-    #[must_use]
-    pub fn new(limits: SubagentLimits) -> Self {
-        let mut limits = limits;
-        limits.max_concurrency = limits.max_concurrency.clamp(1, MAX_GENERAL_STREAM_PERMITS);
-        Self {
-            limits,
-            general_stream_sem: Arc::new(Semaphore::new(limits.max_concurrency)),
-            reserved_stream_sem: Arc::new(Semaphore::new(RESERVED_STREAM_PERMITS)),
-        }
-    }
-
-    /// Return the configured limits.
-    #[must_use]
-    pub fn limits(&self) -> SubagentLimits {
-        self.limits
-    }
-
-    /// Maximum subagent recursion depth: hardcoded [`MAX_SUBAGENT_DEPTH`].
-    #[must_use]
-    pub fn max_depth(&self) -> u32 {
-        MAX_SUBAGENT_DEPTH
-    }
-
-    /// Acquire one general provider-stream permit.
-    pub async fn acquire_general_stream(&self) -> Option<OwnedSemaphorePermit> {
-        self.general_stream_sem.clone().acquire_owned().await.ok()
-    }
-
-    /// Acquire one reserved provider-stream permit.
-    pub async fn acquire_reserved_stream(&self) -> Option<OwnedSemaphorePermit> {
-        self.reserved_stream_sem.clone().acquire_owned().await.ok()
-    }
-
-    /// Number of general provider-stream permits currently available.
-    #[must_use]
-    pub fn available_general_stream_permits(&self) -> usize {
-        self.general_stream_sem.available_permits()
-    }
-
-    /// Number of reserved provider-stream permits currently available.
-    #[must_use]
-    pub fn available_reserved_stream_permits(&self) -> usize {
-        self.reserved_stream_sem.available_permits()
-    }
-}
-
 /// File shape of the `subagents` block; an omitted field keeps the default.
 #[derive(Debug, Default, serde::Deserialize)]
 struct LimitsFile {
-    max_concurrency: Option<usize>,
     per_run_budget: Option<u64>,
     per_team_turn_budget: Option<u64>,
     per_team_message_budget: Option<u64>,
@@ -128,7 +81,6 @@ pub fn limits_from(
     let override_with = |name: &str| env(name).and_then(|value| value.trim().parse::<u64>().ok());
     let defaults = SubagentLimits::default();
     let mut limits = SubagentLimits {
-        max_concurrency: file.max_concurrency.unwrap_or(defaults.max_concurrency),
         per_run_budget: file.per_run_budget.unwrap_or(defaults.per_run_budget),
         per_team_turn_budget: file
             .per_team_turn_budget
@@ -137,11 +89,6 @@ pub fn limits_from(
             .per_team_message_budget
             .unwrap_or(defaults.per_team_message_budget),
     };
-    if let Some(value) =
-        override_with("HYA_SUBAGENT_MAX_CONCURRENCY").and_then(|value| usize::try_from(value).ok())
-    {
-        limits.max_concurrency = value;
-    }
     if let Some(value) = override_with("HYA_SUBAGENT_BUDGET") {
         limits.per_run_budget = value;
     }
@@ -180,7 +127,7 @@ mod limit_tests {
     fn a_malformed_limit_is_refused() {
         for config in [
             serde_json::json!({ "subagents": { "per_run_budget": -1 } }),
-            serde_json::json!({ "subagents": { "max_concurrency": "many" } }),
+            serde_json::json!({ "subagents": { "per_team_turn_budget": "many" } }),
         ] {
             let error = super::limits_from(&config, |_| None).unwrap_err();
             assert!(

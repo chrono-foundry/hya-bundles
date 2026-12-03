@@ -6,11 +6,13 @@
 
 use std::sync::Arc;
 
-use hya_proto::{
+use crate::runtime_types::{
+    AppendBatch, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime,
+};
+use hya_bundle_sdk::{
     ActorClaim, Envelope, Event, EventSeq, FinishCause, FinishReason, MessageId, PartId,
     PartProjection, Projection, Role, SessionId, ToolPartState,
 };
-use hya_runtime_abi::{AppendBatch, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime};
 use serde_json::json;
 
 use crate::claims::FencedActorLease;
@@ -327,11 +329,8 @@ async fn running(
     session: SessionId,
     parent: SessionId,
 ) -> Result<Option<(SessionId, Event)>, HostError> {
-    let row = team(host, parent)
-        .await?
-        .members
-        .into_iter()
-        .find(|row| row.child == Some(session));
+    let state = team(host, parent).await?;
+    let row = state.members.iter().find(|row| row.child == Some(session));
     Ok(row
         .filter(|row| row.status != MemberRunStatus::Running)
         .map(|row| {
@@ -358,7 +357,7 @@ pub struct Registration {
     /// `SessionCreated` and `MemberSpawned` events built by the caller.
     pub events: Vec<(SessionId, Event)>,
     /// Agent recorded on the roster.
-    pub agent: hya_proto::AgentName,
+    pub agent: hya_bundle_sdk::AgentName,
 }
 
 /// Directive mail a registration batch sends: `(handle, body)` from the
@@ -454,6 +453,7 @@ async fn register_once(
     // Callers hold the supervisor's write lock; only the mail, decided on
     // the root's current state, needs it unchanged.
     let mut expect = Vec::new();
+    let mut grants = Vec::new();
     if let Some(directives) = directives.filter(|directives| !directives.mails.is_empty()) {
         let mails = directives
             .mails
@@ -469,6 +469,7 @@ async fn register_once(
             )));
         }
         events.extend(prepared.events.into_iter().map(|event| (root, event)));
+        grants = prepared.grants;
         expect.push((root, seq));
     }
     // The commit would copy a projection still held here.
@@ -478,6 +479,7 @@ async fn register_once(
             fence: parent_claim,
             expect,
             events,
+            prepared: grants,
             acquire: fences,
             release: Vec::new(),
         })
@@ -531,7 +533,7 @@ async fn revive_once(
         .ok_or_else(|| HostError::Internal("archived resident has no handoff".into()))?;
     let boundary = format!(
         "{}\nPRIOR HANDOFF (generation {})\n{}",
-        hya_proto::context::COMPACT_CONTEXT_MARKER,
+        hya_bundle_sdk::context::COMPACT_CONTEXT_MARKER,
         handoff.generation,
         handoff.doc
     );
@@ -563,6 +565,7 @@ async fn revive_once(
     let cursor = team.inbox_len(handle);
     let mut expect = Vec::new();
     let mut sent = None;
+    let mut grants = Vec::new();
     // The wake mail is decided with the member back on the roster, on the
     // root state read above.
     if let Some(mail) = mail {
@@ -586,9 +589,18 @@ async fn revive_once(
         }
         events.extend(prepared.events.into_iter().map(|event| (root, event)));
         expect.push((root, root_seq));
+        grants = prepared.grants;
         sent = prepared.replies.into_iter().next();
     }
-    commit(host, parent_claim, expect, events).await?;
+    host.session_store()
+        .append_batch(AppendBatch {
+            fence: parent_claim,
+            expect,
+            events,
+            prepared: grants,
+            ..Default::default()
+        })
+        .await?;
     Ok((cursor, sent))
 }
 
@@ -654,7 +666,7 @@ fn own_terminal_events(
         .collect();
     let mut events: Vec<Event> = TeamState::of(projection)?
         .members
-        .into_iter()
+        .iter()
         .filter(|member| {
             matches!(
                 member.status,
@@ -704,7 +716,7 @@ pub struct Archive {
     /// Cursor and work observed before preparing the handoff.
     pub expected_work: Option<(u64, Option<ResidentWorkProjection>)>,
     /// Serving model and usage of the handoff's model call.
-    pub usage: Option<(hya_proto::ModelRef, hya_proto::TokenUsage)>,
+    pub usage: Option<(hya_bundle_sdk::ModelRef, hya_bundle_sdk::TokenUsage)>,
 }
 
 /// Result of [`finalize`].
@@ -812,7 +824,7 @@ pub async fn finalize(
             // The report mail is decided on the root state the gate read and
             // commits with the archive: a refused or failed archive delivers
             // nothing.
-            let mail = match (&archive.report, archive.report_mail) {
+            let (mail, grants) = match (&archive.report, archive.report_mail) {
                 (Some((_, text)), true) => {
                     let prepared = crate::supervisor::mail::prepare(
                         host,
@@ -826,9 +838,9 @@ pub async fn finalize(
                             "the root log of `{root}` moved while `{handle}`'s report mail was decided"
                         )));
                     }
-                    prepared.events
+                    (prepared.events, prepared.grants)
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new()),
             };
             // The lead's member rows are on the root state the gate read.
             let parent_rows = if parent == root {
@@ -836,7 +848,7 @@ pub async fn finalize(
             } else {
                 TeamState::of(&*projection(host, parent).await?)?.members
             };
-            let rows: Vec<MemberProjection> = parent_rows
+            let rows: Vec<MemberProjection> = Arc::unwrap_or_clone(parent_rows)
                 .into_iter()
                 .filter(|row| row.child == Some(claim.actor_id))
                 .collect();
@@ -899,7 +911,7 @@ pub async fn finalize(
                         message: None,
                         step: None,
                         model: model.clone(),
-                        purpose: hya_proto::UsagePurpose::Compaction,
+                        purpose: hya_bundle_sdk::UsagePurpose::Compaction,
                         tokens: *tokens,
                     },
                 ));
@@ -935,6 +947,7 @@ pub async fn finalize(
                         Vec::new()
                     },
                     events,
+                    prepared: grants,
                     acquire: Vec::new(),
                     release: vec![lease.lease.clone()],
                 })
@@ -965,7 +978,7 @@ pub enum Recovered {
 pub async fn recover_member(
     host: &dyn HostRuntime,
     claim: ActorClaim,
-    previous_epoch: hya_proto::ActorEpoch,
+    previous_epoch: hya_bundle_sdk::ActorEpoch,
     root: SessionId,
     handle: &str,
 ) -> Result<Recovered, HostError> {

@@ -2,11 +2,11 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/cli-driver-example
-  version: "0.1.0"
+  version: "0.2.0"
   publisher: hya
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities:
     - drivers

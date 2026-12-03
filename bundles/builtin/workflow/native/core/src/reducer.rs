@@ -1,7 +1,12 @@
-//! ABI v2 [`ProjectionReducer`] for `hya/workflow` extension events.
+//! Immutable state reducer for `hya/workflow` extension events.
 
-use hya_proto::{Envelope, Event, SessionId};
-use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer};
+use hya_bundle_sdk::{Envelope, Event, SessionId};
+use std::sync::Arc;
+
+use hya_bundle_native_v3::error;
+use hya_bundle_sdk::reducer::{Fold, Reducer};
+use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bundle_sdk::{CallError, wire};
 use serde_json::Value;
 
 use crate::events::WorkflowEvent;
@@ -30,7 +35,7 @@ impl WorkflowProjectionReducer {
                 stages,
                 ..
             } => {
-                if wf.seen_runs.insert(run) {
+                if Arc::make_mut(&mut wf.seen_runs).insert(run) {
                     wf.selection = Some(workflow.clone());
                     wf.run = Some(WorkflowRunProjection {
                         id: run,
@@ -166,29 +171,118 @@ impl WorkflowProjectionReducer {
     }
 }
 
-impl ProjectionReducer for WorkflowProjectionReducer {
-    fn bundle_id(&self) -> &str {
-        WORKFLOW_BUNDLE_ID
+impl Reducer for WorkflowProjectionReducer {
+    type State = Option<WorkflowProjection>;
+
+    fn init(
+        &self,
+        _: u64,
+        _: SessionId,
+        snapshot: Option<Value>,
+    ) -> Result<Self::State, CallError> {
+        snapshot
+            .filter(|value| !value.is_null())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))
     }
 
-    fn initial_state(&self) -> Value {
-        Value::Null
+    fn apply(
+        &self,
+        _: u64,
+        base: Arc<Self::State>,
+        events: &[Envelope],
+    ) -> Result<Fold<Self::State>, CallError> {
+        let mut next = None;
+        for event in events
+            .iter()
+            .filter_map(|row| WorkflowEvent::from_event(&row.event))
+        {
+            Self::fold_event(
+                next.get_or_insert_with(|| base.as_ref().clone().unwrap_or_default()),
+                event,
+            );
+        }
+        let state = next
+            .filter(|next| {
+                base.as_ref()
+                    .as_ref()
+                    .is_none_or(|base| next != base || next.seen_runs != base.seen_runs)
+            })
+            .map(Some);
+        Ok(Fold {
+            state,
+            tool_output_overrides: Vec::new(),
+        })
     }
 
-    fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
-        let Some(ext) = WorkflowEvent::from_parts(event.session, &event.kind, &event.payload)
-        else {
-            return Ok(());
-        };
-        let mut wf: WorkflowProjection = if state.is_null() {
-            WorkflowProjection::default()
-        } else {
-            serde_json::from_value(state.clone()).unwrap_or_default()
-        };
-        Self::fold_event(&mut wf, ext);
-        *state = serde_json::to_value(&wf)
-            .map_err(|err| HostError::Internal(format!("serialize workflow projection: {err}")))?;
-        Ok(())
+    fn retained_bytes(&self, state: &Self::State) -> u64 {
+        let mut bytes = size_of::<Self::State>();
+        if let Some(state) = state {
+            if let Some(selection) = &state.selection {
+                bytes += selection.name.capacity() + selection.source.as_str().len();
+            }
+            bytes += state.seen_runs.len() * size_of::<WorkflowRunId>();
+            if let Some(run) = &state.run {
+                bytes += run.workflow.name.capacity()
+                    + run.workflow.source.as_str().len()
+                    + run.request_hash.capacity()
+                    + run.error.as_ref().map_or(0, String::capacity)
+                    + run.stages.capacity() * size_of::<WorkflowStageProjection>();
+                for stage in &run.stages {
+                    bytes += stage.plan.id.capacity()
+                        + stage.plan.title.as_ref().map_or(0, String::capacity)
+                        + stage.plan.agent.as_str().len()
+                        + stage.plan.mode.capacity()
+                        + stage.members.capacity() * size_of::<WorkflowMemberProjection>()
+                        + stage.route_outcomes.capacity() * size_of::<WorkflowStageRouteOutcome>();
+                    for assignment in [&stage.plan.worker_model, &stage.plan.verifier_model]
+                        .into_iter()
+                        .flatten()
+                    {
+                        bytes += assignment.id.capacity()
+                            + assignment.reasoning.as_ref().map_or(0, String::capacity);
+                        bytes += assignment.fallback.capacity()
+                            * size_of::<crate::model::WorkflowModelCandidate>();
+                        for candidate in &assignment.fallback {
+                            bytes += candidate.id.capacity()
+                                + candidate.reasoning.as_ref().map_or(0, String::capacity);
+                        }
+                    }
+                    for assignment in [
+                        &stage.plan.selected_worker_model,
+                        &stage.plan.selected_verifier_model,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        bytes += assignment.id.capacity() + assignment.reasoning.capacity();
+                    }
+                    for outcome in &stage.route_outcomes {
+                        bytes += outcome.stage.capacity()
+                            + outcome.model.as_str().len()
+                            + outcome.reasoning.capacity();
+                    }
+                }
+            }
+        }
+        bytes as u64
+    }
+
+    fn read(
+        &self,
+        state: &Self::State,
+        fields: Option<&wire::FieldMask>,
+    ) -> Result<Value, CallError> {
+        let mut view =
+            serde_json::to_value(state).map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
+        if let Some(fields) = fields
+            && !fields.paths.is_empty()
+            && let Some(object) = view.as_object_mut()
+        {
+            object.retain(|key, _| fields.paths.contains(key));
+        }
+        Ok(view)
     }
 }
 
@@ -224,14 +318,28 @@ pub fn decode_workflow_projection(value: Option<Value>) -> WorkflowProjection {
 /// Extract `(session, bundle, kind, payload)` from a [`WorkflowEvent`] for `append_extension_event`.
 ///
 /// # Errors
-/// Returns [`HostError::Internal`] if the payload cannot be serialized.
+/// Returns [`CallError`] if the payload cannot be serialized.
 pub fn extension_event_parts(
     event: WorkflowEvent,
-) -> Result<(SessionId, String, String, Value), HostError> {
+) -> Result<(SessionId, String, String, Value), CallError> {
     let session = event.session();
     let kind = event.kind().to_owned();
-    let payload = event
-        .payload()
-        .map_err(|error| HostError::Internal(format!("serialize workflow event: {error}")))?;
+    let payload = event.payload().map_err(|error| {
+        hya_bundle_native_v3::error(
+            STATUS_INTERNAL,
+            format!("serialize workflow event: {error}"),
+        )
+    })?;
     Ok((session, WORKFLOW_BUNDLE_ID.to_owned(), kind, payload))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn replay_matches_v2_snapshot_and_override_bytes() -> Result<(), CallError> {
+    hya_bundle_native_v3::replay::assert_v2_replay(
+        "hya/workflow",
+        WorkflowProjectionReducer,
+        include_str!("../tests/fixtures/v2_replay.json"),
+    )
+    .await
 }

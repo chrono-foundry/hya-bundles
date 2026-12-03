@@ -2,12 +2,18 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/goal
-  version: "0.1.0"
+  version: "0.2.0"
   publisher: hya
 namespace: goal
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+    - { interface_id: 7, min_revision: 1 }
   crate_dir: native
   capabilities:
     - services
@@ -30,15 +36,19 @@ cli:
       reports the goal met, or the iteration cap trips.
     driver: goal
     args:
+      - id: prompt
+        required: true
+        value_name: GOAL
+        help: The condition the agent must satisfy.
       - id: max_iterations
         long: max-iterations
         value: integer
         default: "6"
-        help: Iteration cap for `-p` goal mode.
+        help: Iteration cap for goal mode.
       - id: evaluator_model
         long: evaluator-model
         value_name: PROVIDER/MODEL
         help: >-
-          Evaluator model for `-p` goal mode as `provider/model`. Overrides the
+          Evaluator model for goal mode as `provider/model`. Overrides the
           bundle config `goal.evaluator_model`; without either, the worker's
           current model judges (unless a hook implements `hya/goal:evaluate`).

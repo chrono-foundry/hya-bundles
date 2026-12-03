@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_bundle::{Bundle, PreparedResource};
+use hya_bundle_sdk::bundle::{Bundle, PreparedResource};
 use sha2::{Digest, Sha256};
 
 use crate::compile::{CompiledWorkflow, WorkflowSource, compile};
@@ -339,7 +339,7 @@ fn check_agent_closure(bundle: &Bundle, workflow: &CompiledWorkflow) -> Result<(
         };
         if seen.insert(agent_id.clone()) {
             for target in &agent.can_spawn {
-                if target.as_str() == hya_bundle::SPAWN_ANY_AGENT {
+                if target.as_str() == hya_bundle_sdk::bundle::SPAWN_ANY_AGENT {
                     pending.extend(
                         bundle
                             .agents()

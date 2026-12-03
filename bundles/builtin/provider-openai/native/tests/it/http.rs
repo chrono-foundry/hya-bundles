@@ -5,26 +5,25 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::fixtures::{CatalogDiscoveryRequest, HttpProvider, discover_models};
+use crate::fixtures::{
+    captured_request, catalog_headers, credential, fast_retry, request as req, sse_ok,
+    start_scripted_server, start_sse_server,
+};
 use futures::StreamExt as _;
-use hya_proto::{
+use hya_bundle_sdk::{
     AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, Part, PartId,
     PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage, ToolCallId, ToolName,
     ToolPartState,
 };
-use hya_provider::{
-    CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
-    Provider as _, ProviderError, ReasoningEffort, discover_models,
-};
 use hya_provider_openai::{OpenAiCodexProtocol, OpenAiResponsesProtocol};
-use hya_provider_test_support::{
-    captured_request, catalog_headers, credential, fast_retry, request as req, sse_ok,
-    start_scripted_server, start_sse_server,
+use hya_provider_openai_core::codec::{
+    CompletionRequest, Protocol, ProviderError, ReasoningEffort,
 };
 use serde_json::{Value, json};
 
 fn kind(label: &str) -> Arc<dyn Protocol> {
     match label {
-        "openai" => Arc::new(OpenAiChatProtocol),
         "openai-response" => Arc::new(OpenAiResponsesProtocol),
         "openai-codex" => Arc::new(OpenAiCodexProtocol),
         other => panic!("no kind {other} here"),
@@ -125,9 +124,12 @@ fn model_lists_use_model_resources_and_codex_rows() {
         "https://chatgpt.com/backend-api/codex/models?client_version=0.144.0"
     );
     assert_eq!(
-        hya_provider::parse_catalog_payload(&OpenAiResponsesProtocol, &json!({ "models": [] }))
-            .unwrap_err(),
-        hya_provider::CatalogFailure::Schema
+        hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+            &OpenAiResponsesProtocol,
+            &json!({ "models": [] })
+        )
+        .unwrap_err(),
+        hya_provider_openai_core::codec::CatalogFailure::Schema
     );
 
     let payload = json!({
@@ -144,7 +146,11 @@ fn model_lists_use_model_resources_and_codex_rows() {
             {"slug": "gpt-5.3-codex-spark"}
         ]
     });
-    let models = hya_provider::parse_catalog_payload(&OpenAiCodexProtocol, &payload).unwrap();
+    let models = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &OpenAiCodexProtocol,
+        &payload,
+    )
+    .unwrap();
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "gpt-5.6-sol");
     assert_eq!(models[0].reasoning_default.as_deref(), Some("low"));
@@ -334,7 +340,7 @@ async fn http_provider_responses_stream_decoding_reasoning_tools_errors_and_repl
         }
     ));
 
-    // 2. Responses kinds require a typed terminal; Chat stays permissive; all OpenAI-family report malformed JSON.
+    // 2. Responses kinds require a typed terminal and report malformed JSON.
     for empty_or_done in ["data: [DONE]\n\n", ""] {
         for kind in ["openai-response", "openai-codex"] {
             let evs = response_events(kind, empty_or_done).await;
@@ -343,16 +349,8 @@ async fn http_provider_responses_stream_decoding_reasoning_tools_errors_and_repl
                 [Err(ProviderError::Decode(m))] if m == "Responses stream ended without response.completed or response.incomplete"
             ));
         }
-        let chat = response_events("openai", empty_or_done).await;
-        assert!(matches!(
-            chat.last(),
-            Some(Ok(Event::MessageFinished {
-                finish: FinishReason::Stop,
-                ..
-            }))
-        ));
     }
-    for kind in ["openai", "openai-response", "openai-codex"] {
+    for kind in ["openai-response", "openai-codex"] {
         assert!(matches!(
             response_events(kind, "data: {not-json}\n\n")
                 .await
@@ -618,6 +616,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
     ];
     log.extend(decoded);
     log.push(Event::ToolResult {
+        authorization: None,
         session,
         message,
         part: tool_part,

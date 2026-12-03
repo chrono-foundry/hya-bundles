@@ -2,17 +2,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../../../provider-openai/native/core/tests/support/fixtures.rs"]
+mod fixtures;
+#[path = "../../../../provider-openai/native/core/tests/support/registration.rs"]
+mod registration;
+
 mod conformance;
 mod http;
 
 #[test]
 fn registers_kind_google() {
-    let mut kinds = hya_provider::ProviderKinds::core();
-    for entry in hya_provider_google::provider_kinds() {
-        kinds.register("hya/provider-google", entry).unwrap();
-    }
-    let google = kinds.protocol("google").unwrap();
-    assert_eq!(google.kind(), "google");
-    assert!(!google.supports_tool_images());
-    assert!(!kinds.supports_oauth("google"));
+    let protocols = registration::protocols::<hya_provider_google::Bundle>();
+    assert_eq!(protocols.len(), 1);
+    assert_eq!(protocols[0].kind, "google");
+    assert!(registration::oauth::<hya_provider_google::Bundle>().is_empty());
 }

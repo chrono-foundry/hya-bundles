@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use hya_tool::path::display_path;
 use similar::{ChangeTag, TextDiff};
 
 /// Unified diff patch and line-change counts between two versions of a file.
@@ -31,7 +30,7 @@ pub fn create(path: &Path, content_old: &str, content_new: &str) -> FileDiff {
             ChangeTag::Equal => {}
         }
     }
-    let path = display_path(path);
+    let path = path.to_string_lossy().replace('\\', "/");
     FileDiff {
         patch: diff.unified_diff().header(&path, &path).to_string(),
         additions,

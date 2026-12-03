@@ -1,13 +1,13 @@
-use hya_proto::{Message, MessageId, ModelRef, Part, SessionId};
+use hya_bundle_sdk::{Message, MessageId, ModelRef, Part, SessionId};
 use serde_json::{Value, json};
 
-use hya_provider::catalog_discovery::models_resource_url;
-use hya_provider::compact::parse_responses_compact_items;
-use hya_provider::media::image_url;
-use hya_provider::wire::{ToolImages, tool_input, tool_result};
-use hya_provider::{
-    CatalogFailure, CompactWire, CompletionRequest, Decoder, Protocol, ProviderError,
-    ReasoningEffort,
+use crate::codec::catalog_discovery::models_resource_url;
+use crate::codec::compact::parse_responses_compact_items;
+use crate::codec::media::image_url;
+use crate::codec::wire::{ToolImages, tool_input, tool_result};
+use crate::codec::{
+    CatalogFailure, CompactWire, CompletionRequest, Decoder, MessageContext, MessageRows, Protocol,
+    ProviderError, ReasoningEffort,
 };
 
 use crate::OpenAiResponsesDecoder;
@@ -114,24 +114,38 @@ impl Protocol for OpenAiResponsesProtocol {
     fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
         models_resource_url(base, Some("/responses")).map(String::from)
     }
-    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
-        hya_provider::ReasoningReplayPolicy::ProviderData
+    fn reasoning_replay_policy(&self) -> crate::codec::ReasoningReplayPolicy {
+        crate::codec::ReasoningReplayPolicy::ProviderData
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
         &["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     }
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        self.encode_for_model(req, None, false)
+    fn history_field(&self) -> &'static str {
+        "input"
     }
 
-    fn encode_for_model(
+    fn encode_message(
+        &self,
+        message: &Message,
+        context: &MessageContext<'_>,
+    ) -> Result<MessageRows, ProviderError> {
+        let mut encoded = MessageRows::default();
+        encode_message(
+            &mut encoded.rows,
+            message,
+            context.images,
+            Some(context.model),
+        )?;
+        Ok(encoded)
+    }
+
+    fn encode_fields(
         &self,
         req: &CompletionRequest,
-        _output_limit: Option<u32>,
-        images: bool,
+        _: Option<u32>,
+        _: bool,
     ) -> Result<Value, ProviderError> {
-        let input = encode_input_items_for_model(&req.messages, images, Some(&req.model))?;
         let tools: Vec<Value> = req
             .tools
             .iter()
@@ -146,7 +160,7 @@ impl Protocol for OpenAiResponsesProtocol {
             .collect();
         let mut body = json!({
             "model": req.model.as_str(),
-            "input": input,
+            "input": [],
             "tools": tools,
             "stream": true,
             "store": false,
@@ -201,33 +215,42 @@ pub fn encode_input_items(messages: &[Message], images: bool) -> Result<Vec<Valu
 pub fn encode_input_items_for_model(
     messages: &[Message],
     images: bool,
-    target_model: Option<&hya_proto::ModelRef>,
+    target_model: Option<&hya_bundle_sdk::ModelRef>,
 ) -> Result<Vec<Value>, ProviderError> {
     let images = ToolImages::new(messages, images);
     let mut input = Vec::new();
     for message in messages {
-        let (role, parts) = match message {
-            Message::System { content, .. } => {
-                if let Some(items) = parse_responses_compact_items(content)? {
-                    input.extend(items);
-                } else {
-                    input.push(json!({"role": "system", "content": content}));
-                }
-                continue;
-            }
-            Message::User { parts, .. } => ("user", parts),
-            Message::Assistant { model, parts, .. } => {
-                let same_model = target_model
-                    .is_none_or(|target| hya_proto::context::same_model_id(model, target));
-                emit_assistant(&mut input, parts, same_model, &images)?;
-                continue;
-            }
-        };
-        if let Some(content) = user_content(parts)? {
-            input.push(json!({"role": role, "content": content}));
-        }
+        encode_message(&mut input, message, &images, target_model)?;
     }
     Ok(input)
+}
+
+fn encode_message(
+    input: &mut Vec<Value>,
+    message: &Message,
+    images: &ToolImages<'_>,
+    target_model: Option<&ModelRef>,
+) -> Result<(), ProviderError> {
+    match message {
+        Message::System { content, .. } => {
+            if let Some(items) = parse_responses_compact_items(content)? {
+                input.extend(items);
+            } else {
+                input.push(json!({"role": "system", "content": content}));
+            }
+        }
+        Message::User { parts, .. } => {
+            if let Some(content) = user_content(parts)? {
+                input.push(json!({"role": "user", "content": content}));
+            }
+        }
+        Message::Assistant { model, parts, .. } => {
+            let same_model = target_model
+                .is_none_or(|target| hya_bundle_sdk::context::same_model_id(model, target));
+            emit_assistant(input, parts, same_model, images)?;
+        }
+    }
+    Ok(())
 }
 
 fn emit_assistant(
@@ -268,7 +291,7 @@ fn emit_assistant(
                 } else {
                     serde_json::to_string(input)?
                 };
-                let wire_id = hya_provider::wire::wire_tool_call_id(
+                let wire_id = crate::codec::wire::wire_tool_call_id(
                     call_id,
                     provider_data.as_ref(),
                     same_model,
@@ -299,7 +322,7 @@ fn emit_assistant(
 /// A result without images stays a string; with images `output` is a
 /// content list of `input_text` and `input_image` items.
 fn function_call_output(
-    result: hya_provider::wire::ToolResult<'_>,
+    result: crate::codec::wire::ToolResult<'_>,
 ) -> Result<Value, ProviderError> {
     if result.images.is_empty() {
         return Ok(Value::String(result.text));
@@ -360,8 +383,8 @@ fn user_content(parts: &[Part]) -> Result<Option<Value>, ProviderError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_proto::{MessageId, PartId};
-    use hya_provider::compact::format_responses_compact_system;
+    use crate::codec::compact::format_responses_compact_system;
+    use hya_bundle_sdk::{MessageId, PartId};
 
     #[test]
     fn native_compaction_preserves_the_response_items_and_carried_todo_text() {
@@ -425,9 +448,9 @@ mod tests {
         };
         let call = Part::Tool {
             id: PartId::new(),
-            call_id: hya_proto::ToolCallId::new(),
-            name: hya_proto::ToolName::new("read"),
-            state: hya_proto::ToolPartState::Completed {
+            call_id: hya_bundle_sdk::ToolCallId::new(),
+            name: hya_bundle_sdk::ToolName::new("read"),
+            state: hya_bundle_sdk::ToolPartState::Completed {
                 input: json!({"path": "a.txt"}),
                 output: json!("contents"),
                 time_ms: 1,
@@ -436,8 +459,8 @@ mod tests {
         };
         let assistant = |parts| Message::Assistant {
             id: MessageId::new(),
-            agent: hya_proto::AgentName::new("build"),
-            model: hya_proto::ModelRef::new("model"),
+            agent: hya_bundle_sdk::AgentName::new("build"),
+            model: hya_bundle_sdk::ModelRef::new("model"),
             parts,
             finish: None,
             tokens: None,

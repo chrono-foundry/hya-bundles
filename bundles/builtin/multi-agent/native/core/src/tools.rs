@@ -3,10 +3,11 @@
 
 use std::sync::Arc;
 
+use crate::tool_context::obj_schema;
+use crate::tool_context::{Tool, ToolCtx};
 use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_tool::tool::obj_schema;
-use hya_tool::{AgentDef, Tool, ToolCtx, ToolError};
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -30,11 +31,8 @@ impl Tool for ListAgentsTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        let mut agents = ctx
-            .extension::<Arc<[AgentDef]>>()
-            .map(|roster| roster.to_vec())
-            .unwrap_or_default();
+    async fn execute(&self, ctx: &ToolCtx<'_>, _input: Value) -> Result<Value, ToolError> {
+        let mut agents = ctx.roster.clone();
         agents.sort_by(|left, right| left.name.cmp(&right.name));
         let rows: Vec<Value> = agents
             .iter()
@@ -122,7 +120,7 @@ impl Tool for SearchAgentTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    async fn execute(&self, ctx: &ToolCtx<'_>, input: Value) -> Result<Value, ToolError> {
         let input: SearchAgentInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
         let session = ctx

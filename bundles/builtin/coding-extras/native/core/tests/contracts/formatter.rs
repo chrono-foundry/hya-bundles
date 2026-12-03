@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use hya_coding_extras_core::BuiltinFormatterProvider;
-use hya_coding_extras_core::formatter::{FormatterConfig, FormatterEntry, FormatterProvider};
+use crate::formatter::BuiltinFormatterProvider;
+use crate::formatter::{FormatterConfig, FormatterEntry, FormatterProvider};
 use serde_json::{Value, json};
 
-use crate::common::{TempDirGuard, tempdir};
+use super::common::{TempDirGuard, tempdir};
 
 async fn status_json(config: FormatterConfig) -> Value {
     let provider = BuiltinFormatterProvider::new(config);

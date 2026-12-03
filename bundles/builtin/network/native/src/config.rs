@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use hya_runtime_abi::{HostError, HostRuntime};
+use hya_bundle_native_v3::{bundle_config, error as call_error};
+use hya_bundle_sdk::{CallContext, CallError, status::STATUS_INVALID_ARGUMENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,14 +106,15 @@ impl NetworkConfig {
     /// configs for compatibility.
     ///
     /// # Errors
-    /// Returns [`HostError::InvalidInput`] if a present `webfetch` or
+    /// Returns an invalid-argument error if a present `webfetch` or
     /// `websearch` section fails schema deserialization.
-    pub fn from_json(value: &Value) -> Result<Self, HostError> {
+    pub fn from_json(value: &Value) -> Result<Self, CallError> {
         if value.is_null() {
             return Ok(Self::default());
         }
         let Some(map) = value.as_object() else {
-            return Err(HostError::InvalidInput(
+            return Err(call_error(
+                STATUS_INVALID_ARGUMENT,
                 "hya/network config must be a YAML/JSON mapping".to_string(),
             ));
         };
@@ -122,7 +124,10 @@ impl NetworkConfig {
         let webfetch = match map.get("webfetch") {
             Some(section) if !section.is_null() => {
                 serde_json::from_value::<WebFetchConfig>(section.clone()).map_err(|error| {
-                    HostError::InvalidInput(format!("invalid webfetch config: {error}"))
+                    call_error(
+                        STATUS_INVALID_ARGUMENT,
+                        format!("invalid webfetch config: {error}"),
+                    )
                 })?
             }
             _ => WebFetchConfig::default(),
@@ -130,7 +135,10 @@ impl NetworkConfig {
         let mut websearch = match map.get("websearch") {
             Some(section) if !section.is_null() => {
                 serde_json::from_value::<WebSearchConfig>(section.clone()).map_err(|error| {
-                    HostError::InvalidInput(format!("invalid websearch config: {error}"))
+                    call_error(
+                        STATUS_INVALID_ARGUMENT,
+                        format!("invalid websearch config: {error}"),
+                    )
                 })?
             }
             _ if map.contains_key("provider")
@@ -138,7 +146,10 @@ impl NetworkConfig {
                 || map.contains_key("key") =>
             {
                 serde_json::from_value::<WebSearchConfig>(value.clone()).map_err(|error| {
-                    HostError::InvalidInput(format!("invalid websearch config: {error}"))
+                    call_error(
+                        STATUS_INVALID_ARGUMENT,
+                        format!("invalid websearch config: {error}"),
+                    )
                 })?
             }
             _ => WebSearchConfig::default(),
@@ -155,13 +166,16 @@ impl NetworkConfig {
     /// Parse `hya/network` configuration directly from YAML (`config.yml`).
     ///
     /// # Errors
-    /// Returns [`HostError::InvalidInput`] on invalid YAML or schema mismatch.
-    pub fn from_yaml(yaml: &str) -> Result<Self, HostError> {
+    /// Returns an invalid-argument error on invalid YAML or schema mismatch.
+    pub fn from_yaml(yaml: &str) -> Result<Self, CallError> {
         if yaml.trim().is_empty() {
             return Ok(Self::default());
         }
         let value: Value = serde_norway::from_str(yaml).map_err(|error| {
-            HostError::InvalidInput(format!("parse network config.yml: {error}"))
+            call_error(
+                STATUS_INVALID_ARGUMENT,
+                format!("parse network config.yml: {error}"),
+            )
         })?;
         Self::from_json(&value)
     }
@@ -195,7 +209,6 @@ fn resolve_env_placeholder(raw: &str) -> Option<String> {
 pub struct NetworkPlane {
     bundle_id: String,
     config: RwLock<NetworkConfig>,
-    loaded: AtomicBool,
     running: AtomicBool,
 }
 
@@ -212,17 +225,14 @@ impl NetworkPlane {
         Self {
             bundle_id: bundle_id.into(),
             config: RwLock::new(config),
-            loaded: AtomicBool::new(false),
             running: AtomicBool::new(false),
         }
     }
 
-    /// Create a pre-configured plane (marked loaded) for direct tool construction or tests.
+    /// Create a pre-configured plane for direct tool construction or tests.
     #[must_use]
     pub fn configured(config: NetworkConfig) -> Arc<Self> {
-        let plane = Self::new(BUNDLE_ID, config);
-        plane.loaded.store(true, Ordering::Release);
-        Arc::new(plane)
+        Arc::new(Self::new(BUNDLE_ID, config))
     }
 
     /// Owning bundle identity.
@@ -240,16 +250,15 @@ impl NetworkPlane {
             .clone()
     }
 
-    /// Replace the active [`NetworkConfig`] and mark it loaded.
+    /// Replace the active [`NetworkConfig`].
     pub fn set_config(&self, config: NetworkConfig) {
         *self
             .config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
-        self.loaded.store(true, Ordering::Release);
     }
 
-    /// Whether [`crate::NetworkService::start`] has started this plane.
+    /// Whether the network service has started this plane.
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
@@ -260,37 +269,13 @@ impl NetworkPlane {
         self.running.store(running, Ordering::Release);
     }
 
-    /// Reload configuration from `runtime.catalog_reader().bundle_config(...)`.
-    ///
-    /// # Errors
-    /// Propagates invalid configuration or host read failures.
-    pub async fn reload_from_host(
+    /// Load effective configuration through the scoped host catalog.
+    pub(crate) async fn reload_from_host(
         &self,
-        runtime: &dyn HostRuntime,
-    ) -> Result<NetworkConfig, HostError> {
-        let raw = runtime
-            .catalog_reader()
-            .bundle_config(&self.bundle_id)
-            .await?;
-        let parsed = NetworkConfig::from_json(&raw)?;
-        self.set_config(parsed.clone());
-        Ok(parsed)
-    }
-
-    /// Return the active configuration, lazily loading from `runtime` if the
-    /// service has not yet populated it.
-    pub(crate) async fn effective_config(
-        &self,
-        runtime: Option<&dyn HostRuntime>,
-    ) -> NetworkConfig {
-        if self.loaded.load(Ordering::Acquire) {
-            return self.config();
-        }
-        if let Some(runtime) = runtime
-            && let Ok(parsed) = self.reload_from_host(runtime).await
-        {
-            return parsed;
-        }
-        self.config()
+        context: &CallContext<'_>,
+    ) -> Result<(), CallError> {
+        let raw = bundle_config(context, &self.bundle_id).await?;
+        self.set_config(NetworkConfig::from_json(&raw)?);
+        Ok(())
     }
 }

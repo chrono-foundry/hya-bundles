@@ -7,21 +7,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::formatter::{FormatterError, FormatterProvider, FormatterStatus};
+use crate::lsp_service::{LspError, LspProvider, LspRequest};
 use async_trait::async_trait;
-use hya_coding_extras_core::formatter::{FormatterError, FormatterProvider, FormatterStatus};
-use hya_coding_extras_core::lsp_service::{LspError, LspProvider, LspRequest};
-use hya_proto::SessionId;
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolCtx};
+use hya_bundle_native_v3::testing::{Rule, TestToolContext as ToolCtx};
+use hya_bundle_sdk::{Action, SessionId};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 
 pub fn allow(action: Action, pat: &str) -> Rule {
-    Rule::new(action, pat, Mode::Allow)
+    Rule::allow(action, pat)
 }
 
 pub fn deny(action: Action, pat: &str) -> Rule {
-    Rule::new(action, pat, Mode::Deny)
+    Rule::deny(action, pat)
 }
 
 pub fn tempdir(tag: &str) -> PathBuf {
@@ -51,15 +50,12 @@ impl Drop for TempDirGuard {
 }
 
 pub fn ctx_with(rules: Vec<Rule>, workdir: PathBuf) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(rules));
-    ToolCtx::new(workdir, permission, CancellationToken::new())
+    ToolCtx::new("hya/coding-extras", workdir, rules)
 }
 
 pub fn ctx_in_session(rules: Vec<Rule>, workdir: PathBuf, session: SessionId) -> ToolCtx {
     let mut ctx = ctx_with(rules, workdir);
     ctx.session = Some(session);
-    ctx.permission = ctx.permission.for_session(session);
-    ctx.interaction = ctx.interaction.for_session(session);
     ctx
 }
 

@@ -1,40 +1,26 @@
-//! Native ABI v2 [`UriSchemaHandler`] for `channel://<id>[?last=N]`.
-//!
-//! Registered into `HandleRouter` so BOTH standard `hya-bare` `read` AND
-//! `hya/hashline` `read` resolve `channel://` handles uniformly with zero
-//! hardcoded `ChannelUriHandler` in `hya-engine`.
-
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use hya_runtime_abi::{HostError, UriContent, UriResolveCtx, UriSchemaHandler};
-use serde_json::json;
+//! Session-scoped reads of mail history through the channel URI schema.
 
 use crate::service::AgentChannelsService;
-
-/// ABI v2 [`UriSchemaHandler`] resolving `channel://<id>[?last=N]` through
-/// [`AgentChannelsService`] / [`hya_runtime_abi::HostRuntime`].
-pub struct ChannelUriSchemaHandler {
-    service: Arc<AgentChannelsService>,
-}
-
-impl ChannelUriSchemaHandler {
-    /// Construct a `channel://` URI handler backed by `service`.
-    #[must_use]
-    pub fn new(service: Arc<AgentChannelsService>) -> Self {
-        Self { service }
-    }
-}
+use hya_bundle_sdk::conversion::json as attach_json;
+use hya_bundle_sdk::dispatch::bundle::uri_handler;
+use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
+use hya_bundle_sdk::wire::bundle as b;
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_native_v3_wire::ffi::MEDIA_TEXT;
+use serde_json::json;
 
 /// Parse `channel://<id>[?last=N]` into `(channel_id, Option<last>)`.
 ///
 /// # Errors
-/// Returns [`HostError::InvalidInput`] if the URI does not carry the `channel://`
+/// Returns [`CallError`] if the URI does not carry the `channel://`
 /// scheme prefix or has an empty channel id.
-pub fn parse_channel_uri(uri: &str) -> Result<(String, Option<usize>), HostError> {
-    let rest = uri
-        .strip_prefix("channel://")
-        .ok_or_else(|| HostError::InvalidInput(format!("invalid channel URI `{uri}`")))?;
+pub fn parse_channel_uri(uri: &str) -> Result<(String, Option<usize>), CallError> {
+    let rest = uri.strip_prefix("channel://").ok_or_else(|| {
+        hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            format!("invalid channel URI `{uri}`"),
+        )
+    })?;
     let (id, query) = match rest.split_once('?') {
         Some((id, query)) => (id, Some(query)),
         None => (rest, None),
@@ -46,55 +32,30 @@ pub fn parse_channel_uri(uri: &str) -> Result<(String, Option<usize>), HostError
     });
     let id = id.trim().to_string();
     if id.is_empty() {
-        return Err(HostError::InvalidInput(
+        return Err(hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
             "channel:// URI requires a non-empty channel id".to_string(),
         ));
     }
     Ok((id, last))
 }
 
-#[async_trait]
-impl UriSchemaHandler for ChannelUriSchemaHandler {
-    fn scheme(&self) -> &str {
-        "channel"
-    }
+/// Reads channel mail and acknowledges its cursor.
+pub struct ChannelUriSchemaHandler;
 
-    fn description(&self) -> &str {
-        concat!(
-            "team mail history. `channel://<id>` reads the latest message, ",
-            "`channel://<id>?last=N` the last N; channel ids come from `list_channel`, ",
-            "a `[NEW MAIL]` notice, or a rejected `report`; a member handle ",
-            "(`channel://main/scout-suzuran`) reads your DM with it. Reading marks your inbox seen."
-        )
-    }
-
-    async fn read(&self, ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {
-        let (channel, last) = parse_channel_uri(uri)?;
-        let session = ctx.session.ok_or_else(|| {
-            HostError::Unavailable(
-                "channel:// reads are only available inside a running team".to_string(),
-            )
-        })?;
-        let owned_runtime;
-        let runtime = match ctx.runtime {
-            Some(rt) => rt,
-            None => {
-                owned_runtime = self.service.runtime().map_err(|_| {
-                    HostError::Unavailable(
-                        "channel:// reads are only available inside a running team".to_string(),
-                    )
-                })?;
-                owned_runtime.as_ref()
-            }
-        };
-        let read = AgentChannelsService::read_channel_history(
-            runtime,
-            ctx.actor_claim,
-            session,
-            &channel,
-            last,
-        )
-        .await?;
+impl uri_handler::Handler<CallContext<'_>, AttachmentData> for ChannelUriSchemaHandler {
+    async fn read(
+        &self,
+        runtime: &CallContext<'_>,
+        request: Packet<b::UriReadRequest, AttachmentData>,
+    ) -> Result<Packet<b::UriReadResponse, AttachmentData>, CallError> {
+        let (channel, last) = parse_channel_uri(&request.message.uri)?;
+        let ctx = request.message.context.ok_or(STATUS_INVALID_ARGUMENT)?;
+        let session =
+            crate::rpc::parse_session(ctx.session.as_deref().ok_or(STATUS_INVALID_ARGUMENT)?)?;
+        let read =
+            AgentChannelsService::read_channel_history(runtime, ctx.fence, session, &channel, last)
+                .await?;
         let count = read.messages.len();
         let rendered: Vec<String> = read
             .messages
@@ -119,16 +80,24 @@ impl UriSchemaHandler for ChannelUriSchemaHandler {
         } else {
             String::new()
         };
-        Ok(UriContent {
-            body: format!("{output}{tail}"),
-            media_type: "text/plain".to_string(),
-            metadata: Some(json!({
+        let mut reply = Packet::new(b::UriReadResponse {
+            media_type: "text/plain".into(),
+            ..Default::default()
+        });
+        reply.message.body = Some(reply.attach(AttachmentData {
+            media: MEDIA_TEXT,
+            bytes: format!("{output}{tail}").into_bytes(),
+        })?);
+        reply.message.metadata = Some(attach_json(
+            &mut reply,
+            &json!({
                 "type": "channel",
                 "channel": read.channel,
                 "count": count,
                 "unreadRemaining": read.unread_remaining,
                 "warning": read.warning,
-            })),
-        })
+            }),
+        )?);
+        Ok(reply)
     }
 }

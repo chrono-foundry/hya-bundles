@@ -81,10 +81,10 @@ jobs:
               --out sdk \
               --xtask "$xtask" \
               --allow-build-fallback
-            bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz
+            bash scripts/setup-abi-sdk.sh sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz
             python3 scripts/package.py "$xtask" native dist sdk/abi-manifest.json
             cp sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
-            cp sdk/hya-abi-sdk-*.tar.gz dist/
+            cp sdk/hya-abi-sdk-*.tar.gz sdk/v3/hya-abi-v3-sdk-*.tar.gz dist/
           else
             python3 scripts/package.py "$xtask" portable dist
           fi
@@ -102,7 +102,9 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ matrix.target }}
-          path: dist/
+          path: |
+            dist/
+            !dist/SHA256SUMS
           if-no-files-found: error
   publish:
     needs: [pin, build]
@@ -125,7 +127,7 @@ jobs:
         run: |
           notes="$(mktemp)"
           {
-            printf "Built against Native Runtime ABI \`v%s\` (\`%s\`, contract \`%s\`).\n\n" \
+            printf "Includes 19 Native ABI v3 bundles and 12 portable bundles. Legacy ABI SDK pin \`v%s\` (\`%s\`, contract \`%s\`).\n\n" \
               "$ABI_SEMVER" "$ABI_RELEASE_TAG" "${ABI_CONTRACT_DIGEST:0:16}"
             printf "| Target | ABI ID | Rustc |\n| --- | --- | --- |\n"
             for manifest in dist/abi-manifest-*.json; do

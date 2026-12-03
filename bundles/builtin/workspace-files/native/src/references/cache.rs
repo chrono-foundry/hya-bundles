@@ -17,16 +17,13 @@ pub(super) fn materialize(repo_spec: &str, branch: Option<&str>, path: PathBuf) 
     };
     let remote = repository::remote(&reference).to_string();
     let branch = branch.map(ToString::to_string);
+    let Some(active) = ActivePath::claim(path) else {
+        return;
+    };
+    // The SDK runs intercepts and these Git tasks on its generation executor.
     tokio::spawn(async move {
-        if !wait_for_turn(&path).await {
-            tracing::warn!(
-                repository = %remote,
-                path = %path.display(),
-                "timed out waiting to materialize compat reference"
-            );
-            return;
-        }
-        if let Err(error) = ensure(&remote, branch.as_deref(), &path).await {
+        let path = &active.0;
+        if let Err(error) = ensure(&remote, branch.as_deref(), path).await {
             tracing::warn!(
                 %error,
                 repository = %remote,
@@ -34,7 +31,6 @@ pub(super) fn materialize(repo_spec: &str, branch: Option<&str>, path: PathBuf) 
                 "failed to materialize compat reference"
             );
         }
-        unmark_active(&path);
     });
 }
 
@@ -43,26 +39,23 @@ fn active_paths() -> &'static Mutex<BTreeSet<PathBuf>> {
     ACTIVE.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-fn mark_active(path: &Path) -> bool {
-    let Ok(mut active) = active_paths().lock() else {
-        return false;
-    };
-    active.insert(path.to_path_buf())
-}
+struct ActivePath(PathBuf);
 
-async fn wait_for_turn(path: &Path) -> bool {
-    for _ in 0..1500 {
-        if mark_active(path) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+impl ActivePath {
+    fn claim(path: PathBuf) -> Option<Self> {
+        let mut paths = active_paths()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        paths.insert(path.clone()).then(|| Self(path))
     }
-    false
 }
 
-fn unmark_active(path: &Path) {
-    if let Ok(mut active) = active_paths().lock() {
-        active.remove(path);
+impl Drop for ActivePath {
+    fn drop(&mut self) {
+        active_paths()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 

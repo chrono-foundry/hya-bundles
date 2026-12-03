@@ -4,12 +4,13 @@
 
 use std::sync::Arc;
 
-use hya_provider::{CompletionRequest, HttpProvider, ModelLimitOverride, Protocol};
-use hya_provider_openai::OpenAiResponsesProtocol;
-use hya_provider_test_support::tool_images::{
+use crate::fixtures::tool_images::{
     NOT_SHOWN, PNG, READ_TEXT, assert_images_follow_latest_tool_round, assert_not_sent_again,
     assert_tool_result_image_budget, continuing, read_image, text, tool,
 };
+use crate::fixtures::{HttpProvider, ModelLimitOverride};
+use hya_provider_openai::OpenAiResponsesProtocol;
+use hya_provider_openai_core::codec::{CompletionRequest, Protocol};
 use serde_json::{Value, json};
 
 #[test]
@@ -68,7 +69,7 @@ fn route(protocol: OpenAiResponsesProtocol, output: u32) -> HttpProvider {
         "12th",
         Arc::new(protocol),
         "https://api.12th.day/v1",
-        hya_provider_test_support::credential("key", None),
+        crate::fixtures::credential("key", None),
         [LIMITED.to_string(), UNLIMITED.to_string()],
     )
     .unwrap()
@@ -84,7 +85,7 @@ fn route(protocol: OpenAiResponsesProtocol, output: u32) -> HttpProvider {
 fn request(model: &str, max: Option<u32>, _reasoning: Option<()>) -> CompletionRequest {
     CompletionRequest {
         max_output_tokens: max,
-        ..hya_provider_test_support::request(model)
+        ..crate::fixtures::request(model)
     }
 }
 

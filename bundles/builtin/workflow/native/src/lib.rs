@@ -1,20 +1,5 @@
-//! Lockstep Native Runtime ABI v2 `cdylib` entry point for `hya/workflow`.
+//! Native ABI v3 entry point for `hya/workflow`.
 
 pub use hya_workflow_core::*;
 
-hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
-    hya_workflow_core::register_bundle_with_runtime(ctx.runtime(), out)
-});
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn cdylib_registers_workflow_extensions() {
-        let mut regs = hya_runtime_abi::NativeRegistrations::default();
-        assert_eq!(hya_workflow_core::register_bundle(&mut regs), Ok(()));
-        assert_eq!(regs.services.len(), 1);
-        assert_eq!(regs.tools.len(), 1);
-        assert_eq!(regs.api_handlers.len(), 1);
-        assert_eq!(regs.projection_reducers.len(), 1);
-    }
-}
+hya_bundle_sdk::export_native_bundle_v3!(Workflow, id = "hya/workflow", version = "0.2.0");

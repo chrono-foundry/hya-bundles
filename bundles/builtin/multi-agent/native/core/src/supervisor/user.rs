@@ -1,7 +1,7 @@
 //! User actions on subagents: archive and steer.
 
-use hya_proto::SessionId;
-use hya_runtime_abi::HostError;
+use crate::runtime_types::HostError;
+use hya_bundle_sdk::SessionId;
 use serde_json::Value;
 
 use super::{Supervisor, lineage, mail};
@@ -69,7 +69,7 @@ impl Supervisor {
             &format!("{USER_STEER_PREFIX}{text}"),
         )
         .await?;
-        self.resume_for_user(child);
+        self.resume_for_user(child).await;
         Ok(receipt)
     }
 }

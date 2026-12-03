@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-archive=$(realpath "${1:?usage: setup-abi-sdk.sh <sdk.tar.gz>}")
+v2=$(realpath "${1:?usage: setup-abi-sdk.sh <v2-sdk.tar.gz> <v3-sdk.tar.gz>}")
+v3=$(realpath "${2:?usage: setup-abi-sdk.sh <v2-sdk.tar.gz> <v3-sdk.tar.gz>}")
 cd "$(dirname "$0")/.."
-mkdir -p .abi-sdk .cargo
-tar -xzf "$archive" -C .abi-sdk
+mkdir -p .abi-sdk .abi-sdk-v3 .cargo
+tar -xzf "$v2" -C .abi-sdk
+tar -xzf "$v3" -C .abi-sdk-v3
 cp .abi-sdk/Cargo.lock.abi .abi-sdk/Cargo.lock
+cp .abi-sdk-v3/Cargo.lock.abi .abi-sdk-v3/Cargo.lock
 cp .abi-sdk/Cargo.lock.abi Cargo.lock
 {
   echo '[patch.crates-io]'

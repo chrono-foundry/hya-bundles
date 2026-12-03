@@ -3,19 +3,23 @@
 //! depth-aware tool visibility, the leader-failed broadcast, and the `wait`
 //! mail acknowledgement.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use hya_proto::{Envelope, Event, FinishReason, Role, SessionId};
-use hya_runtime_abi::{
-    HeadlessRunPhase, HookPoint, HostError, HostRuntime, NativeHeadlessRunInput, NativeHook,
-    NativeMessageUserBeforeInput, NativeSessionCloseInput, NativeSessionLifecycleInput,
-    NativeSessionRestoreInput, NativeStreamPermit, NativeStreamPermitInput, NativeToolAfterInput,
-    NativeToolAfterOutcome, NativeToolResult, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
-    NativeTurnStopInput, ToolVisibilityInput, ToolVisibilityOutcome,
+use crate::runtime_types::{
+    HeadlessRunPhase, HostError, HostRuntime, NativeHeadlessRunInput, NativeMessageUserBeforeInput,
+    NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
+    NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput, ToolVisibilityInput,
+    ToolVisibilityOutcome,
 };
+use hya_bundle_sdk::{Envelope, Event, FinishReason, Role, SessionId};
 
-use crate::contract::SPAWN_POINT;
+use hya_bundle_sdk::conversion::json;
+use hya_bundle_sdk::dispatch::host::session_store;
+use hya_bundle_sdk::wire::host as h;
+use hya_bundle_sdk::{CallContext, CallError, Packet, ToolCallId};
+
+pub(crate) const COMMIT_HANDLE: u64 = 11;
 use crate::governor::MAX_SUBAGENT_DEPTH;
 use crate::model::{RosterEntry, RosterStatus, TeamState, scope};
 use crate::store;
@@ -28,21 +32,6 @@ pub const HOOK_ID: &str = "multi-agent";
 /// not orchestrate. `workflow` spawns through this bundle.
 pub const ORCHESTRATION_TOOLS: &[&str] =
     &["task", "list_agents", "workflow", "search_agent", "archive"];
-
-const POINTS: &[HookPoint] = &[
-    HookPoint::TurnAdmit,
-    HookPoint::TurnStop,
-    HookPoint::SessionClose,
-    HookPoint::HeadlessRun,
-    HookPoint::SessionRestore,
-    HookPoint::RuntimeRestored,
-    HookPoint::ToolVisibility,
-    HookPoint::MessageUserBefore,
-    HookPoint::SessionEnd,
-    HookPoint::EventObserve,
-    HookPoint::ToolExecuteAfter,
-    HookPoint::ModelStreamPermit,
-];
 
 /// Text sent to every live member when the lead's turn fails.
 #[must_use]
@@ -117,7 +106,7 @@ pub fn live_subagents_line(
 /// The bundle hook over the supervisor.
 pub struct MultiAgentHooks {
     supervisor: Arc<Supervisor>,
-    declared: OnceLock<Vec<String>>,
+    pending: Mutex<HashMap<u64, (SessionId, crate::supervisor::WaitAck)>>,
     /// Root-driver holds of headless runs, one per unmatched `Start`: the
     /// session-wide run and each lead run nest on the same session.
     headless: std::sync::Mutex<std::collections::HashMap<SessionId, Vec<RootDriverActivity>>>,
@@ -131,7 +120,7 @@ impl MultiAgentHooks {
     pub fn new(supervisor: Arc<Supervisor>) -> Self {
         Self {
             supervisor,
-            declared: OnceLock::new(),
+            pending: Mutex::default(),
             headless: std::sync::Mutex::new(std::collections::HashMap::new()),
             failures: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
@@ -161,30 +150,8 @@ impl MultiAgentHooks {
     }
 }
 
-#[async_trait]
-impl NativeHook for MultiAgentHooks {
-    fn id(&self) -> &str {
-        HOOK_ID
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        POINTS
-    }
-
-    fn declared_points(&self) -> &[String] {
-        self.declared.get_or_init(|| vec![SPAWN_POINT.to_owned()])
-    }
-
-    async fn invoke_declared(
-        &self,
-        _point: &str,
-        _input: serde_json::Value,
-    ) -> Result<Option<serde_json::Value>, HostError> {
-        // Observers of the spawn point answer `None`; this bundle only declares it.
-        Ok(None)
-    }
-
-    async fn turn_admit(
+impl MultiAgentHooks {
+    pub(crate) async fn turn_admit(
         &self,
         input: NativeTurnAdmitInput,
     ) -> Result<NativeTurnAdmitOutcome, HostError> {
@@ -209,22 +176,29 @@ impl NativeHook for MultiAgentHooks {
         Ok(NativeTurnAdmitOutcome::Admit)
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
-        Ok(!self.supervisor.stop_for_user(input.session).is_empty())
+    pub(crate) async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
+        Ok(!self
+            .supervisor
+            .stop_for_user(input.session)
+            .await
+            .is_empty())
     }
 
-    async fn message_user_before(
+    pub(crate) async fn message_user_before(
         &self,
         input: NativeMessageUserBeforeInput,
     ) -> Result<String, HostError> {
         // A wake's own text passes these hooks too; only the user resumes.
         if !self.supervisor.is_hook_wake(input.session) {
-            self.supervisor.resume_for_user(input.session);
+            self.supervisor.resume_for_user(input.session).await;
         }
         Ok(input.text)
     }
 
-    async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
+    pub(crate) async fn session_close(
+        &self,
+        input: NativeSessionCloseInput,
+    ) -> Result<(), HostError> {
         let host = self.host()?;
         let (root, depth) = lineage(host.as_ref(), input.session).await?;
         if depth == 0 {
@@ -246,9 +220,10 @@ impl NativeHook for MultiAgentHooks {
         Ok(())
     }
 
-    async fn headless_run(
+    pub(crate) async fn headless_run(
         &self,
         input: NativeHeadlessRunInput,
+        late: bool,
     ) -> Result<Option<String>, HostError> {
         match input.phase {
             HeadlessRunPhase::Start => {
@@ -273,8 +248,6 @@ impl NativeHook for MultiAgentHooks {
                 let host = self.host()?;
                 let (root, _) = lineage(host.as_ref(), input.session).await?;
                 let team = store::team(host.as_ref(), root).await?;
-                let late = hya_tool::deadline::current()
-                    .is_some_and(|deadline| deadline.stage() >= hya_tool::deadline::Stage::WrapUp);
                 Ok(live_subagents_line(
                     &team,
                     &self.supervisor.released(root),
@@ -284,18 +257,18 @@ impl NativeHook for MultiAgentHooks {
         }
     }
 
-    async fn session_restore(
+    pub(crate) async fn session_restore(
         &self,
         input: NativeSessionRestoreInput,
     ) -> Result<Option<String>, HostError> {
         self.supervisor.restore_suffix(input.session).await
     }
 
-    async fn runtime_restored(&self) -> Result<(), HostError> {
+    pub(crate) async fn runtime_restored(&self) -> Result<(), HostError> {
         self.supervisor.runtime_restored().await.map(drop)
     }
 
-    async fn tool_visibility(
+    pub(crate) async fn tool_visibility(
         &self,
         input: ToolVisibilityInput,
     ) -> Result<ToolVisibilityOutcome, HostError> {
@@ -314,59 +287,66 @@ impl NativeHook for MultiAgentHooks {
         })
     }
 
-    async fn model_stream_permit(
-        &self,
-        input: NativeStreamPermitInput,
-    ) -> Result<Option<NativeStreamPermit>, HostError> {
-        // The lead draws from the reserved class so members cannot starve it.
-        let governor = self.supervisor.governor();
-        let permit = if input.depth == 0 {
-            governor.acquire_reserved_stream().await
-        } else {
-            governor.acquire_general_stream().await
-        };
-        Ok(permit.map(|permit| NativeStreamPermit(Box::new(permit))))
+    pub(crate) fn session_end(&self, input: NativeSessionLifecycleInput) {
+        self.supervisor.forget_wait_stalls(input.session);
+        crate::supervisor::lock(&self.pending).retain(|_, (session, _)| *session != input.session);
     }
 
-    async fn session_end(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-        self.supervisor.forget_wait_stalls(input.session);
+    pub(crate) async fn stage_wait_ack(
+        &self,
+        host: &CallContext<'_>,
+        session: SessionId,
+        call: ToolCallId,
+        token: u64,
+        success: bool,
+    ) -> Result<(), CallError> {
+        let Some(ack) = self
+            .supervisor
+            .take_wait_ack(session, call)
+            .filter(|_| success)
+        else {
+            return Ok(());
+        };
+        let mut packet = Packet::new(h::StageExtensionEventRequest {
+            staging_token: token,
+            target_session: ack.root.to_string(),
+            bundle: crate::model::BUNDLE_ID.into(),
+            kind: "mail_consumed".into(),
+            receipt_id: Some(COMMIT_HANDLE),
+            payload: None,
+        });
+        packet.message.payload = Some(json(
+            &mut packet,
+            &serde_json::json!({
+                "handle": ack.handle, "through": ack.through,
+            }),
+        )?);
+        crate::supervisor::lock(&self.pending).insert(token, (session, ack));
+        if let Err(error) = host
+            .host()
+            .call(session_store::STAGE_EXTENSION_EVENT, packet)
+            .await
+        {
+            crate::supervisor::lock(&self.pending).remove(&token);
+            return Err(error);
+        }
         Ok(())
     }
 
-    async fn tool_execute_after(
-        &self,
-        input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        // Taken on any result, under whatever name the tool runs: only a
-        // successful one commits the acknowledgement.
-        if let Some(ack) = self.supervisor.take_wait_ack(input.session, input.call)
-            && matches!(input.result, NativeToolResult::Ok { .. })
+    pub(crate) fn committed(&self, token: u64) {
+        let committed = crate::supervisor::lock(&self.pending).remove(&token);
+        if let Some((session, ack)) = committed
+            && ack.incoming
         {
-            let host = self.host()?;
-            let supervisor = Arc::downgrade(&self.supervisor);
-            let session = input.session;
-            let on_commit: Box<dyn FnOnce() + Send> = Box::new(move || {
-                if ack.incoming
-                    && let Some(supervisor) = supervisor.upgrade()
-                {
-                    supervisor.on_mail_consumed(session, ack.mark);
-                }
-            });
-            host.session_store().stage_extension_event(
-                session,
-                ack.root,
-                crate::model::BUNDLE_ID,
-                "mail_consumed",
-                serde_json::json!({ "handle": ack.handle, "through": ack.through }),
-                Some(on_commit),
-            )?;
+            self.supervisor.on_mail_consumed(session, ack.mark);
         }
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
-        })
     }
 
-    fn on_event(&self, envelope: &Envelope) {
+    pub(crate) fn event_gap(&self) {
+        self.supervisor.recover_event_gap();
+    }
+
+    pub(crate) fn on_event(&self, envelope: &Envelope) {
         match &envelope.event {
             Event::Error {
                 session: Some(session),

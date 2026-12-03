@@ -2,6 +2,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../../../provider-openai/native/core/tests/support/fixtures.rs"]
+mod fixtures;
+#[path = "../../../../provider-openai/native/core/tests/support/registration.rs"]
+mod registration;
+
 mod conformance;
 mod http;
 mod output_limits;
@@ -9,11 +14,9 @@ mod tool_result_images;
 
 #[test]
 fn registers_kind_anthropic() {
-    let mut kinds = hya_provider::ProviderKinds::core();
-    for entry in hya_provider_anthropic::provider_kinds() {
-        kinds.register("hya/provider-anthropic", entry).unwrap();
-    }
-    assert_eq!(kinds.protocol("anthropic").unwrap().kind(), "anthropic");
-    assert!(!kinds.supports_oauth("anthropic"));
-    assert!(kinds.protocol("anthropic").unwrap().supports_prompt_cache());
+    let protocols = registration::protocols::<hya_provider_anthropic::Bundle>();
+    assert_eq!(protocols.len(), 1);
+    assert_eq!(protocols[0].kind, "anthropic");
+    assert!(registration::oauth::<hya_provider_anthropic::Bundle>().is_empty());
+    assert!(protocols[0].prompt_cache);
 }

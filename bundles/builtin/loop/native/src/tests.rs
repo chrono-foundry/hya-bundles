@@ -1,564 +1,34 @@
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
+use super::*;
+use crate::types::{PLANNER_HOOK, SHOULD_STOP_HOOK, VERIFIER_HOOK};
 use async_trait::async_trait;
-use hya_bundle::{Bundle, BundleSource, PreparedAgent, SourceFile};
-use hya_bundle_prepare::prepare_package;
-use hya_proto::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    PartId, Projection, Role, SessionId,
+use hya_bundle_iteration_driver::DriverRunOutcome;
+use hya_bundle_sdk::dispatch::host::model_caller;
+use hya_bundle_sdk::test_host::TestHost;
+use hya_bundle_sdk::wire::host::CompleteResponse;
+use hya_bundle_sdk::{CallError, ModelRef, Packet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
-use hya_runtime_abi::{
-    BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, DriverRunOutcome, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeService, SessionListFilter,
-    SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus, abi_digest_v2,
-};
-use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::*;
-
-// ---------------------------------------------------------------------------
-// Mock HostRuntime for pure ABI v2 unit testing
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct MockHostState {
-    projections: HashMap<SessionId, Arc<Projection>>,
-    sessions: HashMap<SessionId, SessionSummaryMeta>,
-    model_replies: Vec<Result<String, HostError>>,
-    model_requests: Vec<ModelCallRequest>,
-    spawned_prompts: Vec<String>,
-    events: Vec<(SessionId, String, String, Value)>,
-    bundle: Option<Bundle>,
-    bundle_configs: HashMap<String, Value>,
-    block_model_until_cancel: Option<Arc<tokio::sync::Notify>>,
-    last_model_cancel: Option<CancellationToken>,
-    should_stop: Option<String>,
-    should_stop_calls: usize,
-    hook_verdict: Option<Result<Option<Value>, HostError>>,
-    hook_plan: Option<Result<Option<Value>, HostError>>,
+fn model_host(reply: Result<String, CallError>) -> TestHost {
+    let host = TestHost::new("hya/loop");
+    host.script(
+        model_caller::COMPLETE,
+        reply.map(|text| {
+            Packet::new(CompleteResponse {
+                text,
+                ..Default::default()
+            })
+        }),
+    )
+    .unwrap();
+    host
 }
-
-struct MockHostRuntime {
-    state: Mutex<MockHostState>,
-}
-
-impl MockHostRuntime {
-    fn new(state: MockHostState) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(state),
-        })
-    }
-
-    fn with_model_replies(replies: Vec<Result<String, HostError>>) -> Arc<Self> {
-        Self::new(MockHostState {
-            model_replies: replies,
-            ..MockHostState::default()
-        })
-    }
-}
-
-#[async_trait]
-impl HostSessionStore for MockHostRuntime {
-    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        Ok(self.state.lock().unwrap().sessions.contains_key(&session))
-    }
-
-    async fn read_events(
-        &self,
-        _session: SessionId,
-        _after_seq: Option<EventSeq>,
-        _limit: Option<usize>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn append_events(
-        &self,
-        _session: SessionId,
-        _claim: Option<ActorClaim>,
-        _events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn append_extension_event(
-        &self,
-        _session: SessionId,
-        _bundle: &str,
-        _kind: &str,
-        _payload: Value,
-        _claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .projections
-            .get(&session)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(Projection::default())))
-    }
-
-    async fn read_extension_state(
-        &self,
-        _session: SessionId,
-        _bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(None)
-    }
-
-    async fn session_metadata(
-        &self,
-        session: SessionId,
-    ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        Ok(self.state.lock().unwrap().sessions.get(&session).cloned())
-    }
-
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Ok(Vec::new())
-    }
-}
-
-#[async_trait]
-impl HostBundleStorage for MockHostRuntime {
-    async fn get_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
-    ) -> Result<Option<BundleStateEntry>, HostError> {
-        Ok(None)
-    }
-
-    async fn put_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
-        _value: Value,
-        _expected_version: Option<u64>,
-    ) -> Result<BundleStateEntry, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn delete_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
-    ) -> Result<bool, HostError> {
-        Ok(false)
-    }
-
-    async fn list_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn acquire_claim(
-        &self,
-        _request: BundleClaimRequest,
-    ) -> Result<BundleClaimLease, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn renew_claim(
-        &self,
-        _lease: &BundleClaimLease,
-        _ttl_millis: u64,
-    ) -> Result<BundleClaimLease, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn release_claim(&self, _lease: &BundleClaimLease) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    async fn read_claim(
-        &self,
-        _bundle: &str,
-        _resource_key: &str,
-    ) -> Result<Option<BundleClaimLease>, HostError> {
-        Ok(None)
-    }
-}
-
-#[async_trait]
-impl HostTurnRunner for MockHostRuntime {
-    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        Ok(SessionId::new())
-    }
-
-    async fn run_turn(
-        &self,
-        request: TurnStartRequest,
-        _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Ok(TurnOutcome {
-            session: request.session,
-            message_id: Some(MessageId::new()),
-            finish_reason: Some(FinishReason::Stop),
-            output_text: "ok".into(),
-            error: None,
-            route_outcomes: Vec::new(),
-        })
-    }
-
-    async fn spawn_session_and_run(
-        &self,
-        request: TurnSpawnRequest,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        let child = SessionId::new();
-        let mut st = self.state.lock().unwrap();
-        st.spawned_prompts.push(request.prompt.clone());
-        let mut proj = Projection::default();
-        let user_msg = MessageId::new();
-        let user_part = PartId::new();
-        let assistant_msg = MessageId::new();
-        let assistant_part = PartId::new();
-        let events = [
-            Event::MessageStarted {
-                session: child,
-                message: user_msg,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-            Event::TextStart {
-                session: child,
-                message: user_msg,
-                part: user_part,
-            },
-            Event::TextDelta {
-                session: child,
-                message: user_msg,
-                part: user_part,
-                delta: request.prompt,
-            },
-            Event::MessageFinished {
-                session: child,
-                message: user_msg,
-                role: Role::User,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
-            Event::MessageStarted {
-                session: child,
-                message: assistant_msg,
-                role: Role::Assistant,
-                agent: Some(request.agent),
-                model: request.model,
-            },
-            Event::TextStart {
-                session: child,
-                message: assistant_msg,
-                part: assistant_part,
-            },
-            Event::TextDelta {
-                session: child,
-                message: assistant_msg,
-                part: assistant_part,
-                delta: "worker completed step".into(),
-            },
-            Event::MessageFinished {
-                session: child,
-                message: assistant_msg,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
-        ];
-        for (idx, event) in events.into_iter().enumerate() {
-            proj.apply(&Envelope {
-                seq: EventSeq(idx as u64 + 1),
-                ts_millis: 0,
-                event,
-            });
-        }
-        st.projections.insert(child, Arc::new(proj));
-        Ok(TurnOutcome {
-            session: child,
-            message_id: Some(MessageId::new()),
-            finish_reason: Some(FinishReason::Stop),
-            output_text: "worker completed step".into(),
-            error: None,
-            route_outcomes: Vec::new(),
-        })
-    }
-
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    async fn cancel_turn(
-        &self,
-        _session: SessionId,
-        _reason: Option<String>,
-    ) -> Result<bool, HostError> {
-        Ok(false)
-    }
-
-    async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
-        Ok(TurnStatus::Idle)
-    }
-}
-
-#[async_trait]
-impl HostModelCaller for MockHostRuntime {
-    async fn complete(
-        &self,
-        request: ModelCallRequest,
-        cancel: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError> {
-        let notify = {
-            let mut st = self.state.lock().unwrap();
-            st.last_model_cancel = Some(cancel.clone());
-            st.block_model_until_cancel.clone()
-        };
-        if let Some(started) = notify {
-            started.notify_one();
-            cancel.cancelled().await;
-            return Err(HostError::Cancelled);
-        }
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        let mut st = self.state.lock().unwrap();
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(|| ModelRef::new("fake/model"));
-        st.model_requests.push(request);
-        let reply = if st.model_replies.is_empty() {
-            Ok(String::new())
-        } else {
-            st.model_replies.remove(0)
-        }?;
-        Ok(ModelCallResponse {
-            model,
-            text: reply,
-            reasoning: None,
-            tool_calls: Vec::new(),
-            finish_reason: FinishReason::Stop,
-            usage: None,
-        })
-    }
-
-    async fn stream(
-        &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn compact_window(
-        &self,
-        _model: &ModelRef,
-        _messages: &[Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
-}
-
-#[async_trait]
-impl HostEventBus for MockHostRuntime {
-    fn publish(&self, _envelope: Envelope) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
-        let (tx, rx) = broadcast::channel(4);
-        drop(tx);
-        Ok(rx)
-    }
-
-    async fn publish_extension(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-    ) -> Result<(), HostError> {
-        self.state.lock().unwrap().events.push((
-            session,
-            bundle.to_string(),
-            kind.to_string(),
-            payload,
-        ));
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl HostCatalogReader for MockHostRuntime {
-    async fn list_agents(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<hya_tool::AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn get_agent(
-        &self,
-        _name: &AgentName,
-        _session: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
-    }
-
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<hya_tool::SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError> {
-        let st = self.state.lock().unwrap();
-        Ok(st
-            .bundle
-            .as_ref()
-            .filter(|b| b.identity().id == id)
-            .cloned())
-    }
-
-    async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .bundle_configs
-            .get(bundle_id)
-            .cloned()
-            .unwrap_or(Value::Null))
-    }
-
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
-    }
-}
-
-#[async_trait]
-impl HostExtensionRegistry for MockHostRuntime {
-    async fn list_extensions(
-        &self,
-        _kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
-        Ok(false)
-    }
-
-    async fn invoke_bundle_api(
-        &self,
-        _call: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
-        Err(HostError::Unavailable("mock".into()))
-    }
-
-    async fn invoke_hook(
-        &self,
-        _session: Option<SessionId>,
-        point: &str,
-        _input: Value,
-    ) -> Result<Option<Value>, HostError> {
-        let mut st = self.state.lock().unwrap();
-        match point {
-            crate::types::SHOULD_STOP_HOOK => {
-                st.should_stop_calls += 1;
-                Ok(st
-                    .should_stop
-                    .clone()
-                    .map(|reason| serde_json::json!({ "stop": true, "reason": reason })))
-            }
-            crate::types::VERIFIER_HOOK => st.hook_verdict.clone().unwrap_or(Ok(None)),
-            crate::types::PLANNER_HOOK => st.hook_plan.clone().unwrap_or(Ok(None)),
-            other => panic!("unexpected hook point {other}"),
-        }
-    }
-}
-
-impl HostRuntime for MockHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self
-    }
-
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self
-    }
-
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self
-    }
-
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self
-    }
-
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self
-    }
-
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn verdict(score: u8, satisfied: bool, gaps: &[&str]) -> VerifierVerdict {
     VerifierVerdict {
@@ -616,7 +86,7 @@ impl LoopVerifier for ScriptedLoop {
         _: &str,
         _: &str,
         _: &CancellationToken,
-    ) -> Result<VerifierVerdict, HostError> {
+    ) -> Result<VerifierVerdict, CallError> {
         let i = self.v_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .verdicts
@@ -636,7 +106,7 @@ impl LoopPlanner for ScriptedLoop {
         _: &VerifierVerdict,
         _: &str,
         _: &CancellationToken,
-    ) -> Result<PlannerOutput, HostError> {
+    ) -> Result<PlannerOutput, CallError> {
         let i = self.p_calls.fetch_add(1, Ordering::Relaxed);
         let (directive, strategy_change) = self
             .dirs
@@ -658,7 +128,7 @@ struct CountingExecutor(Arc<AtomicUsize>);
 
 #[async_trait]
 impl IterationExecutor for CountingExecutor {
-    async fn run_iteration(&self, _: &str, _: &CancellationToken) -> Result<String, HostError> {
+    async fn run_iteration(&self, _: &str, _: &CancellationToken) -> Result<String, CallError> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(String::new())
     }
@@ -712,7 +182,7 @@ fn gate_with_hook(
     verifier: Arc<ScriptedLoop>,
     hook: Option<Arc<dyn LoopShouldStopHook>>,
     pred: Option<LoopPredicate>,
-) -> LoopGate {
+) -> LoopGate<'static> {
     LoopGate::new(
         "target".into(),
         verifier,
@@ -725,15 +195,11 @@ fn gate_with_hook(
     .with_should_stop_hook(hook)
 }
 
-// ---------------------------------------------------------------------------
-// 1. Model verifier/planner parsing & graceful degradation
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
     let model = Some(ModelRef::new("fake/verifier"));
     struct VerifierCase {
-        reply: Result<String, HostError>,
+        reply: Result<String, CallError>,
         satisfied: bool,
         score: u8,
         quality: EvidenceQuality,
@@ -770,7 +236,7 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
             reason_needle: "verifier returned malformed output",
         },
         VerifierCase {
-            reply: Err(HostError::Unavailable("boom".into())),
+            reply: Err(hya_bundle_sdk::status::STATUS_UNAVAILABLE.into()),
             satisfied: false,
             score: 0,
             quality: EvidenceQuality::Missing,
@@ -780,8 +246,8 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
         },
     ];
     for c in cases {
-        let rt: Arc<dyn HostRuntime> = MockHostRuntime::with_model_replies(vec![c.reply]);
-        let got = ModelLoopVerifier::new(rt, model.clone())
+        let rt = model_host(c.reply);
+        let got = ModelLoopVerifier::new(&rt.context(), model.clone())
             .grade(
                 "target",
                 "[User] do it\n[Assistant] work",
@@ -815,10 +281,10 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
         iteration_summary: "started".into(),
         reason: "not yet".into(),
     };
-    let good_rt: Arc<dyn HostRuntime> = MockHostRuntime::with_model_replies(vec![Ok(
+    let good_rt = model_host(Ok(
         r#"{"directive": "write the failing test", "continuity_brief": "branch is clean", "planner_notes": "focus on parser", "strategy_change": true}"#.into(),
-    )]);
-    let plan = ModelLoopPlanner::new(good_rt, model.clone())
+    ));
+    let plan = ModelLoopPlanner::new(&good_rt.context(), model.clone())
         .plan_next("target", &[], &v, "", &CancellationToken::new())
         .await
         .unwrap();
@@ -837,71 +303,13 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
         )
     );
 
-    let bad_rt: Arc<dyn HostRuntime> =
-        MockHostRuntime::with_model_replies(vec![Ok("just keep going".into())]);
-    let fb = ModelLoopPlanner::new(bad_rt, model)
+    let bad_rt = model_host(Ok("just keep going".into()));
+    let fb = ModelLoopPlanner::new(&bad_rt.context(), model)
         .plan_next("target", &[], &v, "prior notes", &CancellationToken::new())
         .await
         .unwrap();
     assert!(!fb.directive.is_empty() && !fb.strategy_change && fb.planner_notes.is_empty());
 }
-
-// ---------------------------------------------------------------------------
-// 2. Hook priority and fallback via HostExtensionRegistry
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn hook_evaluators_take_priority_and_failures_use_fallback() {
-    let session = SessionId::new();
-    let hook_rt: Arc<dyn HostRuntime> = MockHostRuntime::new(MockHostState {
-        hook_verdict: Some(Ok(Some(serde_json::json!({
-            "score": 91,
-            "satisfied": true,
-            "evidence_quality": "verified",
-            "critical_gaps": [],
-            "iteration_summary": "hook",
-            "reason": "hook verdict",
-        })))),
-        hook_plan: Some(Ok(Some(serde_json::json!({
-            "directive": "hook directive",
-            "continuity_brief": "hook",
-        })))),
-        ..MockHostState::default()
-    });
-    let unused = ScriptedLoop::constant(false);
-    let v = HookLoopVerifier::new(Arc::clone(&hook_rt), session, unused.clone())
-        .grade("target", "transcript", &CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(
-        (v.reason.as_str(), unused.v_calls.load(Ordering::SeqCst)),
-        ("hook verdict", 0)
-    );
-
-    let plan = HookLoopPlanner::new(hook_rt, session, unused)
-        .plan_next("target", &[], &v, "", &CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(plan.directive, "hook directive");
-
-    let err_rt: Arc<dyn HostRuntime> = MockHostRuntime::new(MockHostState {
-        hook_verdict: Some(Err(HostError::Internal("hook crashed".into()))),
-        ..MockHostState::default()
-    });
-    let fb = ScriptedLoop::constant(true);
-    assert!(
-        HookLoopVerifier::new(err_rt, session, fb.clone())
-            .grade("target", "transcript", &CancellationToken::new())
-            .await
-            .unwrap()
-            .satisfied
-    );
-    assert_eq!(fb.v_calls.load(Ordering::SeqCst), 1);
-}
-
-// ---------------------------------------------------------------------------
-// 3. LoopGate: should_stop, predicate precedence, iteration, stalls, cancellation
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn loop_gate_should_stop_hook_and_broken_predicate_precedence() {
@@ -1193,369 +601,306 @@ async fn loop_predicate_unit_evaluation_outcomes() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 5. NativeLoopDriver + LoopService + ABI v2 registration
-// ---------------------------------------------------------------------------
+use hya_bundle_sdk::SessionId;
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::{
+    bundle::{driver::Handler as _, service::Handler as _},
+    host::{extension_registry, session_store, turn_runner},
+};
+use hya_bundle_sdk::status::{STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_UNAVAILABLE};
+use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
+use serde_json::{Value, json};
 
-#[tokio::test]
-async fn native_loop_driver_runs_with_host_runtime_skills_events_and_service_health() {
-    let prepared = prepare_package(BundleSource::new(
-        "loop",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                "kind: Bundle\nschema_version: 2\nidentity: { id: hya/loop, version: 1.0.0, publisher: hya }\nresources:\n  skills:\n    - { id: loop-verifier-prompt, path: skills/v/SKILL.md }\n    - { id: loop-planner-prompt, path: skills/p/SKILL.md }\n",
-            ),
-            SourceFile::new(
-                "skills/v/SKILL.md",
-                "---\nname: loop-verifier-prompt\ndescription: v\n---\nCUSTOM VERIFIER PROMPT",
-            ),
-            SourceFile::new(
-                "skills/p/SKILL.md",
-                "---\nname: loop-planner-prompt\ndescription: p\n---\nCUSTOM PLANNER PROMPT",
-            ),
-        ],
-    ))
-    .unwrap();
-    let session = SessionId::new();
-    let mock = MockHostRuntime::new(MockHostState {
-        bundle: Some(prepared.bundles()[0].clone()),
-        model_replies: vec![
-            Ok(r#"{"score": 45, "satisfied": false, "evidence_quality": "claim_only", "critical_gaps": ["missing test"], "iteration_summary": "step 1", "reason": "need test"}"#.into()),
-            Ok(r#"{"directive": "add unit test", "continuity_brief": "continue", "planner_notes": "note1", "strategy_change": false}"#.into()),
-            Ok(r#"{"score": 96, "satisfied": true, "evidence_quality": "verified", "critical_gaps": [], "iteration_summary": "step 2", "reason": "all verified"}"#.into()),
-        ],
-        ..MockHostState::default()
+fn script_worker(host: &TestHost, child: SessionId) -> Result<(), CallError> {
+    host.script(
+        turn_runner::SPAWN_SESSION_AND_RUN,
+        Ok(Packet::new(h::TurnOutcome {
+            session: child.to_string(),
+            ..Default::default()
+        })),
+    )?;
+    host.script(
+        session_store::READ_PROJECTION,
+        Ok(Packet::new(h::ReadProjectionResponse {
+            projection: Some(h::ProjectionView {
+                messages: vec![h::ProjectedMessage {
+                    message: Some(w::Message {
+                        role: w::MessageRole::Assistant as i32,
+                        parts: vec![w::MessagePart {
+                            content: Some(w::message_part::Content::Text("worker evidence".into())),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        })),
+    )
+}
+
+fn loop_args(
+    session: SessionId,
+    args: Value,
+) -> Result<Packet<b::RunRequest, hya_bundle_sdk::AttachmentData>, CallError> {
+    let mut request = Packet::new(b::RunRequest {
+        session: session.to_string(),
+        agent: Some("hya-main".into()),
+        workdir: std::env::temp_dir().as_os_str().as_encoded_bytes().to_vec(),
+        ..Default::default()
     });
-    let service = Arc::new(LoopService::new());
-    service.start(mock.clone()).await.unwrap();
-    assert!(service.health().await.healthy);
-
-    let driver = NativeLoopDriver::new(Arc::clone(&service));
-    assert_eq!(hya_runtime_abi::NativeDriver::name(&driver), LOOP_DRIVER_ID);
-
-    let outcome = driver
-        .run_loop(
-            mock.clone(),
-            LoopRunRequest {
-                session,
-                target: "ship feature".into(),
-                budget: 5,
-                max_wall_clock_secs: 60,
-                satisfaction_threshold: 90,
-                max_no_progress: 3,
-                predicate: None,
-                agent: Some(AgentName::new("hya-main")),
-                model: Some(ModelRef::new("fake/worker")),
-                config: json!({
-                    "evaluator_model": "fake/judge",
-                    "workdir": std::env::temp_dir(),
-                }),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        outcome,
-        DriverRunOutcome::Achieved {
-            iterations: 2,
-            reason: "satisfied: score 96".into(),
-        }
-    );
-    assert_eq!(service.active_runs(), 0);
-    assert_eq!(service.completed_runs(), 1);
-
-    {
-        let st = mock.state.lock().unwrap();
-        assert_eq!(st.spawned_prompts.len(), 2);
-        assert_eq!(st.spawned_prompts[0], "ship feature");
-        assert!(st.spawned_prompts[1].contains("add unit test"));
-        assert_eq!(st.model_requests.len(), 3);
-        assert_eq!(
-            st.model_requests[0].system.as_deref(),
-            Some("CUSTOM VERIFIER PROMPT")
-        );
-        assert_eq!(
-            st.model_requests[1].system.as_deref(),
-            Some("CUSTOM PLANNER PROMPT")
-        );
-        assert_eq!(
-            st.model_requests[0].model,
-            Some(ModelRef::new("fake/judge"))
-        );
-        assert_eq!(st.events.len(), 2);
-        assert_eq!(st.events[0].2, "loop.started");
-        assert_eq!(st.events[1].2, "loop.finished");
-    }
-
-    service.stop().await.unwrap();
-    assert!(!service.health().await.healthy);
+    request.message.args = Some(attach_json(&mut request, &args)?);
+    Ok(request)
 }
 
 #[tokio::test]
-async fn native_loop_driver_supports_predicate_and_should_stop_and_rejects_bad_budget() {
-    let service = Arc::new(LoopService::new());
-    let driver = NativeLoopDriver::new(service);
+async fn hook_evaluators_take_priority_and_failures_use_fallback() -> Result<(), CallError> {
+    let host = TestHost::new("hya/loop");
     let session = SessionId::new();
-
-    // 1. Out-of-range budget rejected up front.
-    let mock = MockHostRuntime::new(MockHostState::default());
-    let err = driver
-        .run_loop(
-            mock.clone(),
-            LoopRunRequest {
-                session,
-                target: "t".into(),
-                budget: 0,
-                max_wall_clock_secs: 60,
-                satisfaction_threshold: 90,
-                max_no_progress: 3,
-                predicate: None,
-                agent: None,
-                model: None,
-                config: Value::Null,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .expect_err("zero budget must fail");
-    assert!(matches!(err, HostError::InvalidInput(_)));
-
-    // 2. Deterministic predicate stops on first iteration without consulting model.
-    let outcome = driver
-        .run_loop(
-            mock.clone(),
-            LoopRunRequest {
-                session,
-                target: "reach target".into(),
-                budget: 3,
-                max_wall_clock_secs: 60,
-                satisfaction_threshold: 90,
-                max_no_progress: 3,
-                predicate: Some(json!({
-                    "command": "true",
-                    "mode": "until",
-                    "workdir": std::env::temp_dir(),
-                })),
-                agent: Some(AgentName::new("hya-main")),
-                model: None,
-                config: Value::Null,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    match outcome {
-        DriverRunOutcome::Achieved { iterations, reason } => {
-            assert_eq!(iterations, 1);
-            assert!(reason.contains("until"), "{reason}");
-        }
-        other => panic!("expected achieved, got {other:?}"),
-    }
-    assert_eq!(mock.state.lock().unwrap().model_requests.len(), 0);
-
-    // 3. `loop.should_stop` hook stops cleanly without consulting model.
-    let hook_mock = MockHostRuntime::new(MockHostState {
-        should_stop: Some("external gate says stop".into()),
-        ..MockHostState::default()
-    });
-    let outcome = driver
-        .run_loop(
-            hook_mock.clone(),
-            LoopRunRequest {
-                session,
-                target: "reach target".into(),
-                budget: 3,
-                max_wall_clock_secs: 60,
-                satisfaction_threshold: 90,
-                max_no_progress: 3,
-                predicate: None,
-                agent: Some(AgentName::new("hya-main")),
-                model: None,
-                config: Value::Null,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let fallback = ScriptedLoop::constant(true);
+    host.hook(
+        VERIFIER_HOOK,
+        json!({
+            "score":91, "satisfied":true, "evidence_quality":"verified",
+            "critical_gaps":[], "iteration_summary":"hook", "reason":"hook verdict"
+        }),
+    );
+    host.hook(
+        PLANNER_HOOK,
+        json!({"directive":"hook next step","continuity_brief":"hook"}),
+    );
+    let context = host.context();
+    let verifier = HookLoopVerifier::new(&context, session, fallback.clone());
+    let planner = HookLoopPlanner::new(&context, session, fallback.clone());
+    let cancel = CancellationToken::new();
+    let verdict = verifier.grade("target", "transcript", &cancel).await?;
+    assert_eq!(verdict.reason, "hook verdict");
+    assert_eq!(fallback.v_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        outcome,
-        DriverRunOutcome::Achieved {
-            iterations: 1,
-            reason: "hya/loop:should_stop: external gate says stop".into(),
-        }
-    );
-    assert_eq!(hook_mock.state.lock().unwrap().should_stop_calls, 1);
-    assert_eq!(hook_mock.state.lock().unwrap().model_requests.len(), 0);
-}
-
-#[tokio::test]
-async fn model_loop_verifier_and_planner_propagate_cancellation() {
-    // 1. Verifier propagates cancel token to HostModelCaller::complete and aborts promptly.
-    let started = Arc::new(tokio::sync::Notify::new());
-    let mock = MockHostRuntime::new(MockHostState {
-        block_model_until_cancel: Some(Arc::clone(&started)),
-        ..MockHostState::default()
-    });
-    let cancel = CancellationToken::new();
-    let verifier = ModelLoopVerifier::new(mock.clone(), Some(ModelRef::new("fake/judge")));
-    let task_cancel = cancel.clone();
-    let task =
-        tokio::spawn(async move { verifier.grade("target", "transcript", &task_cancel).await });
-    started.notified().await;
-    cancel.cancel();
-    let err = tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("verifier must abort promptly on cancel")
-        .unwrap()
-        .expect_err("expected Cancelled");
-    assert!(matches!(err, HostError::Cancelled), "got {err:?}");
-    assert!(
-        mock.state
-            .lock()
-            .unwrap()
-            .last_model_cancel
-            .as_ref()
-            .expect("captured cancel token")
-            .is_cancelled(),
-        "verifier must propagate caller cancel token to model_caller().complete()"
-    );
-
-    // 2. Planner propagates cancel token to HostModelCaller::complete and aborts promptly.
-    let started = Arc::new(tokio::sync::Notify::new());
-    let mock = MockHostRuntime::new(MockHostState {
-        block_model_until_cancel: Some(Arc::clone(&started)),
-        ..MockHostState::default()
-    });
-    let cancel = CancellationToken::new();
-    let planner = ModelLoopPlanner::new(mock.clone(), Some(ModelRef::new("fake/judge")));
-    let verdict = VerifierVerdict {
-        score: 10,
-        satisfied: false,
-        evidence_quality: EvidenceQuality::Missing,
-        critical_gaps: vec!["gap".into()],
-        iteration_summary: "step 1".into(),
-        reason: "incomplete".into(),
-    };
-    let task_cancel = cancel.clone();
-    let task = tokio::spawn(async move {
         planner
-            .plan_next("target", &[], &verdict, "", &task_cancel)
-            .await
-    });
-    started.notified().await;
-    cancel.cancel();
-    let err = tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("planner must abort promptly on cancel")
-        .unwrap()
-        .expect_err("expected Cancelled");
-    assert!(matches!(err, HostError::Cancelled), "got {err:?}");
-    assert!(
-        mock.state
-            .lock()
-            .unwrap()
-            .last_model_cancel
-            .as_ref()
-            .expect("captured cancel token")
-            .is_cancelled(),
-        "planner must propagate caller cancel token to model_caller().complete()"
+            .plan_next("target", &[], &verdict, "", &cancel)
+            .await?
+            .directive,
+        "hook next step"
     );
+    assert_eq!(fallback.p_calls.load(Ordering::SeqCst), 0);
 
-    // 3. Pre-cancelled token never even invokes complete().
-    let pre = CancellationToken::new();
-    pre.cancel();
-    let untouched = MockHostRuntime::with_model_replies(vec![Ok("{}".into())]);
-    assert!(matches!(
-        ModelLoopVerifier::new(untouched.clone(), None)
-            .grade("target", "transcript", &pre)
-            .await,
-        Err(HostError::Cancelled)
-    ));
-    assert!(untouched.state.lock().unwrap().model_requests.is_empty());
+    host.script(
+        extension_registry::INVOKE_HOOK,
+        Err(STATUS_UNAVAILABLE.into()),
+    )?;
+    assert!(
+        verifier
+            .grade("target", "transcript", &cancel)
+            .await?
+            .satisfied
+    );
+    assert_eq!(fallback.v_calls.load(Ordering::SeqCst), 1);
+    host.hook(PLANNER_HOOK, json!({"directive":false}));
+    assert_eq!(
+        planner
+            .plan_next("target", &[], &verdict, "", &cancel)
+            .await?
+            .directive,
+        "continue"
+    );
+    assert_eq!(fallback.p_calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[tokio::test]
-async fn native_loop_driver_falls_back_to_migrated_goal_evaluator_model() {
-    use hya_runtime_abi::{DriverRequest, NativeDriver};
-
-    let session = SessionId::new();
-    let satisfied_reply = r#"{"score": 95, "satisfied": true, "evidence_quality": "verified", "critical_gaps": [], "iteration_summary": "done", "reason": "ok"}"#;
-
-    // 1. Only `hya/goal` config has `goal.evaluator_model` (v1 migration target).
-    let mut configs = HashMap::new();
-    configs.insert(
-        "hya/goal".to_string(),
-        json!({ "goal": { "evaluator_model": "migrated/judge" } }),
-    );
-    let mock = MockHostRuntime::new(MockHostState {
-        model_replies: vec![Ok(satisfied_reply.to_string())],
-        bundle_configs: configs,
-        ..MockHostState::default()
-    });
-    let driver = NativeLoopDriver::new(Arc::new(LoopService::new()));
-    let report = driver
-        .run(
-            mock.clone(),
-            DriverRequest {
-                session,
-                workdir: std::env::temp_dir(),
-                agent: Some(AgentName::new("hya-main")),
-                model: Some(ModelRef::new("worker/model")),
-                args: json!({ "target": "ship it", "budget": 2 }),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(report.exit_code, 0);
+async fn model_loop_verifier_and_planner_propagate_cancellation() -> Result<(), CallError> {
+    let host = model_host(Err(STATUS_CANCELLED.into()));
+    host.script(model_caller::COMPLETE, Err(STATUS_CANCELLED.into()))?;
+    let context = host.context();
+    let cancel = CancellationToken::new();
+    let v = ModelLoopVerifier::new(&context, None);
+    let p = ModelLoopPlanner::new(&context, None);
     assert_eq!(
-        mock.state.lock().unwrap().model_requests[0].model,
-        Some(ModelRef::new("migrated/judge"))
+        v.grade("target", "", &cancel).await.unwrap_err().code,
+        STATUS_CANCELLED
     );
-
-    // 2. Explicit `hya/loop` config takes precedence over `hya/goal` fallback.
-    let mut both = HashMap::new();
-    both.insert(
-        "hya/goal".to_string(),
-        json!({ "goal": { "evaluator_model": "migrated/judge" } }),
-    );
-    both.insert(
-        "hya/loop".to_string(),
-        json!({ "loop": { "evaluator_model": "loop/judge" } }),
-    );
-    let mock_both = MockHostRuntime::new(MockHostState {
-        model_replies: vec![Ok(satisfied_reply.to_string())],
-        bundle_configs: both,
-        ..MockHostState::default()
-    });
-    let report = driver
-        .run(
-            mock_both.clone(),
-            DriverRequest {
-                session,
-                workdir: std::env::temp_dir(),
-                agent: Some(AgentName::new("hya-main")),
-                model: Some(ModelRef::new("worker/model")),
-                args: json!({ "target": "ship it", "budget": 2 }),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(report.exit_code, 0);
     assert_eq!(
-        mock_both.state.lock().unwrap().model_requests[0].model,
-        Some(ModelRef::new("loop/judge"))
+        p.plan_next("target", &[], &verdict(0, false, &[]), "", &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_CANCELLED
     );
+    cancel.cancel();
+    assert_eq!(
+        v.grade("target", "", &cancel).await.unwrap_err().code,
+        STATUS_CANCELLED
+    );
+    assert_eq!(
+        p.plan_next("target", &[], &verdict(0, false, &[]), "", &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_CANCELLED
+    );
+    Ok(())
 }
 
-#[test]
-fn abi_v2_symbol_reports_current_lockstep_digest() {
-    let mut out = [0_u8; 32];
-    // SAFETY: `out` is a writable 32-byte array.
-    unsafe { hya_native_abi_v2(out.as_mut_ptr()) };
-    assert_eq!(out, abi_digest_v2());
+#[tokio::test]
+async fn native_loop_driver_runs_a_child_and_reports_service_health() -> Result<(), CallError> {
+    let host = model_host(Ok(
+        r#"{"score":99,"satisfied":true,"evidence_quality":"verified","reason":"evidence"}"#.into(),
+    ));
+    let context = host.context();
+    let service = Arc::new(LoopService::new());
+    assert!(
+        !service
+            .health(&context, Packet::default())
+            .await?
+            .message
+            .healthy
+    );
+    service.start(&context, Packet::default()).await?;
+    script_worker(&host, SessionId::new())?;
+    let driver = NativeLoopDriver::new(service.clone());
+    let result = driver
+        .run(
+            &context,
+            loop_args(SessionId::new(), json!({"target":"verify"}))?,
+        )
+        .await?;
+    assert_eq!(result.message.exit_code, 0);
+    assert!(
+        result
+            .message
+            .stdout
+            .contains(r#"Achieved { iterations: 1, reason: "satisfied: score 99" }"#),
+        "{:?}",
+        result.message
+    );
+    let health = service.health(&context, Packet::default()).await?;
+    let details: Value = decode_body(&health, &health.message.details)?.unwrap();
+    assert!(health.message.healthy);
+    assert_eq!(details, json!({"active_runs":0, "completed_runs":1}));
+    service.stop(&context, Packet::default()).await?;
+    assert!(
+        !service
+            .health(&context, Packet::default())
+            .await?
+            .message
+            .healthy
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_loop_driver_honors_stop_hook_and_rejects_conflicting_flags() -> Result<(), CallError>
+{
+    let host = TestHost::new("hya/loop");
+    let context = host.context();
+    let service = Arc::new(LoopService::new());
+    let driver = NativeLoopDriver::new(service.clone());
+    let sid = SessionId::new();
+    let error = driver
+        .run(
+            &context,
+            loop_args(sid, json!({"target":"demo","while":"true","until":"true"}))?,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, STATUS_INVALID_ARGUMENT);
+    assert_eq!(service.completed_runs(), 0);
+    host.hook(SHOULD_STOP_HOOK, json!({"stop":true,"reason":"stop point"}));
+    script_worker(&host, SessionId::new())?;
+    let result = driver
+        .run(&context, loop_args(sid, json!({"target":"demo"}))?)
+        .await?;
+    assert!(result.message.stdout.contains("stop point"));
+    assert_eq!(result.message.exit_code, 0);
+    assert_eq!(service.completed_runs(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_cli_predicate_is_reported_as_a_nonzero_exit() -> Result<(), CallError> {
+    let host = TestHost::new("hya/loop");
+    let context = host.context();
+    let driver = NativeLoopDriver::new(Arc::new(LoopService::new()));
+    script_worker(&host, SessionId::new())?;
+    let result = driver
+        .run(
+            &context,
+            loop_args(SessionId::new(), json!({"target":"demo","until":"exit 2"}))?,
+        )
+        .await?;
+    assert_eq!(result.message.exit_code, 1);
+    assert!(result.message.stdout.contains("InvalidCondition"));
+    assert!(
+        result.message.stderr.contains("exit"),
+        "{:?}",
+        result.message
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn should_stop_hook_failures_and_invalid_replies_do_not_end_the_loop() -> Result<(), CallError>
+{
+    let host = TestHost::new("hya/loop");
+    let context = host.context();
+    let hook = RuntimeShouldStopHook::new(&context, SessionId::new());
+    host.hook(SHOULD_STOP_HOOK, json!({"stop":"not a boolean"}));
+    assert_eq!(hook.should_stop("target", "transcript").await, None);
+    host.script(
+        extension_registry::INVOKE_HOOK,
+        Err(STATUS_UNAVAILABLE.into()),
+    )?;
+    assert_eq!(hook.should_stop("target", "transcript").await, None);
+    host.hook(SHOULD_STOP_HOOK, json!({"stop":true}));
+    assert_eq!(
+        hook.should_stop("target", "transcript").await,
+        Some("no reason given".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_loop_prompt_overrides_defaults_only_for_the_matching_skill()
+-> Result<(), CallError> {
+    use hya_bundle_sdk::dispatch::host::catalog_reader;
+    let host = TestHost::new("hya/loop");
+    for _ in 0..2 {
+        let mut reply = Packet::new(h::GetBundleResponse::default());
+        let manifest = attach_json(
+            &mut reply,
+            &json!({
+                "format_version": 5, "identity":{"id":"hya/loop","version":"0.2.0","publisher":"hya"},
+                "digest":"fixture",
+                "agents":[], "tools":[], "mcp":[], "hooks":[], "extensions":[], "schemas":[], "apis":[],
+                "permission_modes":[],
+                "skills":[{"local_id":"loop-verifier-prompt","stable_id":"bundle:hya/loop/skill/loop-verifier-prompt",
+                    "source_path":"skills/loop-verifier-prompt/SKILL.md", "digest":"fixture","aliases":[],
+                    "content":"---\nname: loop-verifier-prompt\n---\nInvestigate critical gaps.\n"}],
+            }),
+        )?;
+        reply.message.bundle = Some(h::BundleDescriptor {
+            id: "hya/loop".into(),
+            manifest: Some(manifest),
+            ..Default::default()
+        });
+        host.script(catalog_reader::GET_BUNDLE, Ok(reply))?;
+    }
+    let context = host.context();
+    use crate::driver::resolve_skill_prompt;
+    assert_eq!(
+        resolve_skill_prompt(
+            &context,
+            "loop-verifier-prompt",
+            DEFAULT_LOOP_VERIFIER_SYSTEM
+        )
+        .await,
+        "Investigate critical gaps."
+    );
+    assert_eq!(
+        resolve_skill_prompt(&context, "loop-planner-prompt", DEFAULT_LOOP_PLANNER_SYSTEM).await,
+        DEFAULT_LOOP_PLANNER_SYSTEM
+    );
+    Ok(())
 }

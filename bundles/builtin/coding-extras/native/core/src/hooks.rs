@@ -1,157 +1,165 @@
-//! Native ABI v2 hooks registered by `hya/coding-extras`:
-//!
-//! - [`PostEditHook`] (`tool.execute.after`): runs configured code formatters
-//!   (with UTF-8 BOM preservation) and collects LSP diagnostics after `write`
-//!   and `edit` tool executions — firing identically on both standard
-//!   `hya-bare` file tools and `hya/hashline` file tools.
-//! - [`AskUserVisibilityHook`] (`tool.visibility`): hides `ask_user` from
-//!   model-facing schemas when no interactive user receiver is connected.
+//! Tool visibility, post-edit diagnostics, and in-reservation normalization.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_runtime_abi::{
-    HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolResult, ToolVisibilityInput, ToolVisibilityOutcome,
+use hya_bundle_native_v3::decode_path;
+use hya_bundle_native_v3::path::display_path;
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::{
+    bundle::{hook, post_write},
+    host::session_store,
 };
-use hya_tool::path::display_path;
+use hya_bundle_sdk::status::STATUS_CANCELLED;
+use hya_bundle_sdk::wire::{self as w, bundle as b};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::{Value, json};
 
-use crate::lsp_post_edit;
-use crate::service::CodingExtrasState;
+use crate::{CodingExtras, lsp_post_edit};
 
-/// Hook identifier for the post-edit formatter + LSP diagnostics hook.
-pub const POST_EDIT_HOOK_ID: &str = "coding-extras.post-edit";
-
-/// Hook identifier for `ask_user` interactive-availability filtering.
-pub const ASK_USER_VISIBILITY_HOOK_ID: &str = "coding-extras.ask-user-visibility";
-
-/// In-lock [`hya_tool::PostWriteNormalizer`] that runs configured code
-/// formatters (preserving UTF-8 BOM) while the writing tool still holds its
-/// per-file mutation lock, before snapshots, diffs, and `LINE#HASH` anchors are
-/// computed.
-pub struct PostWriteFormatter {
-    state: Arc<CodingExtrasState>,
-}
-
-impl PostWriteFormatter {
-    /// Construct a post-write normalizer backed by `state`.
-    #[must_use]
-    pub fn new(state: Arc<CodingExtrasState>) -> Self {
-        Self { state }
-    }
-}
-
-#[async_trait]
-impl hya_tool::PostWriteNormalizer for PostWriteFormatter {
-    async fn normalize(&self, workdir: &Path, path: &Path) -> hya_tool::PostWriteOutcome {
-        lsp_post_edit::format_file(&self.state, workdir, path).await
-    }
-}
-
-/// Post-edit `tool.execute.after` hook that formats edited files and appends
-/// LSP error diagnostics for both standard `hya-bare` and `hya/hashline`
-/// `write`/`edit` tool results.
-pub struct PostEditHook {
-    state: Arc<CodingExtrasState>,
-    runtime: Option<Arc<dyn HostRuntime>>,
-}
-
-impl PostEditHook {
-    /// Construct a post-edit hook backed by `state` and an optional [`HostRuntime`].
-    #[must_use]
-    pub fn new(state: Arc<CodingExtrasState>, runtime: Option<Arc<dyn HostRuntime>>) -> Self {
-        Self { state, runtime }
-    }
-
-    async fn resolve_workdir(
-        &self,
-        session: hya_proto::SessionId,
-        file: &Path,
-        output: &Value,
-    ) -> PathBuf {
-        if let Some(runtime) = &self.runtime
-            && let Ok(Some(meta)) = runtime.session_store().session_metadata(session).await
-            && let Some(workdir) = meta.workdir.filter(|dir| !dir.trim().is_empty())
+async fn resolve_workdir(
+    context: &CallContext<'_>,
+    session: Option<String>,
+    file: &Path,
+    output: &Value,
+) -> Result<PathBuf, CallError> {
+    if let Some(session) = session {
+        let response = context
+            .host()
+            .call(
+                session_store::SESSION_METADATA,
+                Packet::new(w::SessionRef { session }),
+            )
+            .await?;
+        if let Some(workdir) = response
+            .message
+            .metadata
+            .and_then(|meta| meta.workdir)
+            .filter(|dir| !dir.is_empty())
         {
-            return PathBuf::from(workdir);
+            return Ok(decode_path(workdir));
         }
-        if let Some(title) = output.get("title").and_then(Value::as_str)
-            && !title.is_empty()
-            && !title.contains("://")
+    }
+    if let Some(title) = output.get("title").and_then(Value::as_str)
+        && !title.is_empty()
+        && !title.contains("://")
+    {
+        let title_path = Path::new(title);
+        if !title_path.is_absolute()
+            && let Some(stripped) = strip_path_suffix(file, title_path)
         {
-            let title_path = Path::new(title);
-            if !title_path.is_absolute()
-                && let Some(stripped) = strip_path_suffix(file, title_path)
+            return Ok(stripped);
+        }
+    }
+    Ok(file.parent().unwrap_or(file).to_path_buf())
+}
+
+impl post_write::Handler<CallContext<'_>, AttachmentData> for CodingExtras {
+    async fn normalize(
+        &self,
+        context: &CallContext<'_>,
+        request: Packet<b::NormalizeRequest, AttachmentData>,
+    ) -> Result<Packet<b::NormalizeResponse, AttachmentData>, CallError> {
+        let workdir = decode_path(request.message.workdir);
+        let path = decode_path(request.message.path);
+        let cancel = context.cancellation();
+        if cancel.is_cancelled() {
+            return Err(STATUS_CANCELLED.into());
+        }
+        let outcome = crate::formatter::FORMAT_CANCEL
+            .scope(
+                cancel.clone(),
+                lsp_post_edit::format_file(&self.state, &workdir, &path),
+            )
+            .await;
+        if cancel.is_cancelled() {
+            return Err(STATUS_CANCELLED.into());
+        }
+        Ok(Packet::new(outcome))
+    }
+}
+
+impl hook::Handler<CallContext<'_>, AttachmentData> for CodingExtras {
+    async fn intercept(
+        &self,
+        context: &CallContext<'_>,
+        request: Packet<b::InterceptRequest, AttachmentData>,
+    ) -> Result<Packet<b::InterceptResponse, AttachmentData>, CallError> {
+        use b::{intercept_request::Input, intercept_response::Outcome};
+        let mut reply = Packet::<b::InterceptResponse, AttachmentData>::default();
+        reply.message.outcome = match &request.message.input {
+            Some(Input::Visibility(input))
+                if !input.interactive
+                    && input.candidate_tools.iter().any(|tool| tool == "ask_user") =>
             {
-                return stripped;
+                Some(Outcome::Visibility(b::VisibilityOutcome {
+                    decision: b::VisibilityDecision::Hide as i32,
+                    tools: vec!["ask_user".into()],
+                }))
             }
-        }
-        file.parent().unwrap_or(file).to_path_buf()
+            Some(Input::ToolAfter(input)) => {
+                let (Some(call), Some(result)) = (&input.call, &input.result) else {
+                    return Ok(reply);
+                };
+                let Some(w::tool_result::Outcome::Output(reference)) = &result.outcome else {
+                    return Ok(reply);
+                };
+                if !matches!(call.tool.as_str(), "write" | "edit") {
+                    return Ok(reply);
+                }
+                let args = decode_body(&request, &call.arguments)?.unwrap_or_default();
+                let output = decode_body(&request, &Some(*reference))?.unwrap_or_default();
+                let work = self.after_edit(context, request.message.session.clone(), args, output);
+                let output = tokio::select! {
+                    biased;
+                    () = context.cancellation().cancelled() => return Err(STATUS_CANCELLED.into()),
+                    output = work => output?,
+                };
+                match output {
+                    Some(output) => Some(Outcome::ToolAfter(w::ToolResult {
+                        outcome: Some(w::tool_result::Outcome::Output(attach_json(
+                            &mut reply, &output,
+                        )?)),
+                        ..result.clone()
+                    })),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        Ok(reply)
     }
 }
 
-#[async_trait]
-impl NativeHook for PostEditHook {
-    fn id(&self) -> &str {
-        POST_EDIT_HOOK_ID
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::ToolExecuteAfter]
-    }
-
-    async fn tool_execute_after(
+impl CodingExtras {
+    async fn after_edit(
         &self,
-        input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        if !matches!(input.tool.as_str(), "write" | "edit") {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: input.result,
-            });
-        }
-        let NativeToolResult::Ok {
-            mut output,
-            time_ms,
-        } = input.result
-        else {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: input.result,
-            });
-        };
+        context: &CallContext<'_>,
+        session: Option<String>,
+        input: Value,
+        mut output: Value,
+    ) -> Result<Option<Value>, CallError> {
         if output
             .pointer("/metadata/classification")
             .and_then(Value::as_str)
             == Some("noop")
         {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+            return Ok(None);
         }
-        if is_handle_target(&input.input, &output) {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+        if is_handle_target(&input, &output) {
+            return Ok(None);
         }
         let Some(raw_path) = extract_edited_path(&output) else {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+            return Ok(None);
         };
         if raw_path.is_empty() || raw_path.contains("://") {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+            return Ok(None);
         }
         let file = PathBuf::from(&raw_path);
         if !tokio::fs::metadata(&file)
             .await
             .is_ok_and(|meta| meta.is_file())
         {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+            return Ok(None);
         }
 
         let already_normalized = output
@@ -161,12 +169,10 @@ impl NativeHook for PostEditHook {
         let needs_format = !already_normalized && self.state.formatter().is_configured();
         let needs_lsp = self.state.lsp().is_configured();
         if !needs_format && !needs_lsp {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+            return Ok(None);
         }
 
-        let workdir = self.resolve_workdir(input.session, &file, &output).await;
+        let workdir = resolve_workdir(context, session, &file, &output).await?;
         let post_edit = if already_normalized {
             lsp_post_edit::PostEdit {
                 formatter_failures: Vec::new(),
@@ -218,36 +224,7 @@ impl NativeHook for PostEditHook {
             }
         }
 
-        Ok(NativeToolAfterOutcome::Continue {
-            result: NativeToolResult::Ok { output, time_ms },
-        })
-    }
-}
-
-/// `tool.visibility` hook hiding `ask_user` when no interactive human receiver
-/// is connected to the turn.
-pub struct AskUserVisibilityHook;
-
-#[async_trait]
-impl NativeHook for AskUserVisibilityHook {
-    fn id(&self) -> &str {
-        ASK_USER_VISIBILITY_HOOK_ID
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::ToolVisibility]
-    }
-
-    async fn tool_visibility(
-        &self,
-        input: ToolVisibilityInput,
-    ) -> Result<ToolVisibilityOutcome, HostError> {
-        if !input.interactive && input.candidate_tools.iter().any(|t| t == "ask_user") {
-            return Ok(ToolVisibilityOutcome::Hide {
-                tools: vec!["ask_user".to_string()],
-            });
-        }
-        Ok(ToolVisibilityOutcome::Preserve)
+        Ok(Some(output))
     }
 }
 

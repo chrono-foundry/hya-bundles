@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use hya_proto::{
+use hya_bundle_sdk::{
     Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolCallId, ToolName,
 };
 use serde_json::{Value, json};
 
-use hya_provider::wire::ToolAsm;
-use hya_provider::{Decoder, ProviderError, ReasoningEffort};
+use hya_provider_openai_core::codec::wire::ToolAsm;
+use hya_provider_openai_core::codec::{Decoder, ProviderError, ReasoningEffort};
 
 enum BlockKind {
     Text,
@@ -127,24 +127,49 @@ impl AnthropicDecoder {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct StreamFrame<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    index: Option<u64>,
+    #[serde(borrow)]
+    delta: Option<BlockDelta<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BlockDelta<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    thinking: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    signature: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    partial_json: Option<std::borrow::Cow<'a, str>>,
+}
+
 impl Decoder for AnthropicDecoder {
     fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
         let data = data.trim();
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let value: Value = serde_json::from_str(data)?;
+        let frame: StreamFrame<'_> = serde_json::from_str(data)?;
         let (session, message) = (self.session, self.message);
         let mut out = Vec::new();
-        match value.get("type").and_then(Value::as_str) {
+        match frame.kind.as_deref() {
             Some("message_start") => {
+                let value: Value = serde_json::from_str(data)?;
                 self.warn_input_transformations(&value);
                 if let Some(usage) = value.pointer("/message/usage") {
                     self.record_usage(usage);
                 }
             }
             Some("content_block_start") => {
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let value: Value = serde_json::from_str(data)?;
+                let index = frame.index.unwrap_or_default();
                 let cb = value.get("content_block");
                 let kind = cb.and_then(|c| c.get("type")).and_then(Value::as_str);
                 match kind {
@@ -263,14 +288,11 @@ impl Decoder for AnthropicDecoder {
                 }
             }
             Some("content_block_delta") => {
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(block) = self.blocks.get_mut(&index) {
-                    let delta = value.get("delta");
-                    match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
+                let index = frame.index.unwrap_or_default();
+                if let (Some(block), Some(delta)) = (self.blocks.get_mut(&index), frame.delta) {
+                    match delta.kind.as_deref() {
                         Some("text_delta") => {
-                            if let Some(text) =
-                                delta.and_then(|d| d.get("text")).and_then(Value::as_str)
-                            {
+                            if let Some(text) = delta.text.as_deref() {
                                 out.push(Event::TextDelta {
                                     session,
                                     message,
@@ -280,10 +302,7 @@ impl Decoder for AnthropicDecoder {
                             }
                         }
                         Some("thinking_delta") => {
-                            if let Some(text) = delta
-                                .and_then(|d| d.get("thinking"))
-                                .and_then(Value::as_str)
-                            {
+                            if let Some(text) = delta.thinking.as_deref() {
                                 out.push(Event::ReasoningDelta {
                                     session,
                                     message,
@@ -293,10 +312,7 @@ impl Decoder for AnthropicDecoder {
                             }
                         }
                         Some("signature_delta") => {
-                            if let Some(chunk) = delta
-                                .and_then(|d| d.get("signature"))
-                                .and_then(Value::as_str)
-                            {
+                            if let Some(chunk) = delta.signature.as_deref() {
                                 block
                                     .signature
                                     .get_or_insert_with(String::new)
@@ -304,10 +320,7 @@ impl Decoder for AnthropicDecoder {
                             }
                         }
                         Some("input_json_delta") => {
-                            if let Some(pj) = delta
-                                .and_then(|d| d.get("partial_json"))
-                                .and_then(Value::as_str)
-                            {
+                            if let Some(pj) = delta.partial_json.as_deref() {
                                 out.push(block.tool.delta(session, message, pj));
                             }
                         }
@@ -316,7 +329,7 @@ impl Decoder for AnthropicDecoder {
                 }
             }
             Some("content_block_stop") => {
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let index = frame.index.unwrap_or_default();
                 if let Some(block) = self.blocks.get(&index) {
                     match block.kind {
                         BlockKind::Text => out.push(Event::TextEnd {
@@ -346,6 +359,7 @@ impl Decoder for AnthropicDecoder {
                 }
             }
             Some("message_delta") => {
+                let value: Value = serde_json::from_str(data)?;
                 self.warn_input_transformations(&value);
                 if let Some(stop) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = Some(stop.to_string());
@@ -355,6 +369,18 @@ impl Decoder for AnthropicDecoder {
                 }
             }
             Some("message_stop") => out.extend(self.close()?),
+            Some("error") | None if data.contains("\"error\"") => {
+                let value: Value = serde_json::from_str(data)?;
+                if let Some(error) = value.get("error") {
+                    return Err(
+                        hya_provider_openai_core::codec::stream_error::classify_error_frame(
+                            error,
+                            &value,
+                            "provider returned an error",
+                        ),
+                    );
+                }
+            }
             _ => {}
         }
         Ok(out)

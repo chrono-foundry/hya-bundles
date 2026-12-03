@@ -1,20 +1,25 @@
-//! Goal-mode iteration driver, safety caps, contract validation, and ABI v2
-//! The `hya/goal` [`NativeDriver`] (`hya/goal:goal`), backed strictly by [`HostRuntime`].
+//! Goal-mode iteration driver, safety caps, contract validation, and ABI v3
+//! The `hya/goal` driver (`hya/goal:goal`), backed strictly by [`HostRuntime`].
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hya_bundle_iteration_driver::DriverRunOutcome;
 pub use hya_bundle_iteration_driver::{
     GateOutcome, IterationDriver, IterationExecutor, IterationGate, SafetyCaps, render_transcript,
     wrap_up_directive,
 };
-use hya_proto::{AgentName, ModelRef, SessionId};
-use hya_runtime_abi::{
-    DriverReport, DriverRequest, DriverRunOutcome, HostError, HostRuntime, NativeDriver, TurnStart,
-    TurnStartRequest,
+use hya_bundle_native_v3::{bundle_config, session::get_bundle};
+use hya_bundle_sdk::conversion::{decode_body, model, model_ref};
+use hya_bundle_sdk::dispatch::{
+    bundle::driver,
+    host::{extension_registry, turn_runner},
 };
+use hya_bundle_sdk::wire::{bundle as b, host as h};
+use hya_bundle_sdk::{AgentName, ModelRef, SessionId};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -46,9 +51,9 @@ const GOAL_CONTRACT_SECTIONS: [&str; 5] = [
 ///   signal: a fenced code block, a backtick-quoted command, or a `$ ` line.
 ///
 /// # Errors
-/// Returns [`HostError::InvalidInput`] with the missing sections / missing
+/// Returns [`CallError`] with the missing sections / missing
 /// verification signal.
-pub fn validate_goal_condition(condition: &str) -> Result<(), HostError> {
+pub fn validate_goal_condition(condition: &str) -> Result<(), CallError> {
     let section_line = |section: &str| {
         condition.lines().any(|line| {
             let trimmed = line.trim_start();
@@ -67,11 +72,14 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), HostError> {
         return Ok(());
     }
     if present < 4 {
-        return Err(HostError::InvalidInput(format!(
-            "structured goal condition carries only {present}/5 contract sections \
+        return Err(hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            format!(
+                "structured goal condition carries only {present}/5 contract sections \
              (objective, success criteria, verification, boundaries, stop conditions); \
              either complete the structure or drop the `##` headers"
-        )));
+            ),
+        ));
     }
     let verification = condition
         .lines()
@@ -91,7 +99,8 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), HostError> {
             .lines()
             .any(|line| line.trim_start().starts_with("$ "));
     if !has_executable_signal {
-        return Err(HostError::InvalidInput(
+        return Err(hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
             "structured goal condition has a `## Verification` section without an \
              executable signal; add the exact command (fenced block, backticks, or a \
              `$ ` line)"
@@ -102,15 +111,15 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), HostError> {
 }
 
 /// [`IterationGate`] that wraps a [`GoalEvaluator`].
-pub struct GoalGate {
+pub struct GoalGate<'a> {
     condition: String,
-    evaluator: Arc<dyn GoalEvaluator>,
+    evaluator: Arc<dyn GoalEvaluator + 'a>,
 }
 
-impl GoalGate {
+impl<'a> GoalGate<'a> {
     /// Construct a new [`GoalGate`] for `condition` backed by `evaluator`.
     #[must_use]
-    pub fn new(condition: String, evaluator: Arc<dyn GoalEvaluator>) -> Self {
+    pub fn new(condition: String, evaluator: Arc<dyn GoalEvaluator + 'a>) -> Self {
         Self {
             condition,
             evaluator,
@@ -119,15 +128,15 @@ impl GoalGate {
 }
 
 #[async_trait]
-impl IterationGate for GoalGate {
+impl IterationGate for GoalGate<'_> {
     async fn judge(
         &self,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<GateOutcome, HostError> {
+    ) -> Result<GateOutcome, CallError> {
         let verdict = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
             verdict = self.evaluator.evaluate(&self.condition, transcript, cancel) => verdict?,
         };
         if verdict.met {
@@ -145,20 +154,20 @@ impl IterationGate for GoalGate {
     }
 }
 
-/// [`IterationExecutor`] that runs one lead turn via [`HostRuntime::turn_runner`]
-/// and renders the session transcript from [`HostRuntime::session_store`].
-pub struct LeadTurnExecutor {
-    runtime: Arc<dyn HostRuntime>,
+/// [`IterationExecutor`] that runs one lead turn via the host
+/// and renders the session transcript from the host.
+pub struct LeadTurnExecutor<'a> {
+    runtime: &'a CallContext<'a>,
     session: SessionId,
     agent: Option<AgentName>,
     model: Option<ModelRef>,
 }
 
-impl LeadTurnExecutor {
+impl<'a> LeadTurnExecutor<'a> {
     /// Construct a lead-turn executor bound to `runtime` and `session`.
     #[must_use]
     pub fn new(
-        runtime: Arc<dyn HostRuntime>,
+        runtime: &'a CallContext<'a>,
         session: SessionId,
         agent: Option<AgentName>,
         model: Option<ModelRef>,
@@ -173,40 +182,32 @@ impl LeadTurnExecutor {
 }
 
 #[async_trait]
-impl IterationExecutor for LeadTurnExecutor {
+impl IterationExecutor for LeadTurnExecutor<'_> {
     async fn run_iteration(
         &self,
         directive: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, HostError> {
-        let outcome = self
-            .runtime
-            .turn_runner()
-            .run_turn(
-                TurnStartRequest {
-                    session: self.session,
-                    prompt: Some(directive.to_string()),
-                    agent: self.agent.clone(),
-                    model: self.model.clone(),
-                    system_override: None,
-                    metadata: None,
-                    actor_claim: None,
-                    guidance: None,
-                    route: None,
-                    start: TurnStart::Always,
-                },
-                cancel.clone(),
-            )
-            .await?;
-        if let Some(error) = outcome.error {
-            return Err(HostError::Internal(error));
+    ) -> Result<String, CallError> {
+        let host = self.runtime.host();
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            outcome = host.call(turn_runner::RUN_TURN, Packet::new(h::TurnStartInput {
+                    session: self.session.to_string(),
+                    prompt: Some(directive.into()),
+                    agent: self.agent.as_ref().map(ToString::to_string),
+                    model: self.model.as_ref().map(model),
+                    start: h::TurnStart::Always as i32,
+                    ..Default::default()
+                })) => outcome?,
+        };
+        if let Some(message) = outcome.message.error {
+            return Err(hya_bundle_native_v3::error(
+                hya_bundle_sdk::status::STATUS_INTERNAL,
+                message,
+            ));
         }
-        let projection = self
-            .runtime
-            .session_store()
-            .read_projection(self.session)
-            .await?;
-        Ok(render_transcript(&projection))
+        render_transcript(self.runtime, self.session).await
     }
 }
 
@@ -216,16 +217,16 @@ impl IterationExecutor for LeadTurnExecutor {
 /// # Errors
 /// Propagates non-cancellation host runtime or evaluator errors.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_goal(
-    runtime: Arc<dyn HostRuntime>,
+pub async fn run_goal<'a>(
+    runtime: &'a CallContext<'a>,
     session: SessionId,
     agent: Option<AgentName>,
     model: Option<ModelRef>,
     condition: String,
-    evaluator: Arc<dyn GoalEvaluator>,
+    evaluator: Arc<dyn GoalEvaluator + 'a>,
     caps: SafetyCaps,
     cancel: CancellationToken,
-) -> Result<DriverRunOutcome, HostError> {
+) -> Result<DriverRunOutcome, CallError> {
     let executor = LeadTurnExecutor::new(runtime, session, agent, model);
     let gate = GoalGate::new(condition.clone(), evaluator);
     IterationDriver::new(caps)
@@ -234,9 +235,9 @@ pub async fn run_goal(
         .await
 }
 
-async fn resolve_evaluator_system_prompt(runtime: &dyn HostRuntime) -> String {
+pub(super) async fn resolve_evaluator_system_prompt(runtime: &CallContext<'_>) -> String {
     for bundle_id in [BUNDLE_ID, "hya/goal-loop"] {
-        if let Ok(Some(bundle)) = runtime.catalog_reader().get_bundle(bundle_id).await
+        if let Ok(Some(bundle)) = get_bundle(runtime, bundle_id).await
             && let Some(skill) = bundle
                 .skills()
                 .iter()
@@ -248,9 +249,9 @@ async fn resolve_evaluator_system_prompt(runtime: &dyn HostRuntime) -> String {
     DEFAULT_EVALUATOR_SYSTEM_PROMPT.to_string()
 }
 
-async fn resolve_configured_evaluator_model(runtime: &dyn HostRuntime) -> Option<String> {
+async fn resolve_configured_evaluator_model(runtime: &CallContext<'_>) -> Option<String> {
     for bundle_id in [BUNDLE_ID, "hya/goal-loop"] {
-        if let Ok(config) = runtime.catalog_reader().bundle_config(bundle_id).await
+        if let Ok(config) = bundle_config(runtime, bundle_id).await
             && let Some(model) = extract_config_string(&config, "evaluator_model")
         {
             return Some(model);
@@ -278,10 +279,10 @@ pub struct GoalRunRequest {
     pub config: Value,
 }
 
-/// Default `--max-iterations` of `hya -p`.
+/// Default `--max-iterations` of `hya goal`.
 pub const DEFAULT_MAX_ITERATIONS: u32 = 6;
 
-/// Arguments of the `-p` CLI contribution.
+/// Arguments of the `goal` CLI contribution.
 #[derive(serde::Deserialize)]
 struct GoalArgs {
     prompt: String,
@@ -295,17 +296,17 @@ struct GoalArgs {
 /// goal driver future.
 ///
 /// # Errors
-/// Returns [`HostError::InvalidInput`] if a structured goal condition violates
+/// Returns [`CallError`] if a structured goal condition violates
 /// the goal contract.
-pub async fn prepare_goal(
-    runtime: Arc<dyn HostRuntime>,
+pub async fn prepare_goal<'a>(
+    runtime: &'a CallContext<'a>,
     request: GoalRunRequest,
     cancel: CancellationToken,
-) -> Result<impl Future<Output = Result<DriverRunOutcome, HostError>> + use<>, HostError> {
+) -> Result<impl Future<Output = Result<DriverRunOutcome, CallError>> + use<'a>, CallError> {
     validate_goal_condition(&request.goal)?;
 
     let cli_model = extract_config_string(&request.config, "evaluator_model");
-    let config_model = resolve_configured_evaluator_model(runtime.as_ref()).await;
+    let config_model = resolve_configured_evaluator_model(runtime).await;
     let default_model = extract_config_string(&request.config, "default_model")
         .or_else(|| request.model.as_ref().map(|m| m.as_str().to_string()));
     let evaluator_model = resolve_evaluator_model(
@@ -315,19 +316,24 @@ pub async fn prepare_goal(
     )
     .map(ModelRef::new);
 
-    let system_prompt = resolve_evaluator_system_prompt(runtime.as_ref()).await;
-    let fallback: Arc<dyn GoalEvaluator> = Arc::new(
-        ModelGoalEvaluator::new(Arc::clone(&runtime), evaluator_model)
-            .with_system_prompt(system_prompt),
+    let system_prompt = resolve_evaluator_system_prompt(runtime).await;
+    let fallback: Arc<dyn GoalEvaluator + 'a> = Arc::new(
+        ModelGoalEvaluator::new(runtime, evaluator_model).with_system_prompt(system_prompt),
     );
     let has_hook = runtime
-        .extension_registry()
-        .has_hook(Some(request.session), crate::evaluator::EVALUATE_HOOK)
+        .host()
+        .call(
+            extension_registry::HAS_HOOK,
+            Packet::new(h::HasHookRequest {
+                session: Some(request.session.to_string()),
+                point: crate::evaluator::EVALUATE_HOOK.into(),
+            }),
+        )
         .await
-        .unwrap_or(false);
-    let evaluator: Arc<dyn GoalEvaluator> = if has_hook {
+        .is_ok_and(|reply| reply.message.present);
+    let evaluator: Arc<dyn GoalEvaluator + 'a> = if has_hook {
         Arc::new(
-            PluginGoalEvaluator::new(Arc::clone(&runtime), Some(request.session))
+            PluginGoalEvaluator::new(runtime, Some(request.session))
                 .with_fallback(Arc::clone(&fallback)),
         )
     } else {
@@ -355,37 +361,42 @@ pub async fn prepare_goal(
     ))
 }
 
-/// Native ABI v2 driver `hya/goal:goal`, behind `hya -p`.
+/// Native ABI v3 driver `hya/goal:goal`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeGoalDriver;
 
-#[async_trait]
-impl NativeDriver for NativeGoalDriver {
-    fn name(&self) -> &str {
-        GOAL_DRIVER_ID
-    }
-
+impl driver::Handler<CallContext<'_>, AttachmentData> for NativeGoalDriver {
     async fn run(
         &self,
-        runtime: Arc<dyn HostRuntime>,
-        request: DriverRequest,
-        cancel: CancellationToken,
-    ) -> Result<DriverReport, HostError> {
-        let args: GoalArgs = serde_json::from_value(request.args)
-            .map_err(|error| HostError::InvalidInput(format!("goal arguments: {error}")))?;
+        runtime: &CallContext<'_>,
+        input: Packet<b::RunRequest, AttachmentData>,
+    ) -> Result<Packet<b::RunResponse, AttachmentData>, CallError> {
+        let args: GoalArgs = decode_body(&input, &input.message.args)?
+            .ok_or(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT)?;
+        let request = input.message;
+        let cancel = runtime.cancellation().clone();
         let run = GoalRunRequest {
-            session: request.session,
+            session: parse_session(&request.session)?,
             goal: args.prompt,
             max_iterations: args.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
             max_wall_clock_secs: 1800,
-            agent: request.agent,
-            model: request.model,
+            agent: request.agent.map(AgentName::new),
+            model: request.model.as_ref().map(model_ref),
             config: serde_json::json!({ "evaluator_model": args.evaluator_model }),
         };
         let outcome = prepare_goal(runtime, run, cancel).await?.await?;
-        Ok(DriverReport {
+        Ok(Packet::new(b::RunResponse {
             stdout: format!("goal outcome: {outcome:?}\n"),
-            ..DriverReport::default()
-        })
+            ..b::RunResponse::default()
+        }))
     }
+}
+
+fn parse_session(session: &str) -> Result<SessionId, CallError> {
+    session.parse::<SessionId>().map_err(|err| {
+        hya_bundle_native_v3::error(
+            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            err.to_string(),
+        )
+    })
 }

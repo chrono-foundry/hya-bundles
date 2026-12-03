@@ -3,12 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_proto::ToolSchema;
-use hya_tool::tool::obj_schema;
-use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
+use hya_bundle_native_v3::{arguments, check_permission, error, output, tool_error};
+use hya_bundle_sdk::status::*;
+use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest};
+use hya_bundle_sdk::wire::bundle as b;
+use hya_bundle_sdk::{
+    Action, AttachmentData, CallContext, CallError, OperationId, Packet, Resource, ToolCallId,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::model::{WorkflowCommand, WorkflowDelivery, WorkflowRevision, WorkflowRunId};
 use crate::service::{WorkflowInvocation, WorkflowService};
@@ -45,47 +48,40 @@ impl WorkflowTool {
     }
 }
 
-#[async_trait]
 impl Tool for WorkflowTool {
-    fn name(&self) -> &str {
-        "workflow"
+    async fn effects(
+        &self,
+        request: Packet<b::EffectsRequest, AttachmentData>,
+    ) -> Result<b::EffectsResponse, CallError> {
+        let footprints = request
+            .message
+            .arguments
+            .iter()
+            .map(|reference| {
+                let input =
+                    hya_bundle_native_v3::decode_arguments(&request.attachments, reference)?;
+                let effect = match input.get("action").and_then(Value::as_str) {
+                    Some("run" | "select") => b::EffectClass::SessionControl,
+                    _ => b::EffectClass::ReadOnly,
+                };
+                Ok(b::EffectFootprint {
+                    effect_class: effect as i32,
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<_, CallError>>()?;
+        Ok(b::EffectsResponse { footprints })
     }
 
-    fn schema(&self) -> ToolSchema {
-        obj_schema(
-            "workflow",
-            "List, inspect, select, run, or inspect the state of user-authored workflow DAGs. Workflow execution uses the same durable Session control path as the CLI and direct server requests.",
-            json!({
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "info", "select", "run", "state"],
-                    "description": "list: discover workflows (default); info: inspect one graph; select: persist one workflow selection; run: execute one workflow; state: read durable selection/run state"
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Declared Workflow name (required for action=info|select|run)"
-                },
-                "expected_revision": {
-                    "type": "string",
-                    "description": "Optional 64-character compiler revision fence for select/run"
-                },
-                "inputs": {
-                    "type": "object",
-                    "description": "Values for the Workflow's declared input keys (action=run)",
-                    "additionalProperties": { "type": ["string", "number", "boolean"] }
-                },
-                "run": {
-                    "type": "string",
-                    "description": "Optional stable Workflow run id for direct idempotent retries"
-                }
-            }),
-            &[],
-        )
-    }
-
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let input: WorkflowToolInput =
-            serde_json::from_value(input).map_err(|error| ToolError::Input(error.to_string()))?;
+    async fn execute(
+        &self,
+        host: &CallContext<'_>,
+        _: u64,
+        request: ToolRequest<'_>,
+    ) -> Result<ToolOutput, CallError> {
+        let input = arguments(&request)?;
+        let input: WorkflowToolInput = serde_json::from_value(input)
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))?;
         let action = input.action.as_deref().unwrap_or("list");
         let command = match action {
             "list" => WorkflowCommand::List,
@@ -100,19 +96,22 @@ impl Tool for WorkflowTool {
             "run" => {
                 let name = input.name.map(|name| name.trim().to_string());
                 if name.as_deref().is_some_and(str::is_empty) {
-                    return Err(ToolError::Input(
+                    return Err(error(
+                        STATUS_INVALID_ARGUMENT,
                         "action=run `name` must not be empty".to_string(),
                     ));
                 }
-                ctx.permission
-                    .assert(
-                        Action::Task,
-                        Resource::Agent(format!(
-                            "workflow:{}",
-                            name.as_deref().unwrap_or("selected")
-                        )),
-                    )
-                    .await?;
+                check_permission(
+                    host,
+                    Action::Task,
+                    Resource::Agent(format!(
+                        "workflow:{}",
+                        name.as_deref().unwrap_or("selected"),
+                    )),
+                    true,
+                )
+                .await
+                .map_err(tool_error)?;
                 let inputs = input
                     .inputs
                     .into_iter()
@@ -132,44 +131,69 @@ impl Tool for WorkflowTool {
                 }
             }
             other => {
-                return Err(ToolError::Input(format!(
-                    "unknown workflow action `{other}` (expected list|info|select|run|state)"
-                )));
+                return Err(error(
+                    STATUS_INVALID_ARGUMENT,
+                    format!(
+                        "unknown workflow action `{other}` (expected list|info|select|run|state)"
+                    ),
+                ));
             }
         };
 
         if !self.service.is_started() {
             // Byte-identical to what an unstarted service returned before.
-            return Err(ToolError::Other(
+            return Err(error(
+                STATUS_INTERNAL,
                 "workflow tool requires a session".to_string(),
             ));
         }
-        let session = ctx.session.ok_or_else(|| ToolError::Coded {
-            code: "SESSION_NOT_FOUND".to_string(),
-            message: "workflow tool requires an active session".to_string(),
-        })?;
+        let ctx = request.message.context.ok_or(STATUS_INVALID_ARGUMENT)?;
+        let session = crate::rpc::parse_session(&ctx.session)?;
+        let call = request.message.call.ok_or(STATUS_INVALID_ARGUMENT)?;
+        let call_id = call
+            .call_id
+            .parse::<ToolCallId>()
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))?;
         let invocation = WorkflowInvocation {
             caller: None,
-            operation: Some(ctx.operation),
+            operation: Some(OperationId::from_tool_call(call_id)),
+            actor_claim: ctx.fence,
             delivery: WorkflowDelivery::Finished,
         };
         let result = self
             .service
-            .execute(session, invocation, command, ctx.cancel.clone())
+            .execute(
+                host,
+                session,
+                invocation,
+                command,
+                host.cancellation().clone(),
+            )
             .await
-            .map_err(|error| ToolError::Coded {
-                code: error.code().to_string(),
-                message: error.to_string(),
+            .map_err(|err| {
+                let code = match err.http_status_and_v2_code().0 {
+                    400 => STATUS_INVALID_ARGUMENT,
+                    403 => STATUS_PERMISSION_DENIED,
+                    404 => STATUS_NOT_FOUND,
+                    409 => STATUS_FAILED_PRECONDITION,
+                    503 => STATUS_UNAVAILABLE,
+                    _ => STATUS_INTERNAL,
+                };
+                error(code, format!("{}: {err}", err.code()))
             })?;
-        serde_json::to_value(result)
-            .map_err(|error| ToolError::Other(format!("serialize workflow result: {error}")))
+        let value = serde_json::to_value(result)
+            .map_err(|err| error(STATUS_INTERNAL, format!("serialize workflow result: {err}")))?;
+        output(value)
     }
 }
 
-fn required_name(name: Option<String>, action: &str) -> Result<String, ToolError> {
+fn required_name(name: Option<String>, action: &str) -> Result<String, CallError> {
     let name = name.unwrap_or_default().trim().to_string();
     if name.is_empty() {
-        return Err(ToolError::Input(format!("action={action} requires `name`")));
+        return Err(error(
+            STATUS_INVALID_ARGUMENT,
+            format!("action={action} requires `name`"),
+        ));
     }
     Ok(name)
 }

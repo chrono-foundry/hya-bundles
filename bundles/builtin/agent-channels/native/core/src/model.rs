@@ -5,9 +5,10 @@
 //! the core wrote before the bundle owned them, so existing logs replay.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use hya_proto::{ActorEpoch, AgentName, Event, Projection, SessionId};
-use hya_runtime_abi::HostError;
+use hya_bundle_sdk::CallError;
+use hya_bundle_sdk::{ActorEpoch, AgentName, Event, Projection, SessionId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -166,22 +167,22 @@ pub struct MailMessage {
 pub struct TeamProjection {
     /// Mail in fold order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mail: Vec<MailMessage>,
+    pub mail: Arc<Vec<Arc<MailMessage>>>,
     /// Indices into `mail` per handle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inboxes: BTreeMap<String, Vec<usize>>,
+    pub inboxes: Arc<BTreeMap<String, Vec<usize>>>,
     /// Channels by minted id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub channels: BTreeMap<String, ChannelProjection>,
+    pub channels: Arc<BTreeMap<String, ChannelProjection>>,
     /// `mail_consumed` cursors per handle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub cursors: BTreeMap<String, u64>,
+    pub cursors: Arc<BTreeMap<String, u64>>,
     /// Live members by handle (observed).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub roster: BTreeMap<String, RosterEntry>,
+    pub roster: Arc<BTreeMap<String, RosterEntry>>,
     /// Archived members by handle (observed).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub archived: BTreeMap<String, ArchivedEntry>,
+    pub archived: Arc<BTreeMap<String, ArchivedEntry>>,
 }
 
 impl TeamProjection {
@@ -189,24 +190,27 @@ impl TeamProjection {
     /// to the handle's `mail_consumed` cursor; empty before the first event.
     ///
     /// # Errors
-    /// [`HostError::Internal`] when the folded state does not decode.
-    pub fn of(projection: &Projection) -> Result<Self, HostError> {
+    /// [`CallError`] when the folded state does not decode.
+    pub fn of(projection: &Projection) -> Result<Self, CallError> {
         Self::from_state(projection.extensions.get(BUNDLE_CHANNELS))
     }
 
     /// As [`Self::of`], from this bundle's folded `state` (`None`: no event yet).
     ///
     /// # Errors
-    /// [`HostError::Internal`] when `state` does not decode.
-    pub fn from_state(state: Option<&Value>) -> Result<Self, HostError> {
+    /// [`CallError`] when `state` does not decode.
+    pub fn from_state(state: Option<&Value>) -> Result<Self, CallError> {
         let mut team: Self = match state {
             Some(value) => Self::deserialize(value).map_err(|error| {
-                HostError::Internal(format!("undecodable {BUNDLE_CHANNELS} state: {error}"))
+                hya_bundle_native_v3::error(
+                    hya_bundle_sdk::status::STATUS_INTERNAL,
+                    format!("undecodable {BUNDLE_CHANNELS} state: {error}"),
+                )
             })?,
             None => Self::default(),
         };
-        for (handle, cursor) in &team.cursors {
-            if let Some(entry) = team.roster.get_mut(handle) {
+        for (handle, cursor) in team.cursors.iter() {
+            if let Some(entry) = Arc::make_mut(&mut team.roster).get_mut(handle) {
                 entry.resident_cursor = entry.resident_cursor.max(*cursor);
             }
         }
@@ -224,7 +228,7 @@ impl TeamProjection {
             .into_iter()
             .flatten()
             .skip(usize::try_from(through).unwrap_or(usize::MAX))
-            .map(|index| &self.mail[*index])
+            .map(|index| self.mail[*index].as_ref())
             .filter(move |mail| mail.from != handle)
     }
 
@@ -263,8 +267,8 @@ impl TeamProjection {
 /// The folded team state of `projection`.
 ///
 /// # Errors
-/// [`HostError::Internal`] when the folded state does not decode.
-pub fn team_projection(projection: &Projection) -> Result<TeamProjection, HostError> {
+/// [`CallError`] when the folded state does not decode.
+pub fn team_projection(projection: &Projection) -> Result<TeamProjection, CallError> {
     TeamProjection::of(projection)
 }
 

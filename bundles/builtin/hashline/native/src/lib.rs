@@ -1,488 +1,338 @@
-//! Native ABI v2 bundle (`hya/hashline`) providing content-hashed line-addressed
-//! `read`, `write`, `edit`, and `grep` tools overriding `hya-bare`'s standard
-//! file primitives.
-//!
-//! Custom URI schemes (such as `channel://`) are delegated generically through
-//! [`hya_tool::handle::HandleRouter`]; post-edit formatting and LSP diagnostics
-//! run via host/bundle hooks rather than hardcoded calls inside this library.
+//! Hash-addressed workspace file tools that override the host's bare tools.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use hya_tool::handle::HandleError;
-use hya_tool::{ProjectScope, Tool, ToolCtx, ToolError};
+use hya_bundle_native_v3::ProjectScope;
+use hya_bundle_native_v3::path::{display_path, resolve_file};
+use hya_bundle_native_v3::{
+    ToolContext, apply_effect, arguments, decode_arguments, decode_path, effect_request, output,
+    tool_error,
+};
+use hya_bundle_sdk::conversion::decode_body;
+use hya_bundle_sdk::dispatch::bundle::tool;
+use hya_bundle_sdk::status::{
+    STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE,
+};
+use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs, host as h};
+use hya_bundle_sdk::{
+    Action, AttachmentData, BundleAuthor, CallContext, CallError, Packet, Resource, Router,
+    ToolError,
+};
+use serde_json::Value;
 
 mod edit;
 mod grep;
 mod hashline;
+mod literal_span;
+mod media;
 mod read;
 mod read_media;
 mod write;
 
+const READ: u64 = 1;
+const WRITE: u64 = 2;
+const EDIT: u64 = 3;
+const GREP: u64 = 4;
+
 fn closed_obj_schema(
     name: &str,
     description: &str,
-    properties: serde_json::Value,
+    properties: Value,
     required: &[&str],
-) -> hya_proto::ToolSchema {
-    let mut schema = hya_tool::tool::obj_schema(name, description, properties, required);
-    let serde_json::Value::Object(input) = &mut schema.input_schema else {
+) -> hya_bundle_sdk::ToolSchema {
+    let mut schema = hya_bundle_native_v3::obj_schema(name, description, properties, required);
+    let Value::Object(input) = &mut schema.input_schema else {
         unreachable!("obj_schema always produces an object")
     };
-    // Preserve the field order of existing schemas sent to providers.
-    input.shift_insert(
-        1,
-        "additionalProperties".into(),
-        serde_json::Value::Bool(false),
-    );
+    input.shift_insert(1, "additionalProperties".into(), Value::Bool(false));
     schema
 }
 
-/// Require `ExternalDirectory` permission when `target` lies outside every
-/// Project root (ADR-0026).
-pub(crate) async fn assert_external_directory(
-    ctx: &ToolCtx,
+/// Require `ExternalDirectory` permission for paths outside the project roots.
+async fn assert_external_directory(
+    ctx: &ToolContext<'_, '_>,
     target: &Path,
     is_directory: bool,
 ) -> Result<(), ToolError> {
-    ProjectScope::for_ctx(ctx)
-        .authorize(&ctx.permission, target, |scope| {
-            if is_directory {
-                scope.outside_directory_pattern(target)
-            } else {
-                scope.outside_dir_pattern(target)
-            }
-        })
-        .await?;
-    Ok(())
+    let scope = ProjectScope::new(&ctx.workdir, &ctx.workspace_roots);
+    if scope.contains(target) {
+        return Ok(());
+    }
+    let pattern = if is_directory {
+        scope.outside_directory_pattern(target)
+    } else {
+        scope.outside_dir_pattern(target)
+    };
+    ctx.permission(Action::ExternalDirectory, Resource::Path(pattern))
+        .await
 }
 
-/// Authorize an external Grep target using the kind-blind parent pattern so
-/// callers cannot probe path existence outside `ProjectScope` before approval.
-pub(crate) async fn assert_external_search_target(
-    ctx: &ToolCtx,
+/// Use the kind-blind parent pattern before inspecting a grep target.
+async fn assert_external_search_target(
+    ctx: &ToolContext<'_, '_>,
     target: &Path,
 ) -> Result<(), ToolError> {
     assert_external_directory(ctx, target, false).await
 }
 
-/// Map a [`HandleError`] into a stable [`ToolError`].
-pub(crate) fn map_handle_error(error: HandleError) -> ToolError {
-    match error {
-        HandleError::NotFound(handle) => ToolError::Other(format!("{handle} does not exist")),
-        HandleError::PermissionDenied(msg) => ToolError::Other(format!("permission denied: {msg}")),
-        HandleError::Io(io_err) => ToolError::Io(io_err),
-        HandleError::Handler(msg) => ToolError::Other(msg),
-        other => ToolError::Input(other.to_string()),
+fn host_error(error: CallError, action: Action, resource: Resource) -> ToolError {
+    match error.code {
+        STATUS_CANCELLED => ToolError::Cancelled,
+        STATUS_PERMISSION_DENIED => hya_bundle_sdk::PermissionError::Denied {
+            action,
+            resource,
+            feedback: Some(error.message),
+        }
+        .into(),
+        _ => ToolError::Other(error.message),
     }
 }
 
-/// Construct the four hashline tools sharing one [`hashline::HashlineRuntime`].
-#[must_use]
-pub fn hashline_tools() -> Vec<Arc<dyn Tool>> {
-    let runtime = Arc::new(hashline::HashlineRuntime::new());
-    vec![
-        Arc::new(read::ReadTool::new(Arc::clone(&runtime))),
-        Arc::new(write::WriteTool::new(Arc::clone(&runtime))),
-        Arc::new(edit::EditTool::new(Arc::clone(&runtime))),
-        Arc::new(grep::GrepTool::with_runtime(Arc::clone(&runtime))),
-    ]
+async fn reserve_file(ctx: &ToolContext<'_, '_>, path: &Path) -> Result<u64, ToolError> {
+    #[cfg(test)]
+    contracts::script_reservation(ctx, path).await?;
+    let reply = apply_effect(
+        ctx.host,
+        effect_request(h::tool_effect::Effect::ReserveFiles(h::ReserveFiles {
+            paths: vec![path.as_os_str().as_encoded_bytes().to_vec()],
+        })),
+    )
+    .await
+    .map_err(|error| host_error(error, Action::Edit, Resource::Path(display_path(path))))?;
+    let h::effect_completion::Outcome::Reservation(reservation) = reply.message else {
+        return Err(ToolError::Other(
+            "host returned an invalid file reservation".into(),
+        ));
+    };
+    // The host scopes the reservation to this tool item and releases it when
+    // the item reaches its terminal result, including cancellation.
+    Ok(reservation.token)
 }
 
-hya_runtime_abi::export_native_bundle_v2!(|_ctx, out| {
-    out.tools.extend(hashline_tools());
-});
+async fn post_write(
+    ctx: &ToolContext<'_, '_>,
+    reservation_token: u64,
+    path: &Path,
+) -> Result<Option<h::PostWriteOutcome>, ToolError> {
+    #[cfg(test)]
+    contracts::script_normalizer(ctx)?;
+    let reply = match apply_effect(
+        ctx.host,
+        effect_request(h::tool_effect::Effect::PostWrite(h::PostWriteEffect {
+            reservation_token,
+            path: path.as_os_str().as_encoded_bytes().to_vec(),
+        })),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(error) if error.code == STATUS_UNAVAILABLE => return Ok(None),
+        Err(error) => {
+            return Err(host_error(
+                error,
+                Action::Edit,
+                Resource::Path(display_path(path)),
+            ));
+        }
+    };
+    match reply.message {
+        h::effect_completion::Outcome::PostWrite(outcome) => Ok(Some(outcome)),
+        _ => Err(ToolError::Other(
+            "host returned an invalid post-write result".into(),
+        )),
+    }
+}
+
+async fn read_uri(ctx: &ToolContext<'_, '_>, uri: &str) -> Result<String, ToolError> {
+    let map_error = |error| host_error(error, Action::Read, Resource::Path(uri.to_owned()));
+    let reply = apply_effect(
+        ctx.host,
+        effect_request(h::tool_effect::Effect::ReadUri(uri.into())),
+    )
+    .await
+    .map_err(map_error)?;
+    let h::effect_completion::Outcome::UriContent(content) = &reply.message else {
+        return Err(ToolError::Other(
+            "host returned an invalid URI result".into(),
+        ));
+    };
+    let reference = content
+        .body
+        .ok_or_else(|| ToolError::Other("URI result is missing its body".into()))?;
+    let bytes = &reply.attachment(&reference).map_err(map_error)?.bytes;
+    String::from_utf8(bytes.clone()).map_err(|error| ToolError::Other(error.to_string()))
+}
+
+async fn write_uri(
+    ctx: &ToolContext<'_, '_>,
+    uri: &str,
+    content: &str,
+) -> Result<Value, ToolError> {
+    use h::tool_effect::Effect;
+    let map_error = |error| host_error(error, Action::Edit, Resource::Path(uri.to_owned()));
+    let mut request = effect_request(Effect::WriteUri(h::UriWriteEffect {
+        uri: uri.into(),
+        content: None,
+    }));
+    let reference = request
+        .attach(AttachmentData {
+            media: hya_native_v3_wire::ffi::MEDIA_TEXT,
+            bytes: content.as_bytes().to_vec(),
+        })
+        .map_err(map_error)?;
+    request.message.effects[0].effect = Some(Effect::WriteUri(h::UriWriteEffect {
+        uri: uri.into(),
+        content: Some(reference),
+    }));
+    let reply = apply_effect(ctx.host, request).await.map_err(map_error)?;
+    let h::effect_completion::Outcome::UriResult(reference) = reply.message else {
+        return Err(ToolError::Other(
+            "host returned an invalid URI write result".into(),
+        ));
+    };
+    decode_body(&reply, &Some(reference))
+        .map(|value| value.unwrap_or_default())
+        .map_err(map_error)
+}
+
+struct Hashline(Tools<HashlineTools>);
+
+struct HashlineTools {
+    read: read::ReadTool,
+    write: write::WriteTool,
+    edit: edit::EditTool,
+    grep: grep::GrepTool,
+}
+
+impl HashlineTools {
+    fn new() -> Self {
+        let runtime = Arc::new(hashline::HashlineRuntime::new());
+        Self {
+            read: read::ReadTool::new(Arc::clone(&runtime)),
+            write: write::WriteTool::new(Arc::clone(&runtime)),
+            edit: edit::EditTool::new(Arc::clone(&runtime)),
+            grep: grep::GrepTool::with_runtime(runtime),
+        }
+    }
+}
+
+impl BundleAuthor for Hashline {
+    fn new() -> Self {
+        Self(Tools::new(HashlineTools::new()))
+    }
+
+    fn describe(&self) -> hs::DescribeResponse {
+        let tools = HashlineTools::new();
+        hs::DescribeResponse {
+            concurrency: hs::Concurrency::Concurrent as i32,
+            requires: vec![hs::InterfaceRequirement {
+                interface: "hya.native.v3.host.ToolHost".into(),
+                min_revision: 1,
+                min_host_release: None,
+            }],
+            registrations: [
+                (READ, tools.read.schema(), b::ToolResultPolicy::Coding),
+                (WRITE, tools.write.schema(), b::ToolResultPolicy::Coding),
+                (
+                    EDIT,
+                    tools.edit.schema(),
+                    b::ToolResultPolicy::CodingWithDiff,
+                ),
+                (GREP, tools.grep.schema(), b::ToolResultPolicy::Coding),
+            ]
+            .into_iter()
+            .map(|(handle, schema, policy)| hs::Registration {
+                handle,
+                interface_id: tool::ID,
+                descriptor: Some(hs::registration::Descriptor::Tool(b::ToolRegistration {
+                    schema: Some(w::ToolSchema {
+                        name: schema.name.to_string(),
+                        description: schema.description,
+                        ..Default::default()
+                    }),
+                    result_policy: policy as i32,
+                    conduit_completions: true,
+                    ..Default::default()
+                })),
+            })
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn route(router: &mut Router<Self>) {
+        Tools::register(router, |bundle| &bundle.0);
+    }
+}
+
+impl Tool for HashlineTools {
+    async fn effects(
+        &self,
+        request: Packet<b::EffectsRequest, AttachmentData>,
+    ) -> Result<b::EffectsResponse, CallError> {
+        let handle = request.message.handle;
+        let write = matches!(handle, EDIT | WRITE);
+        let workdir = decode_path(request.message.workdir);
+        let footprints = request
+            .message
+            .arguments
+            .iter()
+            .map(|reference| {
+                let input = decode_arguments(&request.attachments, reference)?;
+                let path = input["path"].as_str().or_else(|| match handle {
+                    READ => input["filePath"].as_str(),
+                    EDIT => input["file_path"].as_str(),
+                    _ => None,
+                });
+                let paths: Vec<_> = path
+                    .or((handle == GREP).then_some("."))
+                    .map(|path| {
+                        if path.contains("://") {
+                            path.to_owned()
+                        } else {
+                            display_path(&resolve_file(&workdir, path))
+                        }
+                    })
+                    .into_iter()
+                    .collect();
+                Ok(b::EffectFootprint {
+                    effect_class: if write {
+                        b::EffectClass::WorkspaceWrite
+                    } else {
+                        b::EffectClass::ReadOnly
+                    } as i32,
+                    exclusive: paths.is_empty(),
+                    read_set: if write { Vec::new() } else { paths.clone() },
+                    write_set: if write { paths } else { Vec::new() },
+                })
+            })
+            .collect::<Result<_, CallError>>()?;
+        Ok(b::EffectsResponse { footprints })
+    }
+
+    async fn execute(
+        &self,
+        host: &CallContext<'_>,
+        handle: u64,
+        request: ToolRequest<'_>,
+    ) -> Result<ToolOutput, CallError> {
+        let input = arguments(&request)?;
+        let context = ToolContext::new(host, &request.message)?;
+        let result = match handle {
+            READ => self.read.execute(&context, input).await,
+            WRITE => self.write.execute(&context, input).await,
+            EDIT => self.edit.execute(&context, input).await,
+            GREP => self.grep.execute(&context, input).await,
+            _ => return Err(STATUS_INVALID_ARGUMENT.into()),
+        };
+        output(result.map_err(tool_error)?)
+    }
+}
+
+hya_bundle_sdk::export_native_bundle_v3!(Hashline, id = "hya/hashline", version = "0.2.0");
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use async_trait::async_trait;
-    use hya_runtime_abi::{
-        HostError, UriContent, UriResolveCtx, UriSchemaHandler, adapt_uri_schema_handler,
-    };
-    use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
-    use serde_json::{Value, json};
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("hya-hashline-{label}-{}-{id}", std::process::id()));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct TestUriHandler {
-        scheme: &'static str,
-        writable: bool,
-        stored: Arc<Mutex<String>>,
-    }
-
-    #[async_trait]
-    impl UriSchemaHandler for TestUriHandler {
-        fn scheme(&self) -> &str {
-            self.scheme
-        }
-
-        fn description(&self) -> &str {
-            "test resources"
-        }
-
-        fn writable(&self) -> bool {
-            self.writable
-        }
-
-        async fn read(&self, _ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {
-            let body = self.stored.lock().unwrap().clone();
-            Ok(UriContent {
-                body: format!("{uri} => {body}"),
-                media_type: "text/plain".to_string(),
-                metadata: Some(json!({ "source": "uri-handler" })),
-            })
-        }
-
-        async fn write(
-            &self,
-            _ctx: UriResolveCtx<'_>,
-            uri: &str,
-            content: &str,
-        ) -> Result<Value, HostError> {
-            *self.stored.lock().unwrap() = content.to_string();
-            Ok(json!({ "output": format!("stored {} bytes at {uri}", content.len()) }))
-        }
-    }
-
-    fn make_ctx(workdir: &Path) -> ToolCtx {
-        let (permission, _rx) = PermissionPlane::new(PermissionRules::new(vec![
-            Rule::new(Action::Read, "*", Mode::Allow),
-            Rule::new(Action::Edit, "*", Mode::Allow),
-            Rule::new(Action::Grep, "*", Mode::Allow),
-        ]));
-        ToolCtx::new(workdir.to_path_buf(), permission, CancellationToken::new())
-    }
-
-    fn tool_by_name(tools: &[Arc<dyn Tool>], name: &str) -> Arc<dyn Tool> {
-        tools
-            .iter()
-            .find(|tool| tool.name() == name)
-            .cloned()
-            .unwrap_or_else(|| panic!("missing tool {name}"))
-    }
-
-    #[tokio::test]
-    async fn hashline_read_write_edit_grep_roundtrip() {
-        let dir = TempDir::new("roundtrip");
-        let ctx = make_ctx(&dir.0);
-
-        let tools = hashline_tools();
-        let read = tool_by_name(&tools, "read");
-        let write = tool_by_name(&tools, "write");
-        let edit = tool_by_name(&tools, "edit");
-        let grep = tool_by_name(&tools, "grep");
-
-        // Write a file.
-        let written = write
-            .execute(
-                &ctx,
-                json!({ "path": "demo.txt", "content": "alpha\nbeta\ngamma\n" }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(written["ok"], true);
-
-        // Read produces LINE#HASH anchors.
-        let read_out = read
-            .execute(&ctx, json!({ "path": "demo.txt" }))
-            .await
-            .unwrap();
-        let output = read_out["output"].as_str().unwrap();
-        let line2 = output
-            .lines()
-            .find(|line| line.starts_with("2#") && line.ends_with(":beta"))
-            .expect("line 2 hashline anchor");
-        let anchor2 = line2.split(':').next().unwrap().to_string();
-
-        // Edit using the anchor from read.
-        let edited = edit
-            .execute(
-                &ctx,
-                json!({
-                    "path": "demo.txt",
-                    "edits": [{ "op": "replace", "pos": anchor2, "lines": ["BETA_UPDATED"] }]
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(edited["metadata"]["classification"], "applied");
-        assert_eq!(
-            std::fs::read_to_string(dir.0.join("demo.txt")).unwrap(),
-            "alpha\nBETA_UPDATED\ngamma\n"
-        );
-
-        // Grep returns hashline-anchored matches.
-        let grepped = grep
-            .execute(
-                &ctx,
-                json!({ "pattern": "BETA_UPDATED", "path": "demo.txt" }),
-            )
-            .await
-            .unwrap();
-        let grep_out = grepped["output"].as_str().unwrap();
-        assert!(
-            grep_out.contains("2#") && grep_out.contains("BETA_UPDATED"),
-            "{grep_out}"
-        );
-    }
-
-    #[tokio::test]
-    async fn custom_uri_schemes_delegate_through_handle_router_with_no_hardcoded_channel() {
-        let dir = TempDir::new("uri-router");
-        let ctx = make_ctx(&dir.0);
-        let tools = hashline_tools();
-        let read = tool_by_name(&tools, "read");
-        let write = tool_by_name(&tools, "write");
-
-        // Unregistered `channel://` is NOT hardcoded — it fails as an unknown scheme.
-        let err = read
-            .execute(&ctx, json!({ "path": "channel://DM-12345678" }))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("unknown") || err.to_string().contains("channel"),
-            "unexpected error: {err}"
-        );
-
-        // Register a dynamic `UriSchemaHandler` on HandleRouter and verify read + write delegation.
-        let stored = Arc::new(Mutex::new("initial".to_string()));
-        let rw_handler = adapt_uri_schema_handler(
-            Arc::new(TestUriHandler {
-                scheme: "memo",
-                writable: true,
-                stored: Arc::clone(&stored),
-            }),
-            None,
-        );
-        let ro_handler = adapt_uri_schema_handler(
-            Arc::new(TestUriHandler {
-                scheme: "channel",
-                writable: false,
-                stored: Arc::new(Mutex::new("mail-body".to_string())),
-            }),
-            None,
-        );
-        let ctx = ctx
-            .with_uri_handler(rw_handler)
-            .unwrap()
-            .with_uri_handler(ro_handler)
-            .unwrap();
-
-        let channel_read = read
-            .execute(&ctx, json!({ "path": "channel://main/scout" }))
-            .await
-            .unwrap();
-        assert_eq!(channel_read["output"], "channel://main/scout => mail-body");
-        assert_eq!(channel_read["metadata"]["path"], "channel://main/scout");
-
-        // Read-only custom scheme rejects write.
-        assert!(
-            write
-                .execute(
-                    &ctx,
-                    json!({ "path": "channel://main/scout", "content": "nope" })
-                )
-                .await
-                .is_err()
-        );
-
-        // Writable custom scheme writes and reads back cleanly.
-        let memo_write = write
-            .execute(
-                &ctx,
-                json!({ "path": "memo://note-1", "content": "hello world" }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(memo_write["ok"], true);
-        assert_eq!(memo_write["output"], "stored 11 bytes at memo://note-1");
-
-        let memo_read = read
-            .execute(&ctx, json!({ "path": "memo://note-1" }))
-            .await
-            .unwrap();
-        assert_eq!(memo_read["output"], "memo://note-1 => hello world");
-    }
-
-    struct IndentUpperNormalizer {
-        calls: Arc<Mutex<Vec<PathBuf>>>,
-        warning: Option<String>,
-    }
-
-    #[async_trait]
-    impl hya_tool::PostWriteNormalizer for IndentUpperNormalizer {
-        async fn normalize(&self, _workdir: &Path, path: &Path) -> hya_tool::PostWriteOutcome {
-            self.calls.lock().unwrap().push(path.to_path_buf());
-            if let Some(warning) = &self.warning {
-                return hya_tool::PostWriteOutcome {
-                    modified: false,
-                    warnings: vec![warning.clone()],
-                };
-            }
-            let raw = tokio::fs::read_to_string(path).await.unwrap();
-            let formatted: String = raw
-                .lines()
-                .map(|line| format!("    {}\n", line.trim().to_ascii_uppercase()))
-                .collect();
-            tokio::fs::write(path, formatted).await.unwrap();
-            hya_tool::PostWriteOutcome {
-                modified: true,
-                warnings: Vec::new(),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn post_write_plane_runs_in_lock_updates_anchors_and_skips_local_handles() {
-        let dir = TempDir::new("post-write-in-lock");
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let plane = hya_tool::PostWritePlane::new(vec![Arc::new(IndentUpperNormalizer {
-            calls: Arc::clone(&calls),
-            warning: None,
-        })]);
-        let ctx = make_ctx(&dir.0).with_extension(plane);
-
-        let tools = hashline_tools();
-        let read = tool_by_name(&tools, "read");
-        let write = tool_by_name(&tools, "write");
-        let edit = tool_by_name(&tools, "edit");
-
-        // 1. `write` runs PostWritePlane in-lock, reloads formatted bytes, and reports divergence.
-        let written = write
-            .execute(
-                &ctx,
-                json!({ "path": "demo.txt", "content": "alpha\nbeta\ngamma\n" }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(written["metadata"]["postWriteNormalized"], true);
-        let write_out = written["output"].as_str().unwrap();
-        assert!(
-            write_out.contains("The file on disk differs from the content you sent"),
-            "{write_out}"
-        );
-        assert!(write_out.contains("    BETA"), "{write_out}");
-
-        // 2. First `edit` returns post-format `LINE#HASH` anchors.
-        let read_out = read
-            .execute(&ctx, json!({ "path": "demo.txt" }))
-            .await
-            .unwrap();
-        let line2 = read_out["output"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .find(|l| l.starts_with("2#") && l.contains("    BETA"))
-            .expect("line 2 anchor");
-        let anchor2 = line2.split(':').next().unwrap().to_string();
-
-        let edit1 = edit
-            .execute(
-                &ctx,
-                json!({
-                    "path": "demo.txt",
-                    "edits": [{ "op": "replace", "pos": anchor2, "lines": ["beta_two"] }]
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(edit1["metadata"]["postWriteNormalized"], true);
-        let edit1_out = edit1["output"].as_str().unwrap();
-        let post_fmt_line2 = edit1_out
-            .lines()
-            .find(|l| l.starts_with("2#") && l.contains("    BETA_TWO"))
-            .unwrap_or_else(|| panic!("expected post-format anchor in edit1 output:\n{edit1_out}"));
-        let anchor2_after = post_fmt_line2.split(':').next().unwrap().to_string();
-
-        // 3. Chained second `edit` using the returned `LINE#HASH` succeeds with zero E_STALE_ANCHOR.
-        let edit2 = edit
-            .execute(
-                &ctx,
-                json!({
-                    "path": "demo.txt",
-                    "edits": [{ "op": "replace", "pos": anchor2_after, "lines": ["beta_three"] }]
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(edit2["metadata"]["classification"], "applied");
-        assert_eq!(
-            std::fs::read_to_string(dir.0.join("demo.txt")).unwrap(),
-            "    ALPHA\n    BETA_THREE\n    GAMMA\n"
-        );
-
-        // 4. `local://` scratch handle skips PostWritePlane and sets `metadata.handle`.
-        let calls_before_local = calls.lock().unwrap().len();
-        let local_write = write
-            .execute(
-                &ctx,
-                json!({ "path": "local://scratch.txt", "content": "keep lowercase\n" }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(local_write["metadata"]["handle"], "local://scratch.txt");
-        assert!(local_write["metadata"].get("postWriteNormalized").is_none());
-        assert_eq!(calls.lock().unwrap().len(), calls_before_local);
-        let local_read = read
-            .execute(&ctx, json!({ "path": "local://scratch.txt" }))
-            .await
-            .unwrap();
-        assert!(
-            local_read["output"]
-                .as_str()
-                .unwrap()
-                .contains("keep lowercase"),
-            "{}",
-            local_read["output"]
-        );
-
-        // 5. Normalizer failure warnings surface directly in tool `output` text.
-        let warn_ctx =
-            make_ctx(&dir.0).with_extension(hya_tool::PostWritePlane::new(vec![Arc::new(
-                IndentUpperNormalizer {
-                    calls: Arc::clone(&calls),
-                    warning: Some("Formatter failed: broken syntax".to_string()),
-                },
-            )]));
-        let warned = write
-            .execute(&warn_ctx, json!({ "path": "warn.txt", "content": "hi\n" }))
-            .await
-            .unwrap();
-        assert!(
-            warned["output"]
-                .as_str()
-                .unwrap()
-                .contains("Formatter failed: broken syntax"),
-            "{}",
-            warned["output"]
-        );
-    }
-}
-
-mod literal_span;
-mod media;
+#[path = "../tests/contracts/main.rs"]
+mod contracts;

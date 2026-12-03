@@ -2,12 +2,19 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/loop
-  version: "0.1.0"
+  version: "0.2.0"
   publisher: hya
 namespace: loop
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+    - { interface_id: 7, min_revision: 1 }
+    - { interface_id: 5, min_revision: 1 }
   crate_dir: native
   capabilities:
     - services
@@ -38,7 +45,7 @@ cli:
         long: max-iterations
         value: integer
         help: >-
-          Alias for `--budget` (mirrors `-p` goal mode's flag); `--budget` wins
+          Alias for `--budget` (mirrors goal mode's flag); `--budget` wins
           when both are given.
       - id: while
         long: while

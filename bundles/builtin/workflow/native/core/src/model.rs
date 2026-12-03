@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use hya_proto::{AgentName, MemberId, ModelRef, OperationId, OwnerRunId, SessionId};
+use hya_bundle_sdk::{AgentName, MemberId, ModelRef, OperationId, OwnerRunId, SessionId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -634,7 +634,7 @@ pub struct WorkflowProjection {
     pub availability: Option<WorkflowAvailability>,
     /// Run ids already admitted during this replay; not compared in `PartialEq`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub seen_runs: BTreeSet<WorkflowRunId>,
+    pub seen_runs: std::sync::Arc<BTreeSet<WorkflowRunId>>,
 }
 
 impl PartialEq for WorkflowProjection {

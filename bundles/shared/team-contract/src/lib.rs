@@ -18,6 +18,8 @@ pub const MAIL_MARK_KEY: &str = "mail_mark";
 /// Transient `(hya/agent-channels, session, key)`: `{mark, incoming}`,
 /// written when the session consumed mail in-turn.
 pub const MAIL_CONSUMED_KEY: &str = "mail_consumed";
+/// Live event carrying the post-commit mail acknowledgement to the team supervisor.
+pub const MAIL_CONSUMED_NOTICE_KIND: &str = "mail_consumed_notice";
 /// Transient `(hya/agent-channels, session, key)`: the session's channel
 /// policy snapshot `{unit_leader, unit_member, dm_parent, dm_child}`.
 pub const CHANNEL_POLICY_KEY: &str = "channel_policy";

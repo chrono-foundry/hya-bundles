@@ -1,108 +1,137 @@
-//! Native ABI v2 [`NativeHook`] delivering unread team mail inside tool results
-//! (`HookPoint::ToolExecuteAfter`, ADR-0016 / ADR-0039).
+//! Staged unread-mail delivery and its post-commit watermark notification.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
-use async_trait::async_trait;
-use hya_proto::Event;
-use hya_runtime_abi::{
-    HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolResult,
-};
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::{bundle::commit_observer, host::session_store};
+use hya_bundle_sdk::status::STATUS_INTERNAL;
+use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
+use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Event, Packet, SessionId};
 use serde_json::{Value, json};
 
 use crate::service::AgentChannelsService;
 
-/// Hook id registered by `hya/agent-channels`.
-pub const UNREAD_MAIL_STEER_HOOK_ID: &str = "unread-mail-steer";
+pub(crate) const COMMIT: u64 = 7;
 
-/// In-turn unread-mail steer hook running on `HookPoint::ToolExecuteAfter`.
-///
-/// For any successful tool call whose result the host lets take notices
-/// ([`NativeToolAfterInput::notices`]), checks the session's durable
-/// team inbox past its acknowledged cursor, splices any policy-permitted
-/// `[NEW MAIL]` notice into the tool result, and stages the `mail_consumed`
-/// event with the tool result so both commit in one store transaction. The
-/// host's mail watermark advances only after that commit.
+struct Consumed {
+    session: SessionId,
+    mark: u64,
+    incoming: bool,
+}
+
+/// Acknowledgements pending a host commit receipt.
+#[derive(Default)]
 pub struct UnreadMailSteerHook {
-    service: Arc<AgentChannelsService>,
+    // A failed transaction emits no receipt. Session teardown clears these entries.
+    pending: Mutex<HashMap<u64, Consumed>>,
 }
 
 impl UnreadMailSteerHook {
-    /// Construct an unread-mail steer hook backed by `service`.
-    #[must_use]
-    pub fn new(service: Arc<AgentChannelsService>) -> Self {
-        Self { service }
+    pub(crate) async fn after(
+        &self,
+        host: &CallContext<'_>,
+        session: SessionId,
+        request: &Packet<b::InterceptRequest, AttachmentData>,
+        input: &b::ToolAfterInput,
+    ) -> Result<Packet<b::InterceptResponse, AttachmentData>, CallError> {
+        use w::tool_result::Outcome;
+        let Some(result) = input.result.as_ref().filter(|_| input.notices) else {
+            return Ok(Packet::default());
+        };
+        let Some(Outcome::Output(reference)) = result.outcome else {
+            return Ok(Packet::default());
+        };
+        let Some(prepared) = AgentChannelsService::prepare_unread_steer(host, session).await?
+        else {
+            return Ok(Packet::default());
+        };
+        let Event::Extension {
+            session: root,
+            bundle,
+            kind,
+            payload,
+        } = prepared.ack
+        else {
+            return Err(STATUS_INTERNAL.into());
+        };
+        let staging_token = input.staging_token;
+        let mut stage = Packet::new(h::StageExtensionEventRequest {
+            staging_token,
+            target_session: root.to_string(),
+            bundle,
+            kind,
+            payload: None,
+            receipt_id: Some(COMMIT),
+        });
+        stage.message.payload = Some(attach_json(&mut stage, &payload)?);
+        let mut reply = Packet::default();
+        if let Some(notice) = prepared.notice {
+            let mut output =
+                decode_body::<_, Value>(request, &Some(reference))?.ok_or(STATUS_INTERNAL)?;
+            append_steer_notice(&mut output, &notice);
+            let reference = attach_json(&mut reply, &output)?;
+            reply.message = b::InterceptResponse {
+                outcome: Some(b::intercept_response::Outcome::ToolAfter(w::ToolResult {
+                    outcome: Some(Outcome::Output(reference)),
+                    ..result.clone()
+                })),
+                ..Default::default()
+            };
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                staging_token,
+                Consumed {
+                    session,
+                    mark: prepared.mark,
+                    incoming: prepared.consumed_incoming,
+                },
+            );
+        if let Err(err) = host
+            .host()
+            .call(session_store::STAGE_EXTENSION_EVENT, stage)
+            .await
+        {
+            self.take(staging_token);
+            return Err(err);
+        }
+        Ok(reply)
+    }
+
+    fn take(&self, token: u64) -> Option<Consumed> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token)
+    }
+
+    pub(crate) fn clear(&self, session: SessionId) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, consumed| consumed.session != session);
     }
 }
 
-#[async_trait]
-impl NativeHook for UnreadMailSteerHook {
-    fn id(&self) -> &str {
-        UNREAD_MAIL_STEER_HOOK_ID
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::ToolExecuteAfter]
-    }
-
-    async fn tool_execute_after(
+impl commit_observer::Handler<CallContext<'_>, AttachmentData> for UnreadMailSteerHook {
+    async fn committed(
         &self,
-        input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        let NativeToolResult::Ok {
-            mut output,
-            time_ms,
-        } = input.result
-        else {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: input.result,
-            });
-        };
-        if !input.notices {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
+        host: &CallContext<'_>,
+        request: Packet<b::CommitNotice, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        if let Some(consumed) = self.take(request.message.staging_token) {
+            crate::team_contract::mail_consumed(
+                host,
+                consumed.session,
+                consumed.mark,
+                consumed.incoming,
+            )
+            .await;
         }
-        let Ok(runtime) = self.service.runtime() else {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
-        };
-        if let Some(prepared) =
-            AgentChannelsService::prepare_unread_steer(runtime.as_ref(), input.session).await?
-        {
-            let Event::Extension {
-                session: root,
-                bundle,
-                kind,
-                payload,
-            } = prepared.ack
-            else {
-                return Err(HostError::Internal(
-                    "mail acknowledgement is not an extension event".into(),
-                ));
-            };
-            let notifier = Arc::clone(&runtime);
-            let (session, mark, incoming) =
-                (input.session, prepared.mark, prepared.consumed_incoming);
-            runtime.session_store().stage_extension_event(
-                input.session,
-                root,
-                &bundle,
-                &kind,
-                payload,
-                Some(Box::new(move || {
-                    crate::team_contract::mail_consumed(notifier.as_ref(), session, mark, incoming);
-                })),
-            )?;
-            if let Some(notice) = prepared.notice {
-                append_steer_notice(&mut output, &notice);
-            }
-        }
-        Ok(NativeToolAfterOutcome::Continue {
-            result: NativeToolResult::Ok { output, time_ms },
-        })
+        Ok(Packet::default())
     }
 }
 

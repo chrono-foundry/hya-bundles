@@ -3,8 +3,8 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use crate::WorkspaceError;
 use base64::Engine as _;
-use hya_runtime_abi::HostError;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -21,28 +21,28 @@ fn text<'a>(query: &'a Query, key: &str) -> &'a str {
     query.get(key).map_or("", String::as_str)
 }
 
-fn number<T: Default + FromStr>(query: &Query, key: &str) -> Result<T, HostError> {
+fn number<T: Default + FromStr>(query: &Query, key: &str) -> Result<T, WorkspaceError> {
     let value = text(query, key);
     if value.is_empty() {
         return Ok(T::default());
     }
-    value
-        .parse()
-        .map_err(|_| HostError::InvalidInput(format!("invalid numeric parameter `{key}`: {value}")))
+    value.parse().map_err(|_| {
+        WorkspaceError::InvalidInput(format!("invalid numeric parameter `{key}`: {value}"))
+    })
 }
 
-fn limit(query: &Query, default: u32, cap: u32) -> Result<usize, HostError> {
+fn limit(query: &Query, default: u32, cap: u32) -> Result<usize, WorkspaceError> {
     let n = number::<u32>(query, "limit")?;
     Ok(if n == 0 { default } else { n.min(cap) } as usize)
 }
 
-pub(super) async fn read(root: &Path, query: &Query) -> Result<Value, HostError> {
+pub(super) async fn read(root: &Path, query: &Query) -> Result<Value, WorkspaceError> {
     let path = resolve_under(root, text(query, "path"))?;
     let meta = tokio::fs::metadata(&path)
         .await
-        .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+        .map_err(|error| WorkspaceError::InvalidInput(error.to_string()))?;
     if !meta.is_file() {
-        return Err(HostError::InvalidInput(
+        return Err(WorkspaceError::InvalidInput(
             "path must refer to a regular file".into(),
         ));
     }
@@ -56,7 +56,7 @@ pub(super) async fn read(root: &Path, query: &Query) -> Result<Value, HostError>
     )?;
     let bytes = read_capped(&path, cap)
         .await
-        .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+        .map_err(|error| WorkspaceError::InvalidInput(error.to_string()))?;
     Ok(json!({
         "mime": mime_guess::from_path(&path).first_or_octet_stream().to_string(),
         "text": std::str::from_utf8(&bytes).is_ok(),
@@ -64,20 +64,20 @@ pub(super) async fn read(root: &Path, query: &Query) -> Result<Value, HostError>
     }))
 }
 
-pub(super) async fn list(root: &Path, query: &Query) -> Result<Value, HostError> {
+pub(super) async fn list(root: &Path, query: &Query) -> Result<Value, WorkspaceError> {
     let dir = resolve_under(root, text(query, "path"))?;
     let mut entries = Vec::new();
     let mut read_dir = tokio::fs::read_dir(&dir)
         .await
-        .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+        .map_err(|error| WorkspaceError::InvalidInput(error.to_string()))?;
     while let Some(entry) = read_dir
         .next_entry()
         .await
-        .map_err(|error| HostError::Internal(error.to_string()))?
+        .map_err(|error| WorkspaceError::Internal(error.to_string()))?
     {
         let metadata = tokio::fs::symlink_metadata(entry.path())
             .await
-            .map_err(|error| HostError::Internal(error.to_string()))?;
+            .map_err(|error| WorkspaceError::Internal(error.to_string()))?;
         let file_type = metadata.file_type();
         let kind = if file_type.is_symlink() {
             "DIR_ENTRY_KIND_SYMLINK"
@@ -114,10 +114,10 @@ struct DirectoryEntry {
     time_modified: pbjson_types::Timestamp,
 }
 
-pub(super) async fn find(root: PathBuf, query: &Query) -> Result<Value, HostError> {
+pub(super) async fn find(root: PathBuf, query: &Query) -> Result<Value, WorkspaceError> {
     let limit = limit(query, 500, 2000)?;
     let matcher = GlobMatcher::new(text(query, "pattern"))?;
-    let paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>, HostError> {
+    let paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>, WorkspaceError> {
         let canonical_root = canonical_dir(&root)?;
         let mut paths = Vec::new();
         walk(&canonical_root, &mut |path, _is_file| {
@@ -141,7 +141,7 @@ pub(super) async fn find(root: PathBuf, query: &Query) -> Result<Value, HostErro
         Ok(paths)
     })
     .await
-    .map_err(|error| HostError::Internal(format!("find task failed: {error}")))??;
+    .map_err(|error| WorkspaceError::Internal(format!("find task failed: {error}")))??;
     Ok(json!({ "paths": paths }))
 }
 
@@ -153,14 +153,14 @@ struct TextMatch {
     text: String,
 }
 
-pub(super) async fn search_text(root: PathBuf, query: &Query) -> Result<Value, HostError> {
+pub(super) async fn search_text(root: PathBuf, query: &Query) -> Result<Value, WorkspaceError> {
     let limit = limit(query, 200, 1000)?;
     let glob = text(query, "glob");
     let glob = (!glob.is_empty())
         .then(|| GlobMatcher::new(glob))
         .transpose()?;
     let needle = text(query, "query").to_owned();
-    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<TextMatch>, HostError> {
+    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<TextMatch>, WorkspaceError> {
         let canonical_root = canonical_dir(&root)?;
         let mut matches = Vec::new();
         walk(&canonical_root, &mut |path, is_file| {
@@ -209,7 +209,7 @@ pub(super) async fn search_text(root: PathBuf, query: &Query) -> Result<Value, H
         Ok(matches)
     })
     .await
-    .map_err(|error| HostError::Internal(format!("search task failed: {error}")))??;
+    .map_err(|error| WorkspaceError::Internal(format!("search task failed: {error}")))??;
     Ok(json!({ "matches": matches }))
 }
 
@@ -220,12 +220,12 @@ fn read_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn canonical_dir(root: &Path) -> Result<PathBuf, HostError> {
+fn canonical_dir(root: &Path) -> Result<PathBuf, WorkspaceError> {
     let canonical = root
         .canonicalize()
-        .map_err(|error| HostError::InvalidInput(format!("directory not found: {error}")))?;
+        .map_err(|error| WorkspaceError::InvalidInput(format!("directory not found: {error}")))?;
     if !canonical.is_dir() {
-        return Err(HostError::InvalidInput(format!(
+        return Err(WorkspaceError::InvalidInput(format!(
             "directory scope is not a directory: {}",
             root.display()
         )));
@@ -234,7 +234,7 @@ fn canonical_dir(root: &Path) -> Result<PathBuf, HostError> {
 }
 
 /// Resolve `path` under `root`, rejecting traversal outside it.
-fn resolve_under(root: &Path, path: &str) -> Result<PathBuf, HostError> {
+fn resolve_under(root: &Path, path: &str) -> Result<PathBuf, WorkspaceError> {
     let joined = if path.is_empty() {
         root.to_path_buf()
     } else {
@@ -242,12 +242,12 @@ fn resolve_under(root: &Path, path: &str) -> Result<PathBuf, HostError> {
     };
     let canonical = joined
         .canonicalize()
-        .map_err(|_| HostError::InvalidInput(format!("path not found: {path}")))?;
+        .map_err(|_| WorkspaceError::InvalidInput(format!("path not found: {path}")))?;
     let root = canonical_dir(root)?;
     if canonical.starts_with(&root) {
         Ok(canonical)
     } else {
-        Err(HostError::InvalidInput(
+        Err(WorkspaceError::InvalidInput(
             "path escapes the directory scope".into(),
         ))
     }
@@ -318,7 +318,7 @@ struct GlobMatcher {
 }
 
 impl GlobMatcher {
-    fn new(pattern: &str) -> Result<Self, HostError> {
+    fn new(pattern: &str) -> Result<Self, WorkspaceError> {
         let mut escaped = String::from("^");
         let mut chars = pattern.chars().peekable();
         while let Some(c) = chars.next() {
@@ -349,7 +349,7 @@ impl GlobMatcher {
         }
         escaped.push('$');
         let regex = regex::Regex::new(&escaped)
-            .map_err(|error| HostError::InvalidInput(format!("invalid glob: {error}")))?;
+            .map_err(|error| WorkspaceError::InvalidInput(format!("invalid glob: {error}")))?;
         Ok(Self { regex })
     }
 
@@ -386,7 +386,7 @@ mod tests {
         );
         assert!(matches!(
             read(&root, &query(&[("path", "../outside")])).await,
-            Err(HostError::InvalidInput(message)) if message.contains("escapes the directory scope")
+            Err(WorkspaceError::InvalidInput(message)) if message.contains("escapes the directory scope")
         ));
         let entries = list(&root, &query(&[])).await?;
         assert_eq!(entries["entries"][0]["name"], "binary.png");

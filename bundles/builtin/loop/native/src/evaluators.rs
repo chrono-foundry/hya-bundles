@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{Message, MessageId, ModelRef, Part, PartId, SessionId};
-use hya_runtime_abi::{HostError, HostRuntime, ModelCallRequest};
+use hya_bundle_native_v3::session::{complete_prompt, invoke_hook};
+use hya_bundle_sdk::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -70,16 +70,16 @@ fn neutral_plan() -> PlannerOutput {
 /// not-satisfied verdict with score 0 and [`EvidenceQuality::Missing`] so a
 /// broken verdict counts against no-progress/cap machinery instead of aborting
 /// or falsely satisfying the run.
-pub struct ModelLoopVerifier {
-    runtime: Arc<dyn HostRuntime>,
+pub struct ModelLoopVerifier<'a> {
+    runtime: &'a CallContext<'a>,
     model: Option<ModelRef>,
     system_prompt: String,
 }
 
-impl ModelLoopVerifier {
+impl<'a> ModelLoopVerifier<'a> {
     /// Build a verifier that calls `model` through `runtime.model_caller()`.
     #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>, model: Option<ModelRef>) -> Self {
+    pub fn new(runtime: &'a CallContext<'a>, model: Option<ModelRef>) -> Self {
         Self {
             runtime,
             model,
@@ -112,15 +112,15 @@ struct VerifierReplyJson {
 }
 
 #[async_trait]
-impl LoopVerifier for ModelLoopVerifier {
+impl LoopVerifier for ModelLoopVerifier<'_> {
     async fn grade(
         &self,
         target: &str,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<VerifierVerdict, HostError> {
+    ) -> Result<VerifierVerdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
+            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
         let prompt = format!(
             "## TARGET\n{target}\n\n## TRANSCRIPT\n{transcript}\n\nReply with ONLY a JSON \
@@ -129,36 +129,21 @@ impl LoopVerifier for ModelLoopVerifier {
              \"iteration_summary\": \"...\", \"reason\": \"...\"}}. Judge only from the \
              transcript; if you cannot see evidence the target is met, answer satisfied=false."
         );
-        let request = ModelCallRequest {
-            model: self.model.clone(),
-            system: Some(self.system_prompt.clone()),
-            messages: vec![Message::User {
-                id: MessageId::new(),
-                parts: vec![Part::Text {
-                    id: PartId::new(),
-                    text: prompt,
-                }],
-            }],
-            tools: Vec::new(),
-            temperature: Some(0.0),
-            max_tokens: Some(1024),
-            reasoning_effort: None,
-            json_schema: None,
-            purpose: None,
-        };
         let call = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            response = self.runtime.model_caller().complete(request, cancel.clone()) => response,
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            response = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 1024, UsagePurpose::Unspecified) => response,
         };
         let response = match call {
             Ok(response) => response,
-            Err(HostError::Cancelled) => return Err(HostError::Cancelled),
+            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
+                return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            }
             Err(error) => {
                 return Ok(not_satisfied(format!("verifier provider failed: {error}")));
             }
         };
-        let Some(json) = extract_json_object(&response.text) else {
+        let Some(json) = extract_json_object(&response.0) else {
             return Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string()));
         };
         match serde_json::from_str::<VerifierReplyJson>(json) {
@@ -184,16 +169,16 @@ impl LoopVerifier for ModelLoopVerifier {
 /// Tolerance contract: a malformed reply or failing provider degrades to a
 /// neutral continue directive so the loop keeps making progress and remains
 /// cappable instead of erroring the run.
-pub struct ModelLoopPlanner {
-    runtime: Arc<dyn HostRuntime>,
+pub struct ModelLoopPlanner<'a> {
+    runtime: &'a CallContext<'a>,
     model: Option<ModelRef>,
     system_prompt: String,
 }
 
-impl ModelLoopPlanner {
+impl<'a> ModelLoopPlanner<'a> {
     /// Build a planner that calls `model` through `runtime.model_caller()`.
     #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>, model: Option<ModelRef>) -> Self {
+    pub fn new(runtime: &'a CallContext<'a>, model: Option<ModelRef>) -> Self {
         Self {
             runtime,
             model,
@@ -224,7 +209,7 @@ struct PlannerReplyJson {
 }
 
 #[async_trait]
-impl LoopPlanner for ModelLoopPlanner {
+impl LoopPlanner for ModelLoopPlanner<'_> {
     async fn plan_next(
         &self,
         target: &str,
@@ -232,9 +217,9 @@ impl LoopPlanner for ModelLoopPlanner {
         last: &VerifierVerdict,
         planner_notes: &str,
         cancel: &CancellationToken,
-    ) -> Result<PlannerOutput, HostError> {
+    ) -> Result<PlannerOutput, CallError> {
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
+            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
         let prompt = format!(
             "## TARGET\n{target}\n\n## ITERATION SUMMARIES\n{}\n\n## LAST VERDICT\nscore={} \
@@ -249,37 +234,22 @@ impl LoopPlanner for ModelLoopPlanner {
             last.critical_gaps,
             last.reason,
         );
-        let request = ModelCallRequest {
-            model: self.model.clone(),
-            system: Some(self.system_prompt.clone()),
-            messages: vec![Message::User {
-                id: MessageId::new(),
-                parts: vec![Part::Text {
-                    id: PartId::new(),
-                    text: prompt,
-                }],
-            }],
-            tools: Vec::new(),
-            temperature: Some(0.0),
-            max_tokens: Some(1024),
-            reasoning_effort: None,
-            json_schema: None,
-            purpose: None,
-        };
         let call = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            response = self.runtime.model_caller().complete(request, cancel.clone()) => response,
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            response = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 1024, UsagePurpose::Unspecified) => response,
         };
         let response = match call {
             Ok(response) => response,
-            Err(HostError::Cancelled) => return Err(HostError::Cancelled),
+            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
+                return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            }
             Err(error) => {
                 tracing::warn!(%error, "loop planner provider failed; planning neutrally");
                 return Ok(neutral_plan());
             }
         };
-        let Some(json) = extract_json_object(&response.text) else {
+        let Some(json) = extract_json_object(&response.0) else {
             return Ok(neutral_plan());
         };
         match serde_json::from_str::<PlannerReplyJson>(json) {
@@ -302,19 +272,19 @@ impl LoopPlanner for ModelLoopPlanner {
 
 /// Host-hook loop verifier (`hya/loop:verifier`) with fallback when unregistered or
 /// failing.
-pub struct HookLoopVerifier {
-    runtime: Arc<dyn HostRuntime>,
+pub struct HookLoopVerifier<'a> {
+    runtime: &'a CallContext<'a>,
     session: SessionId,
-    fallback: Arc<dyn LoopVerifier>,
+    fallback: Arc<dyn LoopVerifier + 'a>,
 }
 
-impl HookLoopVerifier {
+impl<'a> HookLoopVerifier<'a> {
     /// Try host `loop.verifier` hooks first, then fall back to `fallback`.
     #[must_use]
     pub fn new(
-        runtime: Arc<dyn HostRuntime>,
+        runtime: &'a CallContext<'a>,
         session: SessionId,
-        fallback: Arc<dyn LoopVerifier>,
+        fallback: Arc<dyn LoopVerifier + 'a>,
     ) -> Self {
         Self {
             runtime,
@@ -325,20 +295,20 @@ impl HookLoopVerifier {
 }
 
 #[async_trait]
-impl LoopVerifier for HookLoopVerifier {
+impl LoopVerifier for HookLoopVerifier<'_> {
     async fn grade(
         &self,
         target: &str,
         transcript: &str,
         cancel: &CancellationToken,
-    ) -> Result<VerifierVerdict, HostError> {
+    ) -> Result<VerifierVerdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
+            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
         let hook_result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            res = self.runtime.extension_registry().invoke_hook(
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            res = invoke_hook(self.runtime,
                 Some(self.session),
                 crate::types::VERIFIER_HOOK,
                 serde_json::json!({ "target": target, "transcript": transcript }),
@@ -347,7 +317,9 @@ impl LoopVerifier for HookLoopVerifier {
         match hook_result.map(|reply| reply.and_then(|value| serde_json::from_value(value).ok())) {
             Ok(Some(wire)) => Ok(VerifierVerdict::from_wire(wire)),
             Ok(None) => self.fallback.grade(target, transcript, cancel).await,
-            Err(HostError::Cancelled) => Err(HostError::Cancelled),
+            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
+                Err(hya_bundle_sdk::status::STATUS_CANCELLED.into())
+            }
             Err(error) => {
                 tracing::warn!(%error, "loop.verifier hook failed; using model fallback");
                 self.fallback.grade(target, transcript, cancel).await
@@ -358,19 +330,19 @@ impl LoopVerifier for HookLoopVerifier {
 
 /// Host-hook loop planner (`hya/loop:planner`) with fallback when unregistered or
 /// failing.
-pub struct HookLoopPlanner {
-    runtime: Arc<dyn HostRuntime>,
+pub struct HookLoopPlanner<'a> {
+    runtime: &'a CallContext<'a>,
     session: SessionId,
-    fallback: Arc<dyn LoopPlanner>,
+    fallback: Arc<dyn LoopPlanner + 'a>,
 }
 
-impl HookLoopPlanner {
+impl<'a> HookLoopPlanner<'a> {
     /// Try host `loop.planner` hooks first, then fall back to `fallback`.
     #[must_use]
     pub fn new(
-        runtime: Arc<dyn HostRuntime>,
+        runtime: &'a CallContext<'a>,
         session: SessionId,
-        fallback: Arc<dyn LoopPlanner>,
+        fallback: Arc<dyn LoopPlanner + 'a>,
     ) -> Self {
         Self {
             runtime,
@@ -381,7 +353,7 @@ impl HookLoopPlanner {
 }
 
 #[async_trait]
-impl LoopPlanner for HookLoopPlanner {
+impl LoopPlanner for HookLoopPlanner<'_> {
     async fn plan_next(
         &self,
         target: &str,
@@ -389,9 +361,9 @@ impl LoopPlanner for HookLoopPlanner {
         last: &VerifierVerdict,
         planner_notes: &str,
         cancel: &CancellationToken,
-    ) -> Result<PlannerOutput, HostError> {
+    ) -> Result<PlannerOutput, CallError> {
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
+            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
         let input = crate::types::PlanHookInput {
             target: target.to_string(),
@@ -401,8 +373,8 @@ impl LoopPlanner for HookLoopPlanner {
         };
         let hook_result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            res = self.runtime.extension_registry().invoke_hook(
+            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            res = invoke_hook(self.runtime,
                 Some(self.session),
                 crate::types::PLANNER_HOOK,
                 serde_json::json!(input),
@@ -423,7 +395,9 @@ impl LoopPlanner for HookLoopPlanner {
                     .plan_next(target, history, last, planner_notes, cancel)
                     .await
             }
-            Err(HostError::Cancelled) => Err(HostError::Cancelled),
+            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
+                Err(hya_bundle_sdk::status::STATUS_CANCELLED.into())
+            }
             Err(error) => {
                 tracing::warn!(%error, "loop.planner hook failed; using model fallback");
                 self.fallback
@@ -435,31 +409,29 @@ impl LoopPlanner for HookLoopPlanner {
 }
 
 /// [`LoopShouldStopHook`] backed by [`HostRuntime::extension_registry`].
-pub struct RuntimeShouldStopHook {
-    runtime: Arc<dyn HostRuntime>,
+pub struct RuntimeShouldStopHook<'a> {
+    runtime: &'a CallContext<'a>,
     session: SessionId,
 }
 
-impl RuntimeShouldStopHook {
+impl<'a> RuntimeShouldStopHook<'a> {
     /// Create a fail-open `hya/loop:should_stop` consult bound to `session`.
     #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>, session: SessionId) -> Self {
+    pub fn new(runtime: &'a CallContext<'a>, session: SessionId) -> Self {
         Self { runtime, session }
     }
 }
 
 #[async_trait]
-impl LoopShouldStopHook for RuntimeShouldStopHook {
+impl LoopShouldStopHook for RuntimeShouldStopHook<'_> {
     async fn should_stop(&self, target: &str, transcript: &str) -> Option<String> {
-        match self
-            .runtime
-            .extension_registry()
-            .invoke_hook(
-                Some(self.session),
-                crate::types::SHOULD_STOP_HOOK,
-                serde_json::json!({ "target": target, "transcript": transcript }),
-            )
-            .await
+        match invoke_hook(
+            self.runtime,
+            Some(self.session),
+            crate::types::SHOULD_STOP_HOOK,
+            serde_json::json!({ "target": target, "transcript": transcript }),
+        )
+        .await
         {
             Ok(reply) => reply
                 .and_then(|value| {

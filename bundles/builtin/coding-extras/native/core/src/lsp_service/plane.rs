@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_tool::path::{absolutize, file_uri, normalize};
+use hya_bundle_native_v3::path::{absolutize, file_uri, normalize};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;

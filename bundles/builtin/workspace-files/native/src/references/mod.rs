@@ -7,139 +7,138 @@ mod entries;
 mod repository;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_runtime_abi::hya_proto::SessionId;
-use hya_runtime_abi::hya_tool::{Action, Decision, Resource, external_directory_grant_matches};
-use hya_runtime_abi::{HookPoint, HostError, HostRuntime, NativeChatParamsInput, NativeHook};
-use serde_json::{Map, Value};
+use hya_bundle_native_v3::bundle_config;
+use hya_bundle_native_v3::external_directory_grant_matches;
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::{
+    bundle::hook,
+    host::{catalog_reader, session_store},
+};
+use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
+use hya_bundle_sdk::{Action, AttachmentData, CallContext, CallError, Packet};
+use serde_json::{Map, Value, json};
 
-use crate::BUNDLE_ID;
+use crate::{BUNDLE_ID, WorkspaceApi, decode_path};
 
-const HOOK_POINTS: &[HookPoint] = &[HookPoint::ChatParams, HookPoint::PermissionAsk];
-
-/// Native hook injecting `<available_references>` into completion system prompts
-/// and approving `ExternalDirectory` access to configured reference directories.
-pub struct WorkspaceReferencesHook {
-    runtime: Arc<dyn HostRuntime>,
+async fn load_references(
+    context: &CallContext<'_>,
+    workdir: &Path,
+) -> Result<Vec<Value>, CallError> {
+    let global = context
+        .host()
+        .call(
+            catalog_reader::GLOBAL_CONFIG,
+            Packet::new(h::GlobalConfigRequest {
+                field_mask: Some(w::FieldMask {
+                    paths: vec!["references".into(), "reference".into()],
+                }),
+            }),
+        )
+        .await?;
+    let global: Option<Value> = decode_body(&global, &global.message.config)?;
+    let bundle = bundle_config(context, BUNDLE_ID).await?;
+    let mut merged = Map::new();
+    for config in global.iter().chain(std::iter::once(&bundle)) {
+        if let Some(entries) = entries::reference_entries(config) {
+            merged.extend(entries.clone());
+        }
+    }
+    Ok(merged
+        .iter()
+        .filter_map(|(name, entry)| {
+            entries::valid_alias(name)
+                .then(|| entries::reference(name, entry, workdir))
+                .flatten()
+        })
+        .collect())
 }
 
-impl WorkspaceReferencesHook {
-    /// Construct the references hook backed by `runtime`.
-    #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>) -> Self {
-        Self { runtime }
-    }
-
-    async fn load_references(&self, workdir: &Path, materialize: bool) -> Vec<Value> {
-        let mut merged = Map::new();
-        if let Ok(global) = self.runtime.catalog_reader().global_config().await
-            && let Some(map) = entries::reference_entries(&global)
-        {
-            for (k, v) in map {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        if let Ok(bundle) = self.runtime.catalog_reader().bundle_config(BUNDLE_ID).await
-            && let Some(map) = entries::reference_entries(&bundle)
-        {
-            for (k, v) in map {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        if merged.is_empty() {
-            return Vec::new();
-        }
-        let references: Vec<Value> = merged
-            .iter()
-            .filter_map(|(name, entry)| {
-                entries::valid_alias(name)
-                    .then(|| entries::reference(name, entry, workdir))
-                    .flatten()
-            })
-            .collect();
-        if materialize {
-            entries::materialize_git(&references);
-        }
-        references
-    }
-
-    async fn session_workdir(&self, session: SessionId) -> Option<PathBuf> {
-        self.runtime
-            .session_store()
-            .session_metadata(session)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|meta| meta.workdir)
-            .map(PathBuf::from)
-    }
+async fn session_workdir(
+    context: &CallContext<'_>,
+    session: String,
+) -> Result<Option<PathBuf>, CallError> {
+    let response = context
+        .host()
+        .call(
+            session_store::SESSION_METADATA,
+            Packet::new(w::SessionRef { session }),
+        )
+        .await?;
+    Ok(response
+        .message
+        .metadata
+        .and_then(|meta| meta.workdir)
+        .map(decode_path))
 }
 
-#[async_trait]
-impl NativeHook for WorkspaceReferencesHook {
-    fn id(&self) -> &str {
-        "workspace-references"
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        HOOK_POINTS
-    }
-
-    async fn chat_params(&self, mut input: NativeChatParamsInput) -> Result<Value, HostError> {
-        let Some(workdir) = self.session_workdir(input.session).await else {
-            return Ok(input.params);
+impl hook::Handler<CallContext<'_>, AttachmentData> for WorkspaceApi {
+    async fn intercept(
+        &self,
+        context: &CallContext<'_>,
+        request: Packet<b::InterceptRequest, AttachmentData>,
+    ) -> Result<Packet<b::InterceptResponse, AttachmentData>, CallError> {
+        use b::{intercept_request::Input, intercept_response::Outcome};
+        let mut reply = Packet::default();
+        let Some(session) = request.message.session.clone() else {
+            return Ok(reply);
         };
-        let references = self.load_references(&workdir, true).await;
-        let Some(block) = render_reference_guidance(references) else {
-            return Ok(input.params);
-        };
-        if let Some(map) = input.params.as_object_mut() {
-            let existing = map
-                .get("system")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !existing.contains("<available_references>") {
-                let updated = if existing.trim().is_empty() {
+        reply.message.outcome = match &request.message.input {
+            Some(Input::ChatParams(input)) => {
+                let Some(workdir) = session_workdir(context, session).await? else {
+                    return Ok(reply);
+                };
+                let references = load_references(context, &workdir).await?;
+                entries::materialize_git(&references);
+                let Some(block) = render_reference_guidance(references) else {
+                    return Ok(reply);
+                };
+                let params: Value = decode_body(&request, &input.params)?.unwrap_or_default();
+                let existing = params["system"].as_str().unwrap_or_default();
+                if existing.contains("<available_references>") {
+                    return Ok(reply);
+                }
+                let system = if existing.trim().is_empty() {
                     block
                 } else {
                     format!("{}\n\n{block}", existing.trim_end())
                 };
-                map.insert("system".to_string(), Value::String(updated));
+                Some(Outcome::ChatParams(attach_json(
+                    &mut reply,
+                    &json!({ "system": system }),
+                )?))
             }
-        }
-        Ok(input.params)
-    }
-
-    async fn permission_ask(
-        &self,
-        session: Option<SessionId>,
-        action: Action,
-        resource: &Resource,
-    ) -> Result<Option<Decision>, HostError> {
-        if action != Action::ExternalDirectory {
-            return Ok(None);
-        }
-        let (Some(session), Resource::Path(target)) = (session, resource) else {
-            return Ok(None);
-        };
-        let Some(workdir) = self.session_workdir(session).await else {
-            return Ok(None);
-        };
-        let references = self.load_references(&workdir, false).await;
-        for reference in references {
-            let Some(path) = reference.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            let dir = PathBuf::from(path);
-            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-            let pattern = canonical.join("*").to_string_lossy().replace('\\', "/");
-            if external_directory_grant_matches(&pattern, target) {
-                return Ok(Some(Decision::AllowOnce));
+            Some(Input::PermissionAsk(input))
+                if input
+                    .action
+                    .as_ref()
+                    .is_some_and(|a| a.name == Action::ExternalDirectory.as_str()) =>
+            {
+                let Some(target) = input.resource.as_ref().and_then(|r| r.path.as_deref()) else {
+                    return Ok(reply);
+                };
+                let target = String::from_utf8_lossy(target);
+                let Some(workdir) = session_workdir(context, session).await? else {
+                    return Ok(reply);
+                };
+                let references = load_references(context, &workdir).await?;
+                let allowed = references
+                    .iter()
+                    .filter_map(|item| item["path"].as_str())
+                    .any(|path| {
+                        let dir = PathBuf::from(path);
+                        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+                        let pattern = canonical.join("*").to_string_lossy().replace('\\', "/");
+                        external_directory_grant_matches(&pattern, &target)
+                    });
+                allowed.then_some(Outcome::PermissionAsk(w::PermissionOutcome {
+                    decision: w::PermissionDecision::AllowOnce as i32,
+                    feedback: None,
+                }))
             }
-        }
-        Ok(None)
+            _ => None,
+        };
+        Ok(reply)
     }
 }
 

@@ -2,12 +2,19 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/agent-channels
-  version: "0.1.0"
+  version: "0.2.0"
   publisher: hya
 namespace: agent-channels
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 7, min_revision: 1 }
+    - { interface_id: 2, min_revision: 1 }
+    - { interface_id: 5, min_revision: 1 }
   crate_dir: native
   capabilities:
     - tools

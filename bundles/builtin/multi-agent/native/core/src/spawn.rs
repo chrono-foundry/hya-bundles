@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
+use crate::runtime_types::HostError;
+use crate::tool_context::obj_schema;
+use crate::tool_context::{Tool, ToolCtx};
 use async_trait::async_trait;
-use hya_proto::{AgentName, ToolSchema};
-use hya_runtime_abi::HostError;
-use hya_tool::tool::obj_schema;
-use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
+use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::{AgentName, ToolSchema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -356,7 +357,7 @@ impl Tool for TaskTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    async fn execute(&self, ctx: &ToolCtx<'_>, input: Value) -> Result<Value, ToolError> {
         for field in ["tasks", "members"] {
             if input.get(field).is_some_and(|value| !value.is_array()) {
                 return Err(ToolError::Input(format!(
@@ -372,9 +373,7 @@ impl Tool for TaskTool {
         let parent_session = parent.to_string();
         let (batch, command, mut members) = parse_members(input)?;
         for member in &members {
-            ctx.permission
-                .assert(Action::Task, Resource::Agent(member.subagent_type.clone()))
-                .await?;
+            ctx.authorize_task(&member.subagent_type).await?;
         }
         let host = self
             .supervisor
@@ -424,10 +423,10 @@ impl Tool for TaskTool {
             // queries: `ctx`'s bound spawnable roster (`binding.spawnable_agents`)
             // already excludes `private: true` agents for wildcard `can_spawn: ["*"]`
             // callers while keeping explicitly granted targets.
-            if let Some(roster) = ctx.extension::<Arc<[hya_tool::AgentDef]>>()
-                && !roster
-                    .iter()
-                    .any(|entry| entry.name == member.subagent_type)
+            if !ctx
+                .roster
+                .iter()
+                .any(|entry| entry.name == member.subagent_type)
             {
                 return Err(ToolError::AgentSpawnNotAllowed {
                     caller: caller.as_str().to_owned(),
@@ -456,7 +455,7 @@ impl Tool for TaskTool {
                 deliver: true,
                 subagent_type: member.subagent_type.clone(),
                 description: member.description.clone(),
-                tool_call: Some(ctx.operation.source_tool_call_id()),
+                tool_call: Some(ctx.call),
                 guidance: ctx.guidance.as_deref().map(str::to_owned),
                 route: None,
                 system: inline
@@ -467,7 +466,7 @@ impl Tool for TaskTool {
         let spawned = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            spawned = self.supervisor.spawn_members(parent, ctx.operation.actor_claim(), specs) => spawned.map_err(spawn_error)?,
+            spawned = self.supervisor.spawn_members(parent, ctx.actor_claim, specs) => spawned.map_err(spawn_error)?,
         };
         let outcomes: Vec<(String, String, String, String, Option<String>)> = spawned
             .into_iter()

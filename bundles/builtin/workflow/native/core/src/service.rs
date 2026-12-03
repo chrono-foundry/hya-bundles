@@ -1,15 +1,20 @@
-//! Managed [`NativeService`] owning durable workflow selection, admission,
-//! execution, cancellation, and restart recovery over [`HostRuntime`].
+//! Workflow admission, execution on the bundle executor, and restart recovery.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use hya_proto::{AgentName, OwnerRunId, SessionId};
-use hya_runtime_abi::{HostError, HostRuntime, NativeService, ResolvedModelRoute, ServiceHealth};
-use hya_tool::ToolOperation;
+use crate::dag::ResolvedModelRoute;
+use crate::rpc::{
+    acquire_busy, append_workflow, owner, read_events, read_state, read_workflow,
+    recoverable_sessions, release_busy,
+};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use hya_bundle_native_v3::session::{ScopeCatalog, resolve_scope_catalog};
+use hya_bundle_sdk::{AgentName, OwnerRunId, SessionId};
+use hya_bundle_sdk::{CallContext, CallError, OperationId, ServiceTask, wire::SessionFence};
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -41,7 +46,9 @@ pub struct WorkflowInvocation {
     /// Optional caller Agent id override.
     pub caller: Option<String>,
     /// Optional Tool operation for idempotent run id & actor claim fencing.
-    pub operation: Option<ToolOperation>,
+    pub operation: Option<OperationId>,
+    /// Live fence attached to a tool invocation, if any.
+    pub actor_claim: Option<SessionFence>,
     /// Whether `run` waits for terminal completion (`Finished`) or returns
     /// immediately after durable admission (`Started`).
     pub delivery: WorkflowDelivery,
@@ -52,6 +59,7 @@ impl Default for WorkflowInvocation {
         Self {
             caller: None,
             operation: None,
+            actor_claim: None,
             delivery: WorkflowDelivery::Finished,
         }
     }
@@ -88,16 +96,27 @@ const MAX_CACHED_CATALOGS: usize = 32;
 
 /// Long-lived workflow control and execution service owned by `hya/workflow`.
 pub struct WorkflowService {
-    runtime: RwLock<Option<Arc<dyn HostRuntime>>>,
-    /// Host runtime supplied at bundle registration so read-only CLI
-    /// inspection (`database: read`) can query `HostCatalogReader` without
-    /// starting this [`NativeService`].
-    fallback_runtime: Option<Arc<dyn HostRuntime>>,
+    worker: Mutex<Option<Worker>>,
     catalog_cache: Mutex<HashMap<[u8; 32], Arc<WorkflowCatalog>>>,
     active_runs: Arc<Mutex<BTreeMap<SessionId, ActiveWorkflowRun>>>,
     session_locks: Mutex<BTreeMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
     tasks: TaskTracker,
     stop: CancellationToken,
+}
+
+struct Worker {
+    tasks: mpsc::UnboundedSender<RunJob>,
+    service: ServiceTask,
+}
+
+struct RunJob {
+    session: SessionId,
+    run: WorkflowRunId,
+    prepared: PreparedWorkflowRun,
+    cancel: CancellationToken,
+    busy: u64,
+    admission: WorkflowAdmissionGuard,
+    completion: oneshot::Sender<Result<WorkflowRunResult, WorkflowControlError>>,
 }
 
 impl Default for WorkflowService {
@@ -110,20 +129,8 @@ impl WorkflowService {
     /// Construct a new stopped [`WorkflowService`].
     #[must_use]
     pub fn new() -> Self {
-        Self::new_inner(None)
-    }
-
-    /// Construct a new stopped [`WorkflowService`] with a registration-time
-    /// [`HostRuntime`] fallback for read-only catalog queries.
-    #[must_use]
-    pub fn with_host_runtime(runtime: Arc<dyn HostRuntime>) -> Self {
-        Self::new_inner(Some(runtime))
-    }
-
-    fn new_inner(fallback_runtime: Option<Arc<dyn HostRuntime>>) -> Self {
         Self {
-            runtime: RwLock::new(None),
-            fallback_runtime,
+            worker: Mutex::new(None),
             catalog_cache: Mutex::new(HashMap::new()),
             active_runs: Arc::new(Mutex::new(BTreeMap::new())),
             session_locks: Mutex::new(BTreeMap::new()),
@@ -132,42 +139,14 @@ impl WorkflowService {
         }
     }
 
-    /// Return `true` if [`NativeService::start`] has attached a [`HostRuntime`].
+    /// Whether the workflow worker is ready to execute runs.
     #[must_use]
     pub fn is_started(&self) -> bool {
-        self.runtime
-            .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|_| true))
-            .unwrap_or(false)
-    }
-
-    fn runtime(&self) -> Result<Arc<dyn HostRuntime>, WorkflowControlError> {
-        if self.stop.is_cancelled() {
-            return Err(WorkflowControlError::RuntimeUnavailable);
-        }
-        self.runtime
-            .read()
-            .map_err(|_| WorkflowControlError::RuntimeUnavailable)?
-            .clone()
-            .ok_or(WorkflowControlError::RuntimeUnavailable)
-    }
-
-    fn read_runtime(&self) -> Result<Arc<dyn HostRuntime>, WorkflowControlError> {
-        if self.stop.is_cancelled() {
-            return Err(WorkflowControlError::RuntimeUnavailable);
-        }
-        if let Some(runtime) = self
-            .runtime
-            .read()
-            .map_err(|_| WorkflowControlError::RuntimeUnavailable)?
-            .clone()
-        {
-            return Ok(runtime);
-        }
-        self.fallback_runtime
-            .clone()
-            .ok_or(WorkflowControlError::RuntimeUnavailable)
+        self.worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|worker| !worker.service.is_finished())
     }
 
     /// Return a cached compiled [`WorkflowCatalog`] keyed by the digest of
@@ -175,7 +154,7 @@ impl WorkflowService {
     pub(crate) fn cached_catalog(
         &self,
         roots: WorkflowCatalogRoots,
-        bundles: &[hya_bundle::Bundle],
+        bundles: &[hya_bundle_sdk::bundle::Bundle],
     ) -> Arc<WorkflowCatalog> {
         let digest = WorkflowCatalog::cache_digest(&roots, bundles);
         if let Some(hit) = self
@@ -217,13 +196,10 @@ impl WorkflowService {
     /// Returns [`WorkflowControlError`] on runtime unavailability or invalid prepared bundle workflow.
     pub async fn list(
         &self,
+        runtime: &CallContext<'_>,
         directory: Option<&Path>,
     ) -> Result<Vec<WorkflowSummary>, WorkflowControlError> {
-        let runtime = self.read_runtime()?;
-        let scope = runtime
-            .catalog_reader()
-            .resolve_scope_catalog(None, directory)
-            .await?;
+        let scope = resolve_scope_catalog(runtime, None, directory).await?;
         let dir = if scope.workdir.as_os_str().is_empty() {
             directory
         } else {
@@ -237,13 +213,10 @@ impl WorkflowService {
     /// The scope `hya workflow list|info` show for the client's `cwd`.
     pub(crate) async fn cli_scope(
         &self,
+        runtime: &CallContext<'_>,
         cwd: &Path,
-    ) -> Result<hya_runtime_abi::ScopeCatalogSnapshot, WorkflowControlError> {
-        Ok(self
-            .read_runtime()?
-            .catalog_reader()
-            .resolve_scope_catalog(None, Some(cwd))
-            .await?)
+    ) -> Result<ScopeCatalog, WorkflowControlError> {
+        Ok(resolve_scope_catalog(runtime, None, Some(cwd)).await?)
     }
 
     /// Execute one typed [`WorkflowCommand`] against `session`.
@@ -253,6 +226,7 @@ impl WorkflowService {
     /// authorization, revision, busy, or runtime failures.
     pub async fn execute(
         self: &Arc<Self>,
+        runtime: &CallContext<'_>,
         session: SessionId,
         invocation: WorkflowInvocation,
         command: WorkflowCommand,
@@ -265,13 +239,13 @@ impl WorkflowService {
         let execution = async {
             match command {
                 WorkflowCommand::List => {
-                    let catalog = self.session_catalog(session).await?;
+                    let catalog = self.session_catalog(runtime, session).await?;
                     Ok(WorkflowCommandResult::List {
                         workflows: catalog.summaries(),
                     })
                 }
                 WorkflowCommand::Info { name } => {
-                    let catalog = self.session_catalog(session).await?;
+                    let catalog = self.session_catalog(runtime, session).await?;
                     Ok(WorkflowCommandResult::Info {
                         workflow: catalog.describe(&name)?,
                     })
@@ -282,15 +256,16 @@ impl WorkflowService {
                 } => Ok(WorkflowCommandResult::Selected {
                     state: self
                         .select_inner(
+                            runtime,
                             session,
                             &name,
                             expected_revision.as_ref(),
-                            invocation.operation,
+                            invocation.actor_claim.as_ref(),
                         )
                         .await?,
                 }),
                 WorkflowCommand::State => Ok(WorkflowCommandResult::State {
-                    state: self.state_inner(session).await?,
+                    state: self.state_inner(runtime, session).await?,
                 }),
                 WorkflowCommand::Run {
                     name,
@@ -300,6 +275,7 @@ impl WorkflowService {
                 } => Ok(WorkflowCommandResult::Run {
                     result: self
                         .run_inner(
+                            runtime,
                             session,
                             invocation,
                             name,
@@ -323,35 +299,12 @@ impl WorkflowService {
         }
     }
 
-    /// [`Self::execute`] in this service's task set, so the command keeps
-    /// running when the caller stops waiting for it.
-    ///
-    /// # Errors
-    /// Returns the command's [`WorkflowControlError`], or
-    /// [`WorkflowControlError::Execution`] when its task panicked.
-    pub async fn execute_detached(
-        self: &Arc<Self>,
-        session: SessionId,
-        invocation: WorkflowInvocation,
-        command: WorkflowCommand,
-    ) -> Result<WorkflowCommandResult, WorkflowControlError> {
-        let service = Arc::clone(self);
-        self.tasks
-            .spawn(async move {
-                service
-                    .execute(session, invocation, command, CancellationToken::new())
-                    .await
-            })
-            .await
-            .map_err(|error| WorkflowControlError::Execution(format!("Workflow task: {error}")))?
-    }
-
     async fn session_catalog(
         &self,
+        runtime: &CallContext<'_>,
         session: SessionId,
     ) -> Result<Arc<WorkflowCatalog>, WorkflowControlError> {
-        let runtime = self.runtime()?;
-        let (scope, _) = self.resolve_session_scope(&runtime, session).await?;
+        let (scope, _) = self.resolve_session_scope(runtime, session).await?;
         let roots =
             WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
         Ok(self.cached_catalog(roots, &scope.bundles))
@@ -359,10 +312,10 @@ impl WorkflowService {
 
     async fn resolve_session_scope(
         &self,
-        runtime: &Arc<dyn HostRuntime>,
+        runtime: &CallContext<'_>,
         session: SessionId,
-    ) -> Result<(hya_runtime_abi::ScopeCatalogSnapshot, AgentName), WorkflowControlError> {
-        let projection = runtime.session_store().read_projection(session).await?;
+    ) -> Result<(ScopeCatalog, AgentName), WorkflowControlError> {
+        let projection = read_workflow(runtime, session).await?;
         if projection.session.id.is_none() || projection.session.workdir.is_none() {
             return Err(WorkflowControlError::SessionNotFound { session });
         }
@@ -377,19 +330,16 @@ impl WorkflowService {
             .as_deref()
             .map(Path::new)
             .ok_or(WorkflowControlError::SessionNotFound { session })?;
-        let scope = runtime
-            .catalog_reader()
-            .resolve_scope_catalog(Some(session), Some(workdir))
-            .await?;
+        let scope = resolve_scope_catalog(runtime, Some(session), Some(workdir)).await?;
         Ok((scope, caller))
     }
 
     async fn state_inner(
         &self,
+        runtime: &CallContext<'_>,
         session: SessionId,
     ) -> Result<WorkflowProjection, WorkflowControlError> {
-        let runtime = self.runtime()?;
-        let projection = runtime.session_store().read_projection(session).await?;
+        let projection = read_workflow(runtime, session).await?;
         if projection.session.id.is_none() || projection.session.workdir.is_none() {
             return Err(WorkflowControlError::SessionNotFound { session });
         }
@@ -404,10 +354,7 @@ impl WorkflowService {
             .as_deref()
             .map(Path::new)
             .ok_or(WorkflowControlError::SessionNotFound { session })?;
-        let scope = runtime
-            .catalog_reader()
-            .resolve_scope_catalog(Some(session), Some(workdir))
-            .await?;
+        let scope = resolve_scope_catalog(runtime, Some(session), Some(workdir)).await?;
         let roots =
             WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
         let catalog = self.cached_catalog(roots, &scope.bundles);
@@ -417,16 +364,16 @@ impl WorkflowService {
 
     async fn select_inner(
         &self,
+        runtime: &CallContext<'_>,
         session: SessionId,
         name: &str,
         expected_revision: Option<&WorkflowRevision>,
-        operation: Option<ToolOperation>,
+        actor_claim: Option<&SessionFence>,
     ) -> Result<WorkflowProjection, WorkflowControlError> {
-        let runtime = self.runtime()?;
         let lock = self.session_lock(session);
         let _guard = lock.lock().await;
 
-        let catalog = self.session_catalog(session).await?;
+        let catalog = self.session_catalog(runtime, session).await?;
         let entry = catalog.resolve(name)?;
         if let Some(run) = self.active_run(session)? {
             return Err(WorkflowControlError::Busy { session, run });
@@ -441,12 +388,7 @@ impl WorkflowService {
         }
 
         // Check durable active run before mutating selection.
-        let current = decode_workflow_projection(
-            runtime
-                .session_store()
-                .read_extension_state(session, WORKFLOW_BUNDLE_ID)
-                .await?,
-        );
+        let current = decode_workflow_projection(read_state(runtime, session).await?);
         if let Some(active) = current
             .run
             .filter(|r| r.status == WorkflowRunStatus::Running)
@@ -457,22 +399,13 @@ impl WorkflowService {
             });
         }
 
-        let actor_claim = operation.and_then(ToolOperation::actor_claim);
         let (target_session, bundle, kind, payload) =
             extension_event_parts(WorkflowEvent::WorkflowSelected {
                 session,
                 workflow: entry.identity().clone(),
             })?;
-        runtime
-            .session_store()
-            .append_extension_event(target_session, &bundle, &kind, payload, actor_claim)
-            .await?;
-        let mut state = decode_workflow_projection(
-            runtime
-                .session_store()
-                .read_extension_state(session, WORKFLOW_BUNDLE_ID)
-                .await?,
-        );
+        append_workflow(runtime, target_session, bundle, kind, payload, actor_claim).await?;
+        let mut state = decode_workflow_projection(read_state(runtime, session).await?);
         decorate_projection(&catalog, &mut state);
         Ok(state)
     }
@@ -480,6 +413,7 @@ impl WorkflowService {
     #[allow(clippy::too_many_arguments)]
     async fn run_inner(
         self: &Arc<Self>,
+        runtime: &CallContext<'_>,
         session: SessionId,
         invocation: WorkflowInvocation,
         workflow: Option<String>,
@@ -488,8 +422,7 @@ impl WorkflowService {
         requested_run: Option<WorkflowRunId>,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunResult, WorkflowControlError> {
-        let runtime = self.runtime()?;
-        let projection = runtime.session_store().read_projection(session).await?;
+        let projection = read_workflow(runtime, session).await?;
         if projection.session.id.is_none() || projection.session.workdir.is_none() {
             return Err(WorkflowControlError::SessionNotFound { session });
         }
@@ -510,10 +443,7 @@ impl WorkflowService {
             .as_deref()
             .map(Path::new)
             .ok_or(WorkflowControlError::SessionNotFound { session })?;
-        let scope = runtime
-            .catalog_reader()
-            .resolve_scope_catalog(Some(session), Some(workdir))
-            .await?;
+        let scope = resolve_scope_catalog(runtime, Some(session), Some(workdir)).await?;
         drop(projection);
 
         let workflow_name = workflow
@@ -563,16 +493,23 @@ impl WorkflowService {
             &scope.runtime_fingerprint,
         );
 
+        let sender = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|worker| worker.tasks.clone())
+            .ok_or(WorkflowControlError::RuntimeUnavailable)?;
         let operation = invocation.operation;
         let run = match (operation, requested_run) {
-            (Some(operation), _) => WorkflowRunId::from_operation(operation.operation_id()),
+            (Some(operation), _) => WorkflowRunId::from_operation(operation),
             (None, Some(run)) => run,
             (None, None) => WorkflowRunId::new(),
         };
 
         let admission_guard = self.claim_run(session, run, cancel.clone())?;
         if let Some(existing) = self
-            .existing_run(&runtime, session, run, &request_hash)
+            .existing_run(runtime, session, run, &request_hash)
             .await?
         {
             if existing.status == WorkflowRunStatus::Running {
@@ -590,31 +527,28 @@ impl WorkflowService {
             });
         }
 
-        let actor_claim = operation.and_then(ToolOperation::actor_claim);
+        let actor_claim = invocation.actor_claim;
         let prepared = prepare_workflow_run(
-            Arc::clone(&runtime),
+            runtime,
             session,
             caller,
             entry.workflow(),
             inputs,
             Some(run),
-            actor_claim,
+            actor_claim.clone(),
         )
         .await
         .map_err(map_workflow_preflight_error)?;
 
         let stages = workflow_stage_plan(entry.workflow(), &prepared);
-        let owner = runtime
-            .session_store()
-            .runtime_owner_id()
-            .unwrap_or_else(OwnerRunId::new);
+        let owner = owner(runtime).await?.unwrap_or_else(OwnerRunId::new);
 
         // Atomic admission check + durable WorkflowRunStarted append under per-session lock.
         {
             let lock = self.session_lock(session);
             let _guard = lock.lock().await;
             if let Some(existing) = self
-                .existing_run(&runtime, session, run, &request_hash)
+                .existing_run(runtime, session, run, &request_hash)
                 .await?
             {
                 if existing.status == WorkflowRunStatus::Running {
@@ -625,12 +559,7 @@ impl WorkflowService {
                     replayed: true,
                 });
             }
-            let current = decode_workflow_projection(
-                runtime
-                    .session_store()
-                    .read_extension_state(session, WORKFLOW_BUNDLE_ID)
-                    .await?,
-            );
+            let current = decode_workflow_projection(read_state(runtime, session).await?);
             if let Some(active) = current
                 .run
                 .filter(|r| r.status == WorkflowRunStatus::Running)
@@ -649,36 +578,40 @@ impl WorkflowService {
                     owner,
                     stages,
                 })?;
-            runtime
-                .session_store()
-                .append_extension_event(target_session, &bundle, &kind, payload, actor_claim)
-                .await?;
+            append_workflow(
+                runtime,
+                target_session,
+                bundle,
+                kind,
+                payload,
+                actor_claim.as_ref(),
+            )
+            .await?;
         }
 
+        let busy = acquire_busy(runtime, session).await?;
+        let (completion, finished) = oneshot::channel();
+        let job = RunJob {
+            session,
+            run,
+            prepared,
+            cancel: cancel.clone(),
+            busy,
+            admission: admission_guard,
+            completion,
+        };
+        if sender.send(job).is_err() {
+            release_busy(runtime, busy).await?;
+            return Err(WorkflowControlError::RuntimeUnavailable);
+        }
         if invocation.delivery == WorkflowDelivery::Started {
-            let service = Arc::clone(self);
-            self.tasks.spawn(async move {
-                let _admission_guard = admission_guard;
-                let execution =
-                    service.finish_prepared_run(&runtime, session, run, prepared, cancel.clone());
-                tokio::pin!(execution);
-                tokio::select! {
-                    biased;
-                    () = service.stop.cancelled() => {
-                        cancel.cancel();
-                        let _ = execution.await;
-                    }
-                    _ = &mut execution => {}
-                }
-            });
-            let current = self
-                .state_inner(session)
-                .await?
+            let state = decode_workflow_projection(read_state(runtime, session).await?);
+            let current = state
                 .run
                 .filter(|current| current.id == run)
                 .ok_or_else(|| {
                     WorkflowControlError::Execution(
-                        "admitted Workflow run missing from Session projection".to_string(),
+                        "admitted Workflow run missing from Session projection".into(),
                     )
                 })?;
             return Ok(WorkflowRunResult {
@@ -686,40 +619,61 @@ impl WorkflowService {
                 replayed: false,
             });
         }
-
-        let result = self
-            .finish_prepared_run(&runtime, session, run, prepared, cancel)
-            .await;
-        drop(admission_guard);
-        result
+        tokio::pin!(finished);
+        tokio::select! {
+            result = &mut finished => result.map_err(|_| WorkflowControlError::RuntimeUnavailable)?,
+            () = runtime.cancellation().cancelled() => {
+                cancel.cancel();
+                finished.await.map_err(|_| WorkflowControlError::RuntimeUnavailable)?
+            }
+        }
     }
 
     async fn finish_prepared_run(
         &self,
-        runtime: &Arc<dyn HostRuntime>,
+        runtime: &CallContext<'_>,
         session: SessionId,
         run: WorkflowRunId,
         prepared: PreparedWorkflowRun,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunResult, WorkflowControlError> {
-        let activity = crate::dag::members::root_activity(runtime, session).await?;
-        let result = self
-            .finish_driven_run(runtime, session, run, prepared, cancel)
-            .await;
-        activity.end().await;
-        result
+        let activity = crate::dag::members::root_activity(runtime, session).await;
+        let (result, release) = match activity {
+            Ok(id) => {
+                let result = self
+                    .finish_driven_run(runtime, session, run, prepared, cancel)
+                    .await;
+                let release =
+                    crate::dag::members::release_root_activity(runtime, session, &id).await;
+                (result, release)
+            }
+            Err(err) => {
+                let (target, bundle, kind, payload) =
+                    extension_event_parts(WorkflowEvent::WorkflowRunFinished {
+                        session,
+                        run,
+                        status: WorkflowRunStatus::Failed,
+                        error: Some(bounded_error(&err.to_string())),
+                    })?;
+                append_workflow(runtime, target, bundle, kind, payload, None).await?;
+                return Err(err.into());
+            }
+        };
+        let run = result?;
+        release?;
+        Ok(run)
     }
 
     /// [`Self::finish_prepared_run`] while the run holds root progress.
     async fn finish_driven_run(
         &self,
-        runtime: &Arc<dyn HostRuntime>,
+        runtime: &CallContext<'_>,
         session: SessionId,
         run: WorkflowRunId,
         prepared: PreparedWorkflowRun,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunResult, WorkflowControlError> {
-        let report = match prepared.execute(cancel.clone()).await {
+        let report = match prepared.execute(runtime, cancel.clone()).await {
             Ok(report) => report,
             Err(error) => {
                 let detail = bounded_error(&error.to_string());
@@ -734,10 +688,7 @@ impl WorkflowService {
                         },
                         error: Some(detail.clone()),
                     })?;
-                runtime
-                    .session_store()
-                    .append_extension_event(target_session, &bundle, &kind, payload, None)
-                    .await?;
+                append_workflow(runtime, target_session, bundle, kind, payload, None).await?;
                 return Err(map_workflow_error_with_detail(error, detail));
             }
         };
@@ -753,12 +704,9 @@ impl WorkflowService {
                 status,
                 error: None,
             })?;
-        runtime
-            .session_store()
-            .append_extension_event(target_session, &bundle, &kind, payload, None)
-            .await?;
+        append_workflow(runtime, target_session, bundle, kind, payload, None).await?;
         let run_projection = self
-            .state_inner(session)
+            .state_inner(runtime, session)
             .await?
             .run
             .filter(|current| current.id == run)
@@ -819,15 +767,12 @@ impl WorkflowService {
 
     async fn existing_run(
         &self,
-        runtime: &Arc<dyn HostRuntime>,
+        runtime: &CallContext<'_>,
         session: SessionId,
         run: WorkflowRunId,
         request_hash: &str,
     ) -> Result<Option<WorkflowRunProjection>, WorkflowControlError> {
-        let events = runtime
-            .session_store()
-            .read_events(session, None, None)
-            .await?;
+        let events = read_events(runtime, session).await?;
         let Some(existing_hash) = events.iter().find_map(
             |envelope| match WorkflowEvent::from_event(&envelope.event) {
                 Some(WorkflowEvent::WorkflowRunStarted {
@@ -846,23 +791,13 @@ impl WorkflowService {
         Ok(historical_run(&events, run))
     }
 
-    async fn recover_nonterminal_workflows(
-        runtime: &Arc<dyn HostRuntime>,
-    ) -> Result<(), HostError> {
-        let Some(current_owner) = runtime.session_store().runtime_owner_id() else {
+    async fn recover_nonterminal_workflows(runtime: &CallContext<'_>) -> Result<(), CallError> {
+        let Some(current_owner) = owner(runtime).await? else {
             return Ok(());
         };
-        let sessions = runtime
-            .session_store()
-            .find_sessions_with_extension(WORKFLOW_BUNDLE_ID, "workflow_run_started")
-            .await?;
+        let sessions = recoverable_sessions(runtime).await?;
         for session in sessions {
-            let state = decode_workflow_projection(
-                runtime
-                    .session_store()
-                    .read_extension_state(session, WORKFLOW_BUNDLE_ID)
-                    .await?,
-            );
+            let state = decode_workflow_projection(read_state(runtime, session).await?);
             let Some(run) = state.run else {
                 continue;
             };
@@ -876,67 +811,96 @@ impl WorkflowService {
                     status: WorkflowRunStatus::Interrupted,
                     error: Some("backend startup recovery".to_string()),
                 })?;
-            runtime
-                .session_store()
-                .append_extension_event(target_session, &bundle, &kind, payload, None)
-                .await?;
+            append_workflow(runtime, target_session, bundle, kind, payload, None).await?;
         }
         Ok(())
     }
 }
 
-#[async_trait]
-impl NativeService for WorkflowService {
-    fn id(&self) -> &str {
-        WORKFLOW_SERVICE_ID
-    }
-
-    async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-        {
-            let mut slot = self.runtime.write().map_err(|_| {
-                HostError::Internal("workflow service runtime lock poisoned".into())
-            })?;
-            *slot = Some(Arc::clone(&runtime));
-        }
-        Self::recover_nonterminal_workflows(&runtime).await?;
+impl WorkflowService {
+    pub(crate) async fn start(
+        self: &Arc<Self>,
+        runtime: &CallContext<'_>,
+    ) -> Result<(), CallError> {
+        Self::recover_nonterminal_workflows(runtime).await?;
+        let (tasks, mut receiver) = mpsc::unbounded_channel();
+        let service = self.clone();
+        let worker = runtime.spawn_service(move |runtime| {
+            Box::pin(async move {
+                let mut running = FuturesUnordered::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = runtime.cancellation().cancelled() => break,
+                        Some(()) = running.next() => {}
+                        task = receiver.recv() => {
+                            let Some(task) = task else { break };
+                            running.push(service.run_job(runtime, task).map(drop));
+                        }
+                    }
+                }
+                receiver.close();
+                while let Some(task) = receiver.recv().await {
+                    running.push(service.run_job(runtime, task).map(drop));
+                }
+                while running.next().await.is_some() {}
+                Ok(())
+            })
+        })?;
+        *self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Worker {
+            tasks,
+            service: worker,
+        });
         Ok(())
     }
 
-    async fn stop(&self) -> Result<(), HostError> {
+    async fn run_job(&self, runtime: &CallContext<'_>, job: RunJob) {
+        let RunJob {
+            session,
+            run,
+            prepared,
+            cancel,
+            busy,
+            admission,
+            completion,
+        } = job;
+        let execution = self.finish_prepared_run(runtime, session, run, prepared, cancel.clone());
+        tokio::pin!(execution);
+        let result = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => {
+                cancel.cancel();
+                execution.await
+            }
+            result = &mut execution => result,
+        };
+        let released = release_busy(runtime, busy).await;
+        drop(admission);
+        let _ = completion.send(result.and_then(|result| {
+            released?;
+            Ok(result)
+        }));
+    }
+
+    pub(crate) async fn stop(&self) -> Result<(), CallError> {
         self.stop.cancel();
-        let active_cancels: Vec<CancellationToken> = self
-            .active_runs
-            .lock()
-            .ok()
-            .map(|active| active.values().map(|entry| entry.cancel.clone()).collect())
-            .unwrap_or_default();
-        for cancel in active_cancels {
-            cancel.cancel();
-        }
         self.tasks.close();
         self.tasks.wait().await;
-        if let Ok(mut slot) = self.runtime.write() {
-            *slot = None;
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(worker) = worker {
+            worker.service.stop().await?;
         }
         Ok(())
     }
 
-    async fn health(&self) -> ServiceHealth {
-        if self.is_started() && !self.stop.is_cancelled() {
-            ServiceHealth::healthy("ready")
-        } else {
-            ServiceHealth::unhealthy("stopped")
-        }
-    }
-
-    fn is_session_busy(&self, session: SessionId) -> bool {
-        self.active_runs
-            .lock()
-            .ok()
-            .is_some_and(|active| active.contains_key(&session))
-    }
-
-    fn cancel_session(&self, session: SessionId) -> bool {
+    pub(crate) fn cancel_session(&self, session: SessionId) -> bool {
         let cancel = self
             .active_runs
             .lock()
@@ -948,11 +912,16 @@ impl NativeService for WorkflowService {
         })
     }
 
-    async fn wait_session_idle(&self, session: SessionId) -> Result<(), HostError> {
+    pub(crate) async fn wait_session_idle(&self, session: SessionId) -> Result<(), CallError> {
         let done = self
             .active_runs
             .lock()
-            .map_err(|_| HostError::Internal("workflow active_runs lock poisoned".into()))?
+            .map_err(|_| {
+                hya_bundle_native_v3::error(
+                    hya_bundle_sdk::status::STATUS_INTERNAL,
+                    "workflow active_runs lock poisoned",
+                )
+            })?
             .get(&session)
             .map(|entry| entry.done.clone());
         if let Some(done) = done {

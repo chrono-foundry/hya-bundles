@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_proto::{ActorEpoch, AgentName, Event, EventSeq, MemberId, Projection, SessionId};
-use hya_runtime_abi::{ExtensionEventContext, ProjectionReducer as _};
+use std::sync::Arc;
+
+use hya_bundle_sdk::reducer::Reducer;
+use hya_bundle_sdk::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId};
+use hya_bundle_sdk::{Envelope, EventSeq};
 use serde_json::{Value, json};
 
 use super::TeamReducer;
@@ -12,38 +15,27 @@ use crate::model::{
 };
 
 fn fold(events: &[Event]) -> TeamState {
-    let mut state = Value::Null;
+    let mut state = Arc::new(TeamState::default());
     for (index, event) in events.iter().enumerate() {
-        let Event::Extension {
-            session,
-            bundle,
-            kind,
-            payload,
-        } = event
-        else {
-            continue;
+        let row = Envelope {
+            seq: EventSeq(index as u64 + 1),
+            ts_millis: 0,
+            event: event.clone(),
         };
-        TeamReducer
-            .apply(
-                &mut state,
-                &ExtensionEventContext {
-                    session: *session,
-                    seq: EventSeq(index as u64 + 1),
-                    ts_millis: 0,
-                    bundle: bundle.clone(),
-                    kind: kind.clone(),
-                    payload: payload.clone(),
-                },
-            )
-            .unwrap();
-        // The in-place fold stores exactly what encoding the typed state writes.
-        let typed: TeamState = serde_json::from_value(state.clone()).unwrap();
+        if let Some(next) = TeamReducer
+            .apply(1, Arc::clone(&state), &[row])
+            .unwrap()
+            .state
+        {
+            state = Arc::new(next);
+        }
+        let view = TeamReducer.read(&state, None).unwrap();
         assert_eq!(
+            serde_json::to_string(&view).unwrap(),
             serde_json::to_string(&state).unwrap(),
-            serde_json::to_string(&typed).unwrap()
         );
     }
-    serde_json::from_value(state).unwrap()
+    Arc::unwrap_or_clone(state)
 }
 
 /// A team log folds to its roster, archive, member rows, cursors, and unread

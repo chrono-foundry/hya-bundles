@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use hya_provider::ProviderKindEntry;
+use hya_provider_openai_core::codec::{
+    Protocol,
+    abi::{ProviderBundle, Providers},
+};
 
 mod oauth;
 mod protocol;
@@ -11,17 +14,33 @@ mod protocol;
 pub use oauth::GrokAuthFlow;
 pub use protocol::GrokBuildProtocol;
 
-/// The provider kinds this bundle registers.
-#[must_use]
-pub fn provider_kinds(version: &str) -> Vec<ProviderKindEntry> {
-    vec![ProviderKindEntry {
-        protocol: Arc::new(GrokBuildProtocol::new(version)),
-        auth_flow: Some(Arc::new(GrokAuthFlow)),
-    }]
+/// The provider kinds exported by this bundle.
+pub struct BundleProviders;
+/// ABI v3 implementation for the exported provider kinds.
+pub type Bundle = ProviderBundle<BundleProviders>;
+
+impl Providers for BundleProviders {
+    type Auth = GrokAuthFlow;
+
+    fn protocols(version: &str) -> Vec<Arc<dyn Protocol>> {
+        vec![Arc::new(GrokBuildProtocol::new(version))]
+    }
 }
 
-hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
-    out.providers.extend(provider_kinds(
-        ctx.host_version().unwrap_or(env!("CARGO_PKG_VERSION")),
-    ));
-});
+hya_bundle_sdk::export_native_bundle_v3!(Bundle, id = "hya/provider-grok", version = "0.2.0");
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "../../../provider-openai/native/core/tests/support/parity.rs"]
+mod parity;
+
+#[cfg(test)]
+#[tokio::test]
+async fn golden_grok_build_abi_v2_parity() {
+    parity::assert_parity::<Bundle>(
+        "grok-build",
+        1,
+        include_str!("../../../provider-openai/native/core/tests/golden/grok-build.json"),
+    )
+    .await;
+}

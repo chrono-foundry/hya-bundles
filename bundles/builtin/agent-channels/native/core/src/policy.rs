@@ -8,7 +8,7 @@ use crate::template::{
     ChannelCapability, ChannelParticipant, ChannelParticipantRole, ChannelTemplate,
     ChannelTemplateKind, bundle_templates, own_templates,
 };
-use hya_bundle::BundleCatalog;
+use hya_bundle_sdk::bundle::Bundle;
 
 /// Stable identity of the trusted first-party `hya/agent-channels` bundle.
 pub const AGENT_CHANNELS_PRESET_ID: &str = "hya/agent-channels";
@@ -48,11 +48,11 @@ impl ChannelPolicy {
     ///
     /// # Errors
     /// A malformed or invalid template among this bundle's own.
-    pub fn from_bundle_catalog(catalog: &BundleCatalog) -> Result<Self, String> {
+    pub fn from_bundles(bundles: &[Bundle]) -> Result<Self, String> {
         let defaults = own_templates()?;
         let mut restrictions = Vec::new();
         let mut closed = BTreeSet::new();
-        for bundle in catalog.bundles() {
+        for bundle in bundles {
             let (templates, refused) = bundle_templates(bundle);
             restrictions.extend(templates);
             for refused in refused {
@@ -226,7 +226,7 @@ pub fn channel_topology(
         .map(|(key, _)| key.clone())
         .collect();
     let mut channel_roles = HashMap::new();
-    for (id, channel) in &team.channels {
+    for (id, channel) in team.channels.iter() {
         if channel.members.contains(handle) {
             let topology = if channel.kind == ChannelKind::Group {
                 (

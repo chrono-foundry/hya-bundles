@@ -1,16 +1,16 @@
 //! Gemini decoding and encoding: canonical events, media, thought
 //! signatures, call clusters, model switches, reasoning, invalid arguments.
 
-use hya_proto::{
-    AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolCallId,
-    ToolName, ToolPartState, ToolSchema,
-};
-use hya_provider::{CompletionRequest, Protocol, ReasoningEffort};
-use hya_provider_google::GoogleProtocol;
-use hya_provider_test_support::{
+use crate::fixtures::{
     assert_canonical_text_tool_usage, assistant_tool_request, decode_frames as decode_with,
     request as req, summarize,
 };
+use hya_bundle_sdk::{
+    AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolCallId,
+    ToolName, ToolPartState, ToolSchema,
+};
+use hya_provider_google::GoogleProtocol;
+use hya_provider_openai_core::codec::{CompletionRequest, Protocol, ReasoningEffort};
 use serde_json::json;
 
 #[test]
@@ -28,7 +28,7 @@ fn google_meets_the_canonical_decoding_contract() {
         &[
             r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":6,"thoughtsTokenCount":4,"cachedContentTokenCount":9}}"#,
         ],
-        hya_proto::TokenUsage {
+        hya_bundle_sdk::TokenUsage {
             input: 8,
             output: 10,
             reasoning: 4,
@@ -73,7 +73,7 @@ fn google_meets_the_canonical_decoding_contract() {
 
 #[test]
 fn google_encoding_media_and_thought_signatures_clusters_and_model_switch() {
-    use hya_proto::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE};
+    use hya_bundle_sdk::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE};
 
     // 1. System, user, tools, and audio/video inlineData media encoding.
     let media_req = CompletionRequest {

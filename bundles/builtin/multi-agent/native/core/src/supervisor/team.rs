@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use hya_proto::{ActorClaim, AgentName, FinishCause, SessionId};
-use hya_runtime_abi::ResolvedModelRoute;
+use crate::runtime_types::ResolvedModelRoute;
+use hya_bundle_sdk::{ActorClaim, AgentName, FinishCause, SessionId};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -39,7 +39,7 @@ impl TeamPhase {
     }
 }
 
-pub(crate) type EpisodeDone = watch::Receiver<Option<Result<(), hya_runtime_abi::HostError>>>;
+pub(crate) type EpisodeDone = watch::Receiver<Option<Result<(), crate::runtime_types::HostError>>>;
 
 /// One member episode (or the lead) inside a team.
 pub(crate) struct Slot {
@@ -59,7 +59,7 @@ pub(crate) struct Slot {
     pub(crate) lease: Option<FencedActorLease>,
     pub(crate) cancel: CancellationToken,
     pub(crate) ending: Option<Ending>,
-    pub(crate) done: watch::Sender<Option<Result<(), hya_runtime_abi::HostError>>>,
+    pub(crate) done: watch::Sender<Option<Result<(), crate::runtime_types::HostError>>>,
     /// Accepted report executing at rest.
     pub(crate) report: Option<PendingReport>,
     pub(crate) user_stopped: bool,
@@ -212,7 +212,9 @@ impl Drop for TeamRegistration {
 }
 
 fn now_ms() -> u64 {
-    u64::try_from(hya_proto::now_millis()).unwrap_or(0).max(1)
+    u64::try_from(hya_bundle_sdk::now_millis())
+        .unwrap_or(0)
+        .max(1)
 }
 
 impl Team {
@@ -294,7 +296,7 @@ impl Team {
         ));
     }
 
-    pub(crate) fn install_episode(self: &Arc<Self>, session: SessionId, mut slot: Slot) {
+    pub(crate) async fn install_episode(self: &Arc<Self>, session: SessionId, mut slot: Slot) {
         let claim = slot.claim();
         slot.cancel = self.cancel.child_token();
         let cancel = slot.cancel.clone();
@@ -325,11 +327,11 @@ impl Team {
         if pending {
             notify.notify_one();
         }
-        self.publish_mark();
+        self.publish_mark().await;
     }
 
     /// Publish the work counter as `(hya/multi-agent, root, "mail_mark")`.
-    pub(crate) fn publish_mark(&self) {
+    pub(crate) async fn publish_mark(&self) {
         let Some(host) = self
             .supervisor()
             .and_then(|supervisor| supervisor.host().ok())
@@ -337,51 +339,18 @@ impl Team {
             return;
         };
         let mark = self.lock().work_seq;
-        if let Err(error) = host.bundle_storage().set_transient_state(
-            crate::model::BUNDLE_ID,
-            self.root,
-            crate::contract::MAIL_MARK_KEY,
-            Some(serde_json::json!(mark)),
-        ) {
+        if let Err(error) = host
+            .bundle_storage()
+            .set_transient_state(
+                crate::model::BUNDLE_ID,
+                self.root,
+                crate::contract::MAIL_MARK_KEY,
+                Some(serde_json::json!(mark)),
+            )
+            .await
+        {
             tracing::debug!(root = %self.root, %error, "mail mark not published");
         }
-    }
-
-    /// Follow `(hya/agent-channels, root, "mail_consumed")`: the lead read
-    /// its mail in-turn as of a published mark.
-    pub(crate) fn follow_consumption(self: &Arc<Self>) {
-        let Some(host) = self
-            .supervisor()
-            .and_then(|supervisor| supervisor.host().ok())
-        else {
-            return;
-        };
-        let Ok(mut consumed) = host.bundle_storage().subscribe_transient_state(
-            crate::model::CHANNELS_BUNDLE_ID,
-            self.root,
-            crate::contract::MAIL_CONSUMED_KEY,
-        ) else {
-            return;
-        };
-        let team = Arc::downgrade(self);
-        let cancel = self.cancel.clone();
-        self.tasks.spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    changed = consumed.changed() => if changed.is_err() { return },
-                }
-                let value = consumed.borrow_and_update().clone();
-                let Some(team) = team.upgrade() else { return };
-                if let Some(value) = value
-                    && value.get("incoming").and_then(serde_json::Value::as_bool) == Some(true)
-                    && let Some(mark) = value.get("mark").and_then(serde_json::Value::as_u64)
-                {
-                    team.on_mail_consumed(team.root, mark);
-                }
-            }
-        });
     }
 
     pub(crate) fn enqueue(&self, event: TeamEvent) {
@@ -410,7 +379,7 @@ impl Team {
             match event {
                 TeamEvent::Mail { seq, from, to } => {
                     self.on_mail(&from, &to).await;
-                    self.publish_mark();
+                    self.publish_mark().await;
                     self.lock().routing_mail.remove(&seq);
                     self.note_activity(self.root).await;
                 }
@@ -433,10 +402,10 @@ impl Team {
         handle: &str,
         status: RosterStatus,
         current_task: Option<String>,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), crate::runtime_types::HostError> {
         let host = self
             .supervisor()
-            .ok_or(hya_runtime_abi::HostError::Cancelled)?
+            .ok_or(crate::runtime_types::HostError::Cancelled)?
             .host()?;
         crate::store::activity(
             host.as_ref(),
@@ -493,7 +462,7 @@ impl Team {
     }
 
     /// The `agent_heartbeat` of `handle` at `heartbeat_ms`.
-    pub(crate) fn heartbeat(&self, handle: &str, heartbeat_ms: u64) -> hya_proto::Event {
+    pub(crate) fn heartbeat(&self, handle: &str, heartbeat_ms: u64) -> hya_bundle_sdk::Event {
         crate::model::Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
             handle: handle.to_owned(),
             heartbeat_ms,

@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hya_proto::{AgentName, Event, FinishCause, ModelRef, Role, SessionId};
-use hya_runtime_abi::{
-    HeadlessRunPhase, NativeHeadlessRunInput, NativeHook as _, NativeSessionCloseInput,
-    NativeSessionRestoreInput, NativeStreamPermitInput, NativeTurnAdmitInput,
-    NativeTurnAdmitOutcome, NativeTurnStopInput, ToolVisibilityInput, ToolVisibilityOutcome,
+use crate::runtime_types::{
+    HeadlessRunPhase, NativeHeadlessRunInput, NativeSessionCloseInput, NativeSessionRestoreInput,
+    NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput, ToolVisibilityInput,
+    ToolVisibilityOutcome,
 };
+use hya_bundle_sdk::{AgentName, Event, FinishCause, ModelRef, Role, SessionId};
 use serde_json::json;
 
 use crate::governor::SubagentLimits;
@@ -21,7 +21,7 @@ async fn started(host: &Arc<FakeHost>) -> Arc<Supervisor> {
     let supervisor = Supervisor::new();
     supervisor
         .start(
-            Arc::clone(host) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            Arc::clone(host) as Arc<dyn crate::runtime_types::HostRuntime>,
             SubagentLimits::default(),
             crate::DEFAULT_HANDOFF_MAX_TOKENS,
         )
@@ -60,7 +60,7 @@ fn user_texts(host: &FakeHost, session: SessionId) -> Vec<String> {
                 .parts
                 .iter()
                 .filter_map(|part| match part {
-                    hya_proto::PartProjection::Text { text, .. } => Some(text.clone()),
+                    hya_bundle_sdk::PartProjection::Text { text, .. } => Some(text.clone()),
                     _ => None,
                 })
                 .collect()
@@ -205,7 +205,7 @@ async fn archive_cancels_the_member_and_records_the_parent_archive() {
         member.session,
         Script {
             text: String::new(),
-            finish: hya_proto::FinishReason::Cancelled,
+            finish: hya_bundle_sdk::FinishReason::Cancelled,
         },
     );
     let receipt = archiving.await.unwrap().unwrap();
@@ -276,7 +276,8 @@ async fn wait_returns_the_report_of_a_member_finishing_during_the_call() {
 /// (`wait_times_out_and_aborts_promptly_on_cancellation`).
 #[tokio::test]
 async fn wait_times_out_on_a_working_member_and_aborts_promptly_on_cancellation() {
-    use hya_tool::{PermissionPlane, PermissionRules, Tool as _, ToolCtx, ToolError};
+    use crate::tool_context::Tool as _;
+    use hya_bundle_sdk::ToolError;
 
     let host = FakeHost::new();
     host.hold_turns.store(true, Ordering::SeqCst);
@@ -315,15 +316,16 @@ async fn wait_times_out_on_a_working_member_and_aborts_promptly_on_cancellation(
     assert!(outcome.finished.is_empty());
 
     let cancel = tokio_util::sync::CancellationToken::new();
-    let mut ctx = ToolCtx::new(
-        std::env::temp_dir(),
-        PermissionPlane::new(PermissionRules::new(Vec::new())).0,
-        cancel.clone(),
-    );
-    ctx.session = Some(root);
     let waiting = {
         let tool = crate::lifecycle::WaitTool::new(Arc::clone(&supervisor));
-        tokio::spawn(async move { tool.execute(&ctx, json!({ "timeout_secs": 30 })).await })
+        let sdk = host.sdk.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let call = sdk.context();
+            let mut ctx = crate::testkit::tool_context(&call, Some(root));
+            ctx.cancel = cancel;
+            tool.execute(&ctx, json!({ "timeout_secs": 30 })).await
+        })
     };
     tokio::task::yield_now().await;
     cancel.cancel();
@@ -347,7 +349,7 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
     let supervisor = Supervisor::new();
     supervisor
         .start(
-            Arc::clone(&host) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            Arc::clone(&host) as Arc<dyn crate::runtime_types::HostRuntime>,
             SubagentLimits::default(),
             1500,
         )
@@ -442,7 +444,7 @@ async fn client_turns_on_members_are_refused_and_stops_follow_the_user() {
         Some(json!([scope::ROOT_HANDLE, member.handle]))
     );
     hooks
-        .message_user_before(hya_runtime_abi::NativeMessageUserBeforeInput {
+        .message_user_before(crate::runtime_types::NativeMessageUserBeforeInput {
             session: root,
             text: "go on".into(),
         })
@@ -498,7 +500,7 @@ async fn closing_refuses_member_deletion_and_tears_down_the_root_team() {
         member.session,
         Script {
             text: String::new(),
-            finish: hya_proto::FinishReason::Cancelled,
+            finish: hya_bundle_sdk::FinishReason::Cancelled,
         },
     );
     closing.await.unwrap().unwrap();
@@ -552,26 +554,36 @@ async fn tool_visibility_hides_report_at_the_root_and_orchestration_at_the_cap()
     );
 }
 
-#[tokio::test]
-async fn stream_permits_come_from_the_class_of_the_depth_and_return_on_drop() {
-    let host = FakeHost::new();
-    let supervisor = started(&host).await;
-    let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
-    let governor = supervisor.governor();
-    let reserved = governor.available_reserved_stream_permits();
-    let general = governor.available_general_stream_permits();
-    let input = |depth| NativeStreamPermitInput {
-        session: SessionId::new(),
-        root: SessionId::new(),
-        depth,
+#[test]
+fn stream_permits_use_no_bundle_hooks() {
+    use hya_bundle_sdk::{
+        BundleAuthor,
+        wire::{
+            bundle::{HookMode, HookPoint},
+            handshake::registration::Descriptor,
+        },
     };
-    let lead = hooks.model_stream_permit(input(0)).await.unwrap().unwrap();
-    let member = hooks.model_stream_permit(input(1)).await.unwrap().unwrap();
-    assert_eq!(governor.available_reserved_stream_permits(), reserved - 1);
-    assert_eq!(governor.available_general_stream_permits(), general - 1);
-    drop((lead, member));
-    assert_eq!(governor.available_reserved_stream_permits(), reserved);
-    assert_eq!(governor.available_general_stream_permits(), general);
+    let description = crate::MultiAgent::new().describe();
+    let hooks = description
+        .registrations
+        .into_iter()
+        .find_map(|row| match row.descriptor {
+            Some(Descriptor::Hook(hook)) => Some(hook),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        hooks
+            .interests
+            .iter()
+            .all(|row| row.point() != HookPoint::ModelStreamPermit)
+    );
+    assert!(
+        hooks
+            .interests
+            .iter()
+            .all(|row| row.point() != HookPoint::EventObserve || row.mode() == HookMode::Observe)
+    );
 }
 
 #[tokio::test]
@@ -597,7 +609,7 @@ async fn restart_recovery_fences_aborts_and_starts_episodes_after_restore() {
     let second = Supervisor::new();
     second
         .start(
-            Arc::clone(&host) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            Arc::clone(&host) as Arc<dyn crate::runtime_types::HostRuntime>,
             SubagentLimits::default(),
             crate::DEFAULT_HANDOFF_MAX_TOKENS,
         )
@@ -644,7 +656,7 @@ async fn restore_text_names_members_the_shutdown_interrupted() {
         host.running.lock().unwrap().contains(&member.session)
     })
     .await;
-    let message = hya_proto::MessageId::new();
+    let message = hya_bundle_sdk::MessageId::new();
     for event in [
         Event::MessageStarted {
             session: member.session,
@@ -657,7 +669,7 @@ async fn restore_text_names_members_the_shutdown_interrupted() {
             session: member.session,
             message,
             role: Role::Assistant,
-            finish: hya_proto::FinishReason::Cancelled,
+            finish: hya_bundle_sdk::FinishReason::Cancelled,
             tokens: None,
             cause: Some(FinishCause::Shutdown),
         },
@@ -690,12 +702,12 @@ async fn headless_runs_hold_the_root_and_list_live_subagents() {
     // run's end leaves the session-wide hold.
     for _ in 0..2 {
         hooks
-            .headless_run(phase(HeadlessRunPhase::Start))
+            .headless_run(phase(HeadlessRunPhase::Start), false)
             .await
             .unwrap();
     }
     hooks
-        .headless_run(phase(HeadlessRunPhase::End))
+        .headless_run(phase(HeadlessRunPhase::End), false)
         .await
         .unwrap();
     assert!(supervisor.root_driver_active(root));
@@ -705,9 +717,12 @@ async fn headless_runs_hold_the_root_and_list_live_subagents() {
         .unwrap()[0]
         .clone();
     let line = hooks
-        .headless_run(phase(HeadlessRunPhase::TurnEnded {
-            finish: hya_proto::FinishReason::Stop,
-        }))
+        .headless_run(
+            phase(HeadlessRunPhase::TurnEnded {
+                finish: hya_bundle_sdk::FinishReason::Stop,
+            }),
+            false,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -717,7 +732,7 @@ async fn headless_runs_hold_the_root_and_list_live_subagents() {
     );
     assert!(line.contains(&member.handle), "{line}");
     hooks
-        .headless_run(phase(HeadlessRunPhase::End))
+        .headless_run(phase(HeadlessRunPhase::End), false)
         .await
         .unwrap();
     assert!(!supervisor.root_driver_active(root));
@@ -811,7 +826,7 @@ async fn a_team_formed_inside_the_leads_turn_waits_for_that_turn() {
 
 #[tokio::test]
 async fn task_gives_its_members_the_calling_turns_guidance() {
-    use hya_tool::{PermissionModel, PermissionPlane, PermissionRules, Tool as _, ToolCtx};
+    use crate::tool_context::Tool as _;
 
     let host = FakeHost::new();
     host.hold_turns.store(true, Ordering::SeqCst);
@@ -829,17 +844,14 @@ async fn task_gives_its_members_the_calling_turns_guidance() {
         .await
         .unwrap()[0]
         .clone();
-    let permission = PermissionPlane::new(PermissionRules::new(Vec::new()))
-        .0
-        .with_invocation_model(PermissionModel::Danger);
-    let mut ctx = ToolCtx::new(
-        std::env::temp_dir(),
-        permission,
-        tokio_util::sync::CancellationToken::new(),
-    );
-    ctx.session = Some(child.session);
-    // The host passes the calling turn's guidance on the tool context.
-    ctx.guidance = Some(Arc::from("stay in src/"));
+    crate::testkit::allow_task(&host.sdk);
+    let call = host.sdk.context();
+    let mut ctx = crate::testkit::tool_context(&call, Some(child.session));
+    ctx.roster.push(crate::tool_context::AgentDef {
+        name: "hya-task".into(),
+        ..Default::default()
+    });
+    ctx.guidance = Some("stay in src/".into());
     crate::spawn::TaskTool::new(Arc::clone(&supervisor))
         .execute(
             &ctx,
@@ -894,7 +906,6 @@ async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
 /// headless lead their rows read that, not a plain shutdown.
 #[tokio::test]
 async fn the_service_stop_ends_members_with_the_drain_cause() {
-    use hya_runtime_abi::NativeService as _;
     let host = FakeHost::new();
     host.hold_turns.store(true, Ordering::SeqCst);
     let root = host.root("build");
@@ -909,7 +920,7 @@ async fn the_service_stop_ends_members_with_the_drain_cause() {
         member.session,
         Script {
             text: "still working".into(),
-            finish: hya_proto::FinishReason::Length,
+            finish: hya_bundle_sdk::FinishReason::Length,
         },
     );
     host.until("the member is idle", || {
@@ -950,8 +961,8 @@ async fn a_wake_through_the_message_hooks_does_not_resume_a_user_stop() {
         host.running.lock().unwrap().contains(&member.session)
     })
     .await;
-    assert!(!supervisor.stop_for_user(root).is_empty());
-    let input = || hya_runtime_abi::NativeMessageUserBeforeInput {
+    assert!(!supervisor.stop_for_user(root).await.is_empty());
+    let input = || crate::runtime_types::NativeMessageUserBeforeInput {
         session: root,
         text: "wake".into(),
     };
@@ -1017,12 +1028,13 @@ async fn a_dropped_spawn_call_still_completes_its_admission() {
 /// failed result drops it instead of keeping it.
 #[tokio::test]
 async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
-    use hya_proto::{MessageId, ToolCallId};
-    use hya_runtime_abi::{NativeToolAfterInput, NativeToolResult};
+    use hya_bundle_sdk::ToolCallId;
     let host = FakeHost::new();
     let root = host.root("build");
     let supervisor = started(&host).await;
     let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
+    let token = host.sdk.begin();
+    let stage = host.sdk.scoped_context(token, 0, 0);
     let ack = || crate::supervisor::WaitAck {
         root,
         handle: scope::ROOT_HANDLE.to_owned(),
@@ -1030,49 +1042,39 @@ async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
         mark: 0,
         incoming: true,
     };
-    let after = |call, result| NativeToolAfterInput {
-        session: root,
-        message: MessageId::new(),
-        call,
-        tool: "team__wait".into(),
-        input: json!({}),
-        result,
-        notices: true,
-    };
-    let ok = || NativeToolResult::Ok {
-        output: json!({"output": "mail"}),
-        time_ms: 1,
-    };
 
     let call = ToolCallId::new();
+    let failed = ToolCallId::new();
     supervisor.stage_wait_ack(root, call, ack());
+    supervisor.stage_wait_ack(root, failed, ack());
     hooks
-        .tool_execute_after(after(ToolCallId::new(), ok()))
+        .stage_wait_ack(&stage, root, ToolCallId::new(), token, true)
         .await
         .unwrap();
     assert!(
-        host.staged.lock().unwrap().is_empty(),
+        host.sdk.finish(token, true).unwrap().is_empty(),
         "another call's result"
     );
-    hooks.tool_execute_after(after(call, ok())).await.unwrap();
-    assert_eq!(
-        host.staged.lock().unwrap().clone(),
-        vec![(root, json!({ "handle": "main", "through": 3 }))]
-    );
 
-    let failed = ToolCallId::new();
-    supervisor.stage_wait_ack(root, failed, ack());
+    let token = host.sdk.begin();
+    let stage = host.sdk.scoped_context(token, 0, 0);
     hooks
-        .tool_execute_after(after(
-            failed,
-            NativeToolResult::Err {
-                message: "replaced".into(),
-            },
-        ))
+        .stage_wait_ack(&stage, root, call, token, true)
+        .await
+        .unwrap();
+    let committed = host.sdk.finish(token, true).unwrap();
+    assert!(matches!(&committed[..], [hya_bundle_sdk::Envelope {
+        event: Event::Extension { session, payload, .. }, ..
+    }] if *session == root && *payload == json!({ "handle": "main", "through": 3 })));
+
+    let token = host.sdk.begin();
+    let stage = host.sdk.scoped_context(token, 0, 0);
+    hooks
+        .stage_wait_ack(&stage, root, failed, token, false)
         .await
         .unwrap();
     assert!(supervisor.take_wait_ack(root, failed).is_none());
-    assert_eq!(host.staged.lock().unwrap().len(), 1);
+    assert!(host.sdk.finish(token, true).unwrap().is_empty());
     supervisor.stop(FinishCause::Shutdown).await;
 }
 

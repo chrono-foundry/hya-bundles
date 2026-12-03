@@ -8,10 +8,11 @@
 //! past the caller's durable cursor, a stall is reported once per stopped
 //! turn, and a user-stopped member is neither a finish nor a stall.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId};
-use hya_runtime_abi::{HostError, HostRuntime};
+use crate::runtime_types::{HostError, HostRuntime};
+use hya_bundle_sdk::{ActorClaim, Event, MessageId, SessionId, ToolCallId};
 
 use super::ending::resolve_member;
 use super::{Supervisor, handle_in, lineage, lock};
@@ -160,7 +161,7 @@ impl Supervisor {
     ) -> Result<(WaitOutcome, Option<WaitAck>), HostError> {
         let started = Instant::now();
         let host = self.host()?;
-        let mut bus = host.event_bus().subscribe()?;
+        let mut bus = host.event_bus().subscribe().await?;
         let (root, _) = lineage(host.as_ref(), caller).await?;
         let team = store::team(host.as_ref(), root).await?;
         let caller_path = handle_in(&team, root, caller)?;
@@ -184,8 +185,7 @@ impl Supervisor {
                 .map_or(0, crate::model::RosterEntry::read_through),
         );
         let mail_only = targets.is_empty() && spec.wake_on_mail && caller != root;
-        let timeout = hya_tool::deadline::current()
-            .map_or(spec.timeout, |deadline| deadline.cap(Some(spec.timeout)).0);
+        let timeout = spec.timeout;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let mark = self.mail_mark(caller);
@@ -459,17 +459,13 @@ impl Supervisor {
     /// tool result commits (see the `tool.execute.after` hook). It replaces
     /// one whose call never reached the after-hooks (a cancelled call).
     pub fn stage_wait_ack(&self, session: SessionId, call: ToolCallId, ack: WaitAck) {
-        lock(&self.wait_acks).insert(session, (call, ack));
+        lock(&self.wait_acks).insert((session, call), ack);
     }
 
     /// The acknowledgement staged for `session`'s call `call`, removed.
     #[must_use]
     pub fn take_wait_ack(&self, session: SessionId, call: ToolCallId) -> Option<WaitAck> {
-        let mut acks = lock(&self.wait_acks);
-        match acks.get(&session) {
-            Some((staged, _)) if *staged == call => acks.remove(&session).map(|(_, ack)| ack),
-            _ => None,
-        }
+        lock(&self.wait_acks).remove(&(session, call))
     }
 }
 
@@ -480,10 +476,11 @@ async fn terminal_row(
     let Some(parent) = store::projection(host, child).await?.session.parent else {
         return Ok(None);
     };
-    Ok(TeamState::of(&*store::projection(host, parent).await?)?
-        .members
-        .into_iter()
-        .rev()
-        .find(|row| row.child == Some(child))
-        .map(|row| (row.status, row.summary)))
+    Ok(
+        Arc::unwrap_or_clone(TeamState::of(&*store::projection(host, parent).await?)?.members)
+            .into_iter()
+            .rev()
+            .find(|row| row.child == Some(child))
+            .map(|row| (row.status, row.summary)),
+    )
 }

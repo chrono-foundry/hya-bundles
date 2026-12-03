@@ -82,7 +82,7 @@ fn is_ecmascript_whitespace(character: char) -> bool {
 
 /// Trim only ECMAScript trailing whitespace without changing leading content.
 #[must_use]
-fn trim_ecmascript_end(text: &str) -> &str {
+pub(super) fn trim_ecmascript_end(text: &str) -> &str {
     let end = text
         .char_indices()
         .rev()
@@ -163,7 +163,7 @@ pub(super) fn compute_hash_from_context(previous: &str, current: &str, next: &st
 
 /// Encode the most-significant nibble of the selected low digest bits first.
 #[must_use]
-fn encode_hash(digest: u32, width: usize) -> String {
+pub(super) fn encode_hash(digest: u32, width: usize) -> String {
     let mut hash = String::with_capacity(width);
     for shift in (0..width).rev() {
         let nibble = ((digest >> (shift * 4)) & 0x0f) as usize;

@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
-use hya_proto::{ActorClaim, Envelope, FinishCause, MessageId, OwnerRunId, SessionId};
-use hya_runtime_abi::{HostError, HostRuntime, TurnStatus};
+use crate::runtime_types::{HostError, HostRuntime, TurnStatus};
+use hya_bundle_sdk::{ActorClaim, Envelope, FinishCause, MessageId, OwnerRunId, SessionId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -113,7 +113,6 @@ pub struct Supervisor {
     limits: RwLock<SubagentLimits>,
     /// Output cap of a model-written terminal handoff.
     handoff_max_tokens: std::sync::atomic::AtomicU32,
-    governor: RwLock<crate::governor::SubagentGovernor>,
     /// Whether `hya/agent-channels` was loaded at start.
     channels: AtomicBool,
     pub(crate) namer: Arc<HandleNamer>,
@@ -136,9 +135,8 @@ pub struct Supervisor {
     foreign_turns: Mutex<HashSet<SessionId>>,
     recovered: Mutex<Vec<recovery::Staged>>,
     wait_stalls: Mutex<HashMap<(SessionId, SessionId), WaitStall>>,
-    /// The acknowledgement of each session's `wait` call in flight; a
-    /// session runs one tool call at a time.
-    wait_acks: Mutex<HashMap<SessionId, (hya_proto::ToolCallId, WaitAck)>>,
+    /// The acknowledgement of each `wait` invocation in flight.
+    wait_acks: Mutex<HashMap<(SessionId, hya_bundle_sdk::ToolCallId), WaitAck>>,
     /// Handles Workflow released, by team root.
     released: Mutex<HashMap<SessionId, Vec<String>>>,
     tasks: TaskTracker,
@@ -157,9 +155,6 @@ impl Supervisor {
             handoff_max_tokens: std::sync::atomic::AtomicU32::new(
                 crate::handoff::DEFAULT_HANDOFF_MAX_TOKENS,
             ),
-            governor: RwLock::new(crate::governor::SubagentGovernor::new(
-                SubagentLimits::default(),
-            )),
             channels: AtomicBool::new(false),
             namer: Arc::new(HandleNamer::default()),
             teams: Mutex::new(HashMap::new()),
@@ -228,15 +223,6 @@ impl Supervisor {
         self.channels.load(Ordering::Acquire)
     }
 
-    /// The stream governor built from the configured limits.
-    #[must_use]
-    pub fn governor(&self) -> crate::governor::SubagentGovernor {
-        self.governor
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     /// Output cap of a model-written terminal handoff.
     pub(crate) fn handoff_max_tokens(&self) -> u32 {
         self.handoff_max_tokens.load(Ordering::Acquire)
@@ -262,10 +248,14 @@ impl Supervisor {
         limits: SubagentLimits,
         handoff_max_tokens: u32,
     ) -> Result<(), HostError> {
-        let owner = host.session_store().runtime_owner_id().ok_or_else(|| {
-            HostError::Unavailable("the host has no runtime owner id for claim fencing".into())
-        })?;
-        let bus = host.event_bus().subscribe()?;
+        let owner = host
+            .session_store()
+            .runtime_owner_id()
+            .await?
+            .ok_or_else(|| {
+                HostError::Unavailable("the host has no runtime owner id for claim fencing".into())
+            })?;
+        let bus = host.event_bus().subscribe().await?;
         self.channels.store(
             mail::channels_loaded(host.as_ref()).await?,
             Ordering::Release,
@@ -276,11 +266,6 @@ impl Supervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
         self.handoff_max_tokens
             .store(handoff_max_tokens, Ordering::Release);
-        *self
-            .governor
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::governor::SubagentGovernor::new(limits);
         *self
             .owner
             .write()
@@ -373,16 +358,34 @@ impl Supervisor {
             match received {
                 Ok(envelope) => supervisor.route(&envelope),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    for team in lock(&supervisor.teams).values() {
-                        team.enqueue(TeamEvent::Recover);
-                    }
+                    supervisor.recover_event_gap();
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     }
 
+    pub(crate) fn recover_event_gap(&self) {
+        for team in lock(&self.teams).values() {
+            team.enqueue(TeamEvent::Recover);
+        }
+    }
+
     fn route(&self, envelope: &Envelope) {
+        if let hya_bundle_sdk::Event::Extension {
+            session,
+            bundle,
+            kind,
+            payload,
+        } = &envelope.event
+            && bundle == crate::model::CHANNELS_BUNDLE_ID
+            && kind == hya_bundle_team_contract::MAIL_CONSUMED_NOTICE_KIND
+            && let Ok(notice) =
+                serde_json::from_value::<crate::contract::MailConsumedNotice>(payload.clone())
+            && notice.incoming
+        {
+            self.on_mail_consumed(*session, notice.mark);
+        }
         if let Some((root, MailFact::Sent(mail))) = MailFact::from_event(&envelope.event) {
             if let Some(team) = lock(&self.teams).get(&root) {
                 team.enqueue(TeamEvent::Mail {
@@ -554,8 +557,9 @@ impl Supervisor {
         ));
         self.tasks.spawn(Arc::clone(&team).run_events(receiver));
         team.install_main();
-        team.follow_consumption();
-        team.publish_mark();
+        let initial = team.clone();
+        self.tasks
+            .spawn(async move { initial.publish_mark().await });
         team
     }
 
@@ -708,25 +712,25 @@ impl Supervisor {
 
     /// The user stopped `session`'s turn (`turn.stop`): stop its slot and
     /// every slot below it; returns the stopped sessions.
-    pub fn stop_for_user(&self, session: SessionId) -> Vec<SessionId> {
+    pub async fn stop_for_user(&self, session: SessionId) -> Vec<SessionId> {
         let stopped = self
             .team_of(session)
             .map(|team| team.stop_for_user(session))
             .unwrap_or_default();
-        self.publish_user_stops(session);
+        self.publish_user_stops(session).await;
         stopped
     }
 
     /// The user acted on `session` again: lift the stop below it.
-    pub fn resume_for_user(&self, session: SessionId) {
+    pub async fn resume_for_user(&self, session: SessionId) {
         if let Some(team) = self.team_of(session) {
             team.resume_for_user(session);
         }
-        self.publish_user_stops(session);
+        self.publish_user_stops(session).await;
     }
 
     /// Publish `(hya/multi-agent, root, "user_stopped")` for `session`'s team.
-    fn publish_user_stops(&self, session: SessionId) {
+    async fn publish_user_stops(&self, session: SessionId) {
         let (Ok(host), Some(team)) = (self.host(), self.team_of(session)) else {
             return;
         };
@@ -738,12 +742,16 @@ impl Supervisor {
             .map(|slot| slot.handle.clone())
             .collect();
         handles.sort();
-        if let Err(error) = host.bundle_storage().set_transient_state(
-            crate::model::BUNDLE_ID,
-            team.root,
-            crate::contract::USER_STOPPED_KEY,
-            Some(serde_json::json!(handles)),
-        ) {
+        if let Err(error) = host
+            .bundle_storage()
+            .set_transient_state(
+                crate::model::BUNDLE_ID,
+                team.root,
+                crate::contract::USER_STOPPED_KEY,
+                Some(serde_json::json!(handles)),
+            )
+            .await
+        {
             tracing::warn!(root = %team.root, %error, "user-stopped handles not published");
         }
     }
@@ -751,7 +759,7 @@ impl Supervisor {
     pub(crate) fn forget_wait_stalls(&self, session: SessionId) {
         lock(&self.wait_stalls)
             .retain(|(caller, member), _| *caller != session && *member != session);
-        lock(&self.wait_acks).remove(&session);
+        lock(&self.wait_acks).retain(|(caller, _), _| *caller != session);
     }
 
     /// Whether this episode's stopped turn was already reported to `caller`.
