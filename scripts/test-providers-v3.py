@@ -29,6 +29,7 @@ PROVIDERS = {
 CHATGPT_SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 CHATGPT_CLIENT = "oaiapp_test"
 CHATGPT_ORIGIN = "https://auth.openai.com"
+CHATGPT_REVOKE_PATH = "/api/accounts/oauth/revoke"
 
 
 def b64url(data):
@@ -244,11 +245,23 @@ def oauth_proxy(root):
                     "id_token": id_token.decode() + ".",
                     "scope": CHATGPT_SCOPE, "expires_in": 3600,
                 }
+            elif path == CHATGPT_REVOKE_PATH:
+                form = parse_qs(body)
+                assert form == {
+                    "token": ["fixture-refresh"],
+                    "token_type_hint": ["refresh_token"],
+                    "client_id": [CHATGPT_CLIENT],
+                }, form
+                if path not in self.server.requests:
+                    status = 503
+                    payload = {"error": "temporarily_unavailable"}
+                else:
+                    payload = None
             else:
                 form = parse_qs(body)
                 assert path == "/oauth2/token" and form["device_code"] == ["grok-code"], form
                 payload = {"access_token": "fixture-key", "refresh_token": "fixture-refresh", "expires_in": 3600}
-            data = json.dumps(payload).encode()
+            data = b"" if payload is None else json.dumps(payload).encode()
             self.server.requests.append(path)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -272,6 +285,7 @@ def oauth_proxy(root):
             thread.join()
 
 
+@contextmanager
 def verify_oauth(hya, env, project, root, endpoint):
     with oauth_proxy(root) as (proxy_env, oauth_requests):
         child_env = {key: value for key, value in env.items()
@@ -313,6 +327,21 @@ def verify_oauth(hya, env, project, root, endpoint):
             print(f"PASS {name}: OAuth credentials issued and saved by the real host", flush=True)
         assert oauth_requests.count("/oauth2/token") == 1, oauth_requests
         assert oauth_requests.count("/api/accounts/oauth/token") == 1, oauth_requests
+        yield
+
+        args = [hya, "--bundles", "full", "auth", "logout"]
+        help_text = subprocess.check_output([*args, "--help"], cwd=project, env=child_env,
+                                            text=True, timeout=10)
+        if "--forget" not in help_text:
+            print("SKIP ChatGPT revocation: this host has local-only logout", flush=True)
+            return
+        result = subprocess.run([*args, "chatgpt"], cwd=project, env=child_env,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert "not confirmed" not in (result.stdout + result.stderr).lower(), result
+        assert oauth_requests.count(CHATGPT_REVOKE_PATH) == 2, oauth_requests
+        print("PASS chatgpt: logout retried issuer revocation after 503 and accepted empty 200",
+              flush=True)
 
 
 def main():
@@ -370,8 +399,7 @@ def main():
             (data / "auth.json").write_text(json.dumps({
                 name: {"type": "api", "token": "fixture-key"} for name in ("anthropic", "google", "openai", "chat")
             }))
-            verify_oauth(hya, env, project, root, endpoint)
-            with host(hya, env, project) as base:
+            with verify_oauth(hya, env, project, root, endpoint), host(hya, env, project) as base:
                 project_id = api(base, "/v2/projects", {"name": "Providers", "roots": [str(project)]})["id"]
                 for name, (_, model) in PROVIDERS.items():
                     created = api(base, "/v2/sessions", {
