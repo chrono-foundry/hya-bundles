@@ -108,12 +108,15 @@ impl<P: Providers> BundleAuthor for ProviderBundle<P> {
             });
         }
         if let Some(oauth) = P::Auth::registration() {
-            description.exports.push(export(
-                "hya.native.v3.provider.OAuth",
-                oauth::ID,
-                OAUTH_HANDLE,
-                &oauth.oauth_type,
-            ));
+            description.exports.push(h::Export {
+                revision: P::Auth::REVISION,
+                ..export(
+                    "hya.native.v3.provider.OAuth",
+                    oauth::ID,
+                    OAUTH_HANDLE,
+                    &oauth.oauth_type,
+                )
+            });
             description.requires.push(h::InterfaceRequirement {
                 interface: "hya.native.v3.provider.OAuthHost".into(),
                 min_revision: P::Auth::HOST_REVISION,
@@ -978,6 +981,9 @@ use std::future::Future;
 
 /// Bundle-supplied control-plane flow. The host owns I/O, credentials and waits.
 pub trait Auth: Send + Sync + Sized + 'static {
+    /// Revision of the bundle's `OAuth` export.
+    const REVISION: u32 = 1;
+
     /// Lowest `OAuthHost` revision the flow needs; must match `bundle.yaml`.
     const HOST_REVISION: u32 = 1;
 
@@ -997,7 +1003,18 @@ pub trait Auth: Send + Sync + Sized + 'static {
         async { Err(STATUS_UNIMPLEMENTED.into()) }
     }
 
-    /// Continue a pending login.
+    /// Begin revoking the credential referenced by the host's refresh token handle.
+    fn revoke(
+        context: &CallContext<'_>,
+        flow: u64,
+        input: p::RevokeRequest,
+    ) -> impl Future<Output = Result<(Option<Self>, p::o_auth_step_response::Outcome), CallError>> + Send
+    {
+        let _ = (context, flow, input);
+        async { Err(STATUS_UNIMPLEMENTED.into()) }
+    }
+
+    /// Continue a pending login or revocation.
     fn advance(
         &mut self,
         context: &CallContext<'_>,
@@ -1040,7 +1057,30 @@ impl<P: Providers> oauth::Handler<CallContext<'_>, AttachmentData> for ProviderB
         let flow = request.message.flow;
         let mut state = lock(&self.flows).remove(&flow).ok_or(STATUS_NOT_FOUND)?;
         let outcome = state.advance(context, request.message).await?;
-        if !matches!(outcome, p::o_auth_step_response::Outcome::Credential(_)) {
+        if !matches!(
+            outcome,
+            p::o_auth_step_response::Outcome::Credential(_)
+                | p::o_auth_step_response::Outcome::Revoked(_)
+        ) {
+            lock(&self.flows).insert(flow, state);
+        }
+        Ok(Packet::new(p::OAuthStepResponse {
+            flow,
+            outcome: Some(outcome),
+        }))
+    }
+
+    async fn revoke(
+        &self,
+        context: &CallContext<'_>,
+        request: WirePacket<p::RevokeRequest>,
+    ) -> Reply<p::OAuthStepResponse> {
+        if request.message.handle != OAUTH_HANDLE || P::Auth::registration().is_none() {
+            return Err(STATUS_NOT_FOUND.into());
+        }
+        let flow = self.next();
+        let (state, outcome) = P::Auth::revoke(context, flow, request.message).await?;
+        if let Some(state) = state {
             lock(&self.flows).insert(flow, state);
         }
         Ok(Packet::new(p::OAuthStepResponse {

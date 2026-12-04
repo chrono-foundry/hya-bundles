@@ -1,7 +1,17 @@
+use std::collections::BTreeMap;
+
 use hya_bundle_sdk::{
-    CallContext, CallError, now_millis,
-    status::{STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED},
-    wire::provider::{self as p, OAuthOperation, o_auth_step_response::Outcome},
+    CallContext, CallError, Packet, conversion,
+    dispatch::provider::oauth_host,
+    now_millis,
+    status::{
+        STATUS_DATA_LOSS, STATUS_DEADLINE_EXCEEDED, STATUS_FAILED_PRECONDITION,
+        STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE,
+    },
+    wire::{
+        Empty,
+        provider::{self as p, OAuthOperation, o_auth_step_response::Outcome},
+    },
 };
 use hya_provider_openai_core::{
     codec::abi::Auth,
@@ -14,20 +24,36 @@ mod pkce;
 const AUTH_ORIGIN: &str = "https://auth.openai.com";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
+// revocation_endpoint in https://auth.openai.com/.well-known/openid-configuration
+const REVOKE_URL: &str = "https://auth.openai.com/api/accounts/oauth/revoke";
 const RESOURCE: &str = "https://api.openai.com/v1";
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 
-/// Pending loopback sign-in with ChatGPT.
-pub struct ChatGptAuthFlow {
+/// Pending ChatGPT sign-in or revocation.
+pub struct ChatGptAuthFlow(Flow);
+
+enum Flow {
+    Login(Login),
+    Revoke(Revoke),
+}
+
+struct Login {
     redirect_uri: Url,
     client_id: Option<String>,
     verifier: String,
     nonce: String,
 }
 
+struct Revoke {
+    client_id: String,
+    token: u64,
+    retries: usize,
+}
+
 impl Auth for ChatGptAuthFlow {
+    const REVISION: u32 = 3;
     const HOST_REVISION: u32 = 2;
 
     fn registration() -> Option<p::OAuthRegistration> {
@@ -36,6 +62,7 @@ impl Auth for ChatGptAuthFlow {
             default_base_url: RESOURCE.into(),
             default_model: "gpt-6.2-sol".into(),
             supports_loopback: true,
+            supports_revoke: true,
             loopback_only: true,
             protocol_handle: 1,
             http_origins: vec![AUTH_ORIGIN.into()],
@@ -85,11 +112,17 @@ impl Auth for ChatGptAuthFlow {
                 let mut authorize =
                     Url::parse(AUTHORIZE_URL).map_err(|_| STATUS_INVALID_ARGUMENT)?;
                 let mut query = authorize.query_pairs_mut();
-                query.append_pair(
-                    "client_id",
-                    input.client_id.as_deref().unwrap_or(DYNAMIC_CLIENT),
-                );
-                if input.client_id.is_none() {
+                let client_id = input.client_id.filter(|id| id != DYNAMIC_CLIENT);
+                query.append_pair("client_id", client_id.as_deref().unwrap_or(DYNAMIC_CLIENT));
+                let mut secret_query = BTreeMap::new();
+                if client_id.is_some() {
+                    if let Some(hint) = input.login_hint {
+                        query.append_pair("login_hint", &hint);
+                    }
+                    if let Some(token) = input.id_token_hint {
+                        secret_query.insert("id_token_hint".into(), token);
+                    }
+                } else {
                     query.append_pair("agent_name_hint", "Hya");
                 }
                 query.extend_pairs([
@@ -106,17 +139,18 @@ impl Auth for ChatGptAuthFlow {
                 drop(query);
 
                 Ok((
-                    Some(Self {
+                    Some(Self(Flow::Login(Login {
                         redirect_uri,
-                        client_id: input.client_id,
+                        client_id,
                         verifier,
                         nonce,
-                    }),
+                    }))),
                     Outcome::Prompt(p::OAuthPrompt {
                         url: authorize.into(),
                         verification_code: None,
                         loopback: true,
                         callback_state: Some(state),
+                        secret_query,
                     }),
                 ))
             }
@@ -149,8 +183,46 @@ impl Auth for ChatGptAuthFlow {
         }
     }
 
+    async fn revoke(
+        context: &CallContext<'_>,
+        flow: u64,
+        input: p::RevokeRequest,
+    ) -> Result<(Option<Self>, Outcome), CallError> {
+        let client_id = input
+            .client_id
+            .filter(|id| !id.is_empty() && id != DYNAMIC_CLIENT)
+            .ok_or_else(|| {
+                call_error(
+                    STATUS_FAILED_PRECONDITION,
+                    "ChatGPT revocation requires an issued client ID",
+                )
+            })?;
+        let mut revoke = Revoke {
+            client_id,
+            token: input.credential_token,
+            retries: 0,
+        };
+        let outcome = revoke.advance(context, flow).await?;
+        let pending =
+            matches!(outcome, Outcome::PollAfterMillis(_)).then_some(Self(Flow::Revoke(revoke)));
+        Ok((pending, outcome))
+    }
+
     async fn advance(
         &mut self,
+        context: &CallContext<'_>,
+        input: p::AdvanceRequest,
+    ) -> Result<Outcome, CallError> {
+        match &mut self.0 {
+            Flow::Login(login) => login.advance(context, input).await,
+            Flow::Revoke(revoke) => revoke.advance(context, input.flow).await,
+        }
+    }
+}
+
+impl Login {
+    async fn advance(
+        &self,
         context: &CallContext<'_>,
         input: p::AdvanceRequest,
     ) -> Result<Outcome, CallError> {
@@ -239,9 +311,6 @@ impl Auth for ChatGptAuthFlow {
         )
         .await
     }
-}
-
-impl ChatGptAuthFlow {
     fn exchange_form(&self, client_id: &str, code: u64) -> Vec<p::FormField> {
         vec![
             text("grant_type", "authorization_code"),
@@ -251,6 +320,69 @@ impl ChatGptAuthFlow {
             text("redirect_uri", self.redirect_uri.as_str()),
             text("resource", RESOURCE),
         ]
+    }
+}
+
+impl Revoke {
+    async fn advance(
+        &mut self,
+        context: &CallContext<'_>,
+        flow: u64,
+    ) -> Result<Outcome, CallError> {
+        let request = Packet::new(p::PostRequest {
+            flow,
+            url: REVOKE_URL.into(),
+            form: vec![
+                secret("token", self.token),
+                text("token_type_hint", "refresh_token"),
+                text("client_id", &self.client_id),
+            ],
+            ..Default::default()
+        });
+        let failure = match context.host().call(oauth_host::POST, request).await {
+            Ok(reply) => match reply.message.status {
+                200 => return Ok(Outcome::Revoked(Empty {})),
+                status @ 500..=599 => call_error(
+                    STATUS_UNAVAILABLE,
+                    &format!("ChatGPT revocation failed: HTTP {status}"),
+                ),
+                status => {
+                    let body = conversion::decode_body(&reply, &reply.message.public_body)?;
+                    // Report only recognized OAuth codes. Descriptions and arbitrary strings can echo secrets.
+                    let code = body
+                        .as_ref()
+                        .and_then(|body| json_str(body, "error"))
+                        .filter(|code| {
+                            matches!(
+                                *code,
+                                "invalid_request"
+                                    | "invalid_client"
+                                    | "invalid_grant"
+                                    | "unauthorized_client"
+                                    | "unsupported_grant_type"
+                                    | "invalid_scope"
+                                    | "unsupported_token_type"
+                                    | "access_denied"
+                                    | "server_error"
+                                    | "temporarily_unavailable"
+                            )
+                        })
+                        .unwrap_or("unknown_error");
+                    return Err(call_error(
+                        STATUS_DATA_LOSS,
+                        &format!("ChatGPT revocation failed: HTTP {status}: {code}"),
+                    ));
+                }
+            },
+            Err(error) if matches!(error.code, STATUS_UNAVAILABLE | STATUS_DEADLINE_EXCEEDED) => {
+                call_error(error.code, "ChatGPT revocation transport failed")
+            }
+            Err(error) => return Err(call_error(error.code, "ChatGPT revocation request failed")),
+        };
+
+        let delay = [1000, 2000, 4000].get(self.retries).ok_or(failure)?;
+        self.retries += 1;
+        Ok(Outcome::PollAfterMillis(*delay))
     }
 }
 

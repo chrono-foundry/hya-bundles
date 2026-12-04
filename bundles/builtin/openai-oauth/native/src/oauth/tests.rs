@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use hya_bundle_sdk::{
-    BundleAuthor, Packet, dispatch::provider::oauth::Handler, test_host::TestHost,
+    AttachmentData, BundleAuthor, Packet,
+    dispatch::provider::oauth::{self, Handler},
+    status::STATUS_NOT_FOUND,
+    test_host::TestHost,
 };
 use serde_json::json;
 
@@ -48,6 +51,13 @@ fn callback(client_id: Option<&str>) -> p::AdvanceRequest {
     }
 }
 
+fn pending_login(flow: Option<ChatGptAuthFlow>) -> Login {
+    let Some(ChatGptAuthFlow(Flow::Login(login))) = flow else {
+        panic!("expected a pending login")
+    };
+    login
+}
+
 #[tokio::test]
 async fn authorization_uses_dynamic_or_saved_client_and_loopback_ip() {
     let host = TestHost::new("hya/openai-oauth");
@@ -66,7 +76,7 @@ async fn authorization_uses_dynamic_or_saved_client_and_loopback_ip() {
         let (pending, outcome) = ChatGptAuthFlow::start(&host.context(), 7, login(saved))
             .await
             .unwrap();
-        let pending = pending.unwrap();
+        let pending = pending_login(pending);
         let Outcome::Prompt(prompt) = outcome else {
             panic!("expected a prompt")
         };
@@ -76,6 +86,8 @@ async fn authorization_uses_dynamic_or_saved_client_and_loopback_ip() {
         assert_eq!(url.path(), "/api/accounts/authorize");
         assert_eq!(fields["client_id"], expected);
         assert_eq!(fields.get("agent_name_hint").map(String::as_str), hint);
+        assert!(!fields.contains_key("login_hint"));
+        assert!(prompt.secret_query.is_empty());
         assert_eq!(fields["ext_agent_host_id"], HOST_ID);
         assert_eq!(
             fields["redirect_uri"],
@@ -97,6 +109,41 @@ async fn authorization_uses_dynamic_or_saved_client_and_loopback_ip() {
         assert_ne!(previous_state, prompt.callback_state);
         previous_state = prompt.callback_state;
         previous_nonce = Some(fields["nonce"].clone());
+    }
+}
+
+#[tokio::test]
+async fn authorization_hints_only_target_saved_clients_and_keep_the_id_token_out_of_the_url() {
+    let host = TestHost::new("hya/openai-oauth");
+    let email = "test+account@example.com";
+    let token = 802_722_529;
+    for client in [None, Some(DYNAMIC_CLIENT), Some(CLIENT)] {
+        let request = p::StartRequest {
+            login_hint: Some(email.into()),
+            id_token_hint: Some(token),
+            ..login(client)
+        };
+        let (_, outcome) = ChatGptAuthFlow::start(&host.context(), 7, request)
+            .await
+            .unwrap();
+        let Outcome::Prompt(prompt) = outcome else {
+            panic!("expected a prompt")
+        };
+        assert!(!prompt.url.contains("id_token_hint"));
+        assert!(!prompt.url.contains(&token.to_string()));
+        let url = Url::parse(&prompt.url).unwrap();
+        let fields: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        if client == Some(CLIENT) {
+            assert_eq!(fields["login_hint"], email);
+            assert!(!fields.contains_key("agent_name_hint"));
+            assert_eq!(
+                prompt.secret_query,
+                [("id_token_hint".into(), token)].into()
+            );
+        } else {
+            assert!(!fields.contains_key("login_hint"));
+            assert!(prompt.secret_query.is_empty());
+        }
     }
 }
 
@@ -148,7 +195,7 @@ async fn exchange_form_reuses_the_exact_authorize_redirect_and_pkce_verifier() {
     let (pending, _) = ChatGptAuthFlow::start(&host.context(), 7, login(None))
         .await
         .unwrap();
-    let pending = pending.unwrap();
+    let pending = pending_login(pending);
     assert_eq!(
         pending.exchange_form(CLIENT, 58),
         [
@@ -182,7 +229,7 @@ async fn callback_saves_credentials_only_with_valid_grant_and_claims() {
         let (pending, _) = ChatGptAuthFlow::start(&host.context(), 7, login(Some(CLIENT)))
             .await
             .unwrap();
-        let mut pending = pending.unwrap();
+        let pending = pending_login(pending);
         let mut body = json!({
             "scope": SCOPE,
             "expires_in": 3600,
@@ -263,4 +310,165 @@ async fn refresh_without_client_id_requests_sign_in_again() {
         .unwrap();
     assert_eq!(error.code, STATUS_FAILED_PRECONDITION);
     assert!(error.message.contains("Sign in with ChatGPT again"));
+}
+
+fn revoke(client_id: Option<&str>) -> Packet<p::RevokeRequest, AttachmentData> {
+    Packet::new(p::RevokeRequest {
+        handle: u64::MAX,
+        credential_token: 44,
+        client_id: client_id.map(str::to_owned),
+    })
+}
+
+fn poll(flow: u64) -> Packet<p::AdvanceRequest, AttachmentData> {
+    Packet::new(p::AdvanceRequest {
+        flow,
+        ..Default::default()
+    })
+}
+
+fn empty_revoke_response(host: &TestHost) {
+    host.script(
+        oauth_host::POST,
+        Ok(Packet::new(p::PostResponse {
+            status: 200,
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+}
+
+#[test]
+fn advertises_oauth_revision_three_and_requires_oauth_host_revision_two() {
+    let description = crate::Bundle::new().describe();
+    let export = description
+        .exports
+        .iter()
+        .find(|item| item.interface_id == oauth::ID)
+        .unwrap();
+    assert_eq!(export.revision, 3);
+    assert_eq!(description.requires.len(), 1);
+    assert_eq!(
+        description.requires[0].interface,
+        "hya.native.v3.provider.OAuthHost"
+    );
+    assert_eq!(description.requires[0].min_revision, 2);
+    assert!(ChatGptAuthFlow::registration().unwrap().supports_revoke);
+}
+
+#[tokio::test]
+async fn revoke_succeeds_on_an_empty_200() {
+    let host = TestHost::new("hya/openai-oauth");
+    let bundle = crate::Bundle::new();
+    empty_revoke_response(&host);
+    let step = bundle
+        .revoke(&host.context(), revoke(Some(CLIENT)))
+        .await
+        .unwrap()
+        .message;
+    assert!(matches!(step.outcome, Some(Outcome::Revoked(_))));
+    let error = bundle
+        .advance(&host.context(), poll(step.flow))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, STATUS_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn revoke_retries_503_then_succeeds_on_the_same_flow() {
+    let host = TestHost::new("hya/openai-oauth");
+    let bundle = crate::Bundle::new();
+    auth_host::post(&host, 503, json!(null), &[]);
+    empty_revoke_response(&host);
+    let step = bundle
+        .revoke(&host.context(), revoke(Some(CLIENT)))
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(step.outcome, Some(Outcome::PollAfterMillis(1000)));
+    let next = bundle
+        .advance(&host.context(), poll(step.flow))
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(next.flow, step.flow);
+    assert!(matches!(next.outcome, Some(Outcome::Revoked(_))));
+    let error = bundle
+        .advance(&host.context(), poll(step.flow))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, STATUS_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn revoke_gives_up_after_four_attempts() {
+    let host = TestHost::new("hya/openai-oauth");
+    let bundle = crate::Bundle::new();
+    for _ in 0..4 {
+        host.script(oauth_host::POST, Err(STATUS_UNAVAILABLE.into()))
+            .unwrap();
+    }
+    let mut step = bundle
+        .revoke(&host.context(), revoke(Some(CLIENT)))
+        .await
+        .unwrap()
+        .message;
+    for delay in [1000, 2000] {
+        assert_eq!(step.outcome, Some(Outcome::PollAfterMillis(delay)));
+        step = bundle
+            .advance(&host.context(), poll(step.flow))
+            .await
+            .unwrap()
+            .message;
+    }
+    assert_eq!(step.outcome, Some(Outcome::PollAfterMillis(4000)));
+    let error = bundle
+        .advance(&host.context(), poll(step.flow))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, STATUS_UNAVAILABLE);
+    let error = bundle
+        .advance(&host.context(), poll(step.flow))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, STATUS_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn revoke_reports_a_400_without_echoing_the_token() {
+    let host = TestHost::new("hya/openai-oauth");
+    let bundle = crate::Bundle::new();
+    for (code, expected) in [
+        ("invalid_request", "invalid_request"),
+        ("fixture-refresh", "unknown_error"),
+    ] {
+        auth_host::post(
+            &host,
+            400,
+            json!({"error": code, "error_description": "invalid token fixture-refresh"}),
+            &[],
+        );
+        let error = bundle
+            .revoke(&host.context(), revoke(Some(CLIENT)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("ChatGPT revocation failed: HTTP 400: {expected}")
+        );
+        assert!(error.detail.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn revoke_requires_an_issued_client_id() {
+    let host = TestHost::new("hya/openai-oauth");
+    let bundle = crate::Bundle::new();
+    for client in [None, Some(""), Some(DYNAMIC_CLIENT)] {
+        let error = bundle
+            .revoke(&host.context(), revoke(client))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, STATUS_FAILED_PRECONDITION);
+    }
 }
