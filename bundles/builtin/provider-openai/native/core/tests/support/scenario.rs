@@ -9,7 +9,6 @@ pub fn model(kind: &str) -> &'static str {
     match kind {
         "anthropic" => "claude-opus-4-6",
         "google" => "gemini-3-pro",
-        "openai-codex" => "gpt-5.3-codex",
         "grok-build" => "grok-4.5",
         _ => "gpt-5.4",
     }
@@ -80,7 +79,7 @@ pub fn transcript(kind: &str) -> Vec<(usize, Vec<Message>)> {
     ]);
     let mut changed = second.clone();
     changed[3] = assistant(kind, "updated reasoning", true);
-    let summary = if matches!(kind, "openai-response" | "openai-codex" | "grok-build") {
+    let summary = if matches!(kind, "openai-response" | "grok-build") {
         "HYA_COMPACTED_CONTEXT\n<<<RESPONSES_COMPACT_ITEMS>>>\n[{\"type\":\"compaction\",\"encrypted_content\":\"compact-proof\"}]"
     } else {
         "compacted summary"

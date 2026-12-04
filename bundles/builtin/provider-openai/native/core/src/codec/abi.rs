@@ -116,7 +116,7 @@ impl<P: Providers> BundleAuthor for ProviderBundle<P> {
             ));
             description.requires.push(h::InterfaceRequirement {
                 interface: "hya.native.v3.provider.OAuthHost".into(),
-                min_revision: 1,
+                min_revision: P::Auth::HOST_REVISION,
                 ..Default::default()
             });
             description.registrations.push(h::Registration {
@@ -525,7 +525,7 @@ impl Encoder {
         let mut reply = Packet::new(p::EncodedRequest {
             url: codec.endpoint_url(
                 input.base_url.trim_end_matches('/'),
-                &bare_model(&fields.model),
+                bare_model(&fields.model),
             ),
             ..Default::default()
         });
@@ -978,6 +978,9 @@ use std::future::Future;
 
 /// Bundle-supplied control-plane flow. The host owns I/O, credentials and waits.
 pub trait Auth: Send + Sync + Sized + 'static {
+    /// Lowest `OAuthHost` revision the flow needs; must match `bundle.yaml`.
+    const HOST_REVISION: u32 = 1;
+
     /// Where the host should route login and refresh requests.
     fn registration() -> Option<p::OAuthRegistration> {
         None

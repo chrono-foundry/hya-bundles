@@ -1,4 +1,4 @@
-//! OAuth helpers shared by the Codex and Grok login flows.
+//! Shared helpers for provider OAuth flows.
 
 const MAX_OAUTH_ERROR_CODE_CHARS: usize = 64;
 const MAX_OAUTH_ERROR_DETAIL_CHARS: usize = 160;
@@ -183,6 +183,7 @@ pub async fn save(
     flow: u64,
     response: Post,
     fallback_refresh: Option<u64>,
+    client_id: Option<String>,
 ) -> Result<Outcome, CallError> {
     let response = response.success()?;
     let access_token = response
@@ -220,6 +221,7 @@ pub async fn save(
                 id_token: response.tokens.get("id_token").copied(),
                 expires_at_millis: Some(expires_at_millis),
                 account_id,
+                client_id,
             }),
         )
         .await?;
@@ -265,6 +267,7 @@ mod tests {
                 tokens: [("access_token".into(), 29)].into(),
             },
             Some(27),
+            None,
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("expires_in"));

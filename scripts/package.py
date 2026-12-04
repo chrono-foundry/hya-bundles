@@ -73,7 +73,7 @@ def main():
                            ("encoding", "required_interfaces", "optional_interfaces")
                            if key in runtime})
         records.append(record)
-    expected = 19 if native else 12
+    expected = 20 if native else 12
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")

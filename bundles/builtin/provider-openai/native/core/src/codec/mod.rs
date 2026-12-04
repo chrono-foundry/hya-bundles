@@ -179,7 +179,7 @@ pub trait Protocol: Send + Sync {
     /// saved OAuth credential do not match this protocol).
     ///
     /// Protocols with provider-specific CLI/session headers (such as Grok
-    /// `x-xai-*` / `x-grok-*` or Codex `chatgpt-account-id`) override this to
+    /// `x-xai-*` / `x-grok-*`) override this to
     /// omit session headers on foreign gateway partitions.
     fn gateway_auth_headers(
         &self,

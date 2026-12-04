@@ -15,6 +15,7 @@ members = [
     "bundles/builtin/multi-agent/native",
     "bundles/builtin/multi-agent/native/core",
     "bundles/builtin/network/native",
+    "bundles/builtin/openai-oauth/native",
     "bundles/builtin/plan/native",
     "bundles/builtin/provider-anthropic/native",
     "bundles/builtin/provider-google/native",

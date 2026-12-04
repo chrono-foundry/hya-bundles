@@ -1,4 +1,4 @@
-//! OpenAI Responses and Codex over the HTTP transport: auth and catalog
+//! OpenAI Responses over the HTTP transport: auth and catalog
 //! headers, model lists, reasoning include, stream decoding, terminal
 //! output, in-stream errors, and `/responses/compact`.
 
@@ -16,41 +16,31 @@ use hya_bundle_sdk::{
     PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage, ToolCallId, ToolName,
     ToolPartState,
 };
-use hya_provider_openai::{OpenAiCodexProtocol, OpenAiResponsesProtocol};
+use hya_provider_openai::OpenAiResponsesProtocol;
 use hya_provider_openai_core::codec::{
     CompletionRequest, Protocol, ProviderError, ReasoningEffort,
 };
 use serde_json::{Value, json};
 
-fn kind(label: &str) -> Arc<dyn Protocol> {
-    match label {
-        "openai-response" => Arc::new(OpenAiResponsesProtocol),
-        "openai-codex" => Arc::new(OpenAiCodexProtocol),
-        other => panic!("no kind {other} here"),
-    }
-}
-
 fn route(
     id: &str,
-    label: &str,
     base_url: &str,
     key: Option<String>,
     models: impl IntoIterator<Item = String>,
 ) -> Result<HttpProvider, ProviderError> {
     HttpProvider::new(
         id,
-        kind(label),
+        Arc::new(OpenAiResponsesProtocol),
         base_url,
         key.and_then(|key| credential(&key, None)),
         models,
     )
 }
 
-async fn response_events(kind: &str, response: &str) -> Vec<Result<Event, ProviderError>> {
+async fn response_events(response: &str) -> Vec<Result<Event, ProviderError>> {
     let (base_url, _rx) = start_sse_server(response.to_string()).await;
     let provider = route(
         "test",
-        kind,
         &base_url,
         Some("test-token".into()),
         ["model".into()],
@@ -65,64 +55,29 @@ async fn response_events(kind: &str, response: &str) -> Vec<Result<Event, Provid
 }
 
 #[tokio::test]
-async fn catalog_requests_send_the_kind_headers() {
-    let cases = [
-        (
-            "openai-response",
-            credential("ResponseToken", None),
-            vec!["authorization: Bearer ResponseToken"],
-        ),
-        (
-            "openai-codex",
-            credential("CodexToken", Some("Account")),
-            vec![
-                "authorization: Bearer CodexToken",
-                "chatgpt-account-id: Account",
-                "openai-beta: responses=experimental",
-                "user-agent: codex_cli_rs",
-            ],
-        ),
-        (
-            "openai-codex",
-            None,
-            vec![
-                "openai-beta: responses=experimental",
-                "user-agent: codex_cli_rs",
-            ],
-        ),
-    ];
+async fn catalog_requests_send_bearer_auth() {
     let response = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-    let (base_url, _, requests) = start_scripted_server(vec![response.into(); cases.len()]).await;
-    for (label, auth, expected) in cases {
-        discover_models(CatalogDiscoveryRequest::new(
-            "test",
-            kind(label),
-            &base_url,
-            auth,
-        ))
-        .await;
-        let requests = requests.lock().unwrap();
-        assert_eq!(
-            catalog_headers(requests.last().unwrap()),
-            expected,
-            "{label}"
-        );
-    }
+    let (base_url, _, requests) = start_scripted_server(vec![response.into()]).await;
+    discover_models(CatalogDiscoveryRequest::new(
+        "test",
+        Arc::new(OpenAiResponsesProtocol),
+        &base_url,
+        credential("ResponseToken", None),
+    ))
+    .await;
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        catalog_headers(requests.last().unwrap()),
+        ["authorization: Bearer ResponseToken"]
+    );
 }
 
 #[test]
-fn model_lists_use_model_resources_and_codex_rows() {
+fn model_lists_use_model_resources() {
     let responses = OpenAiResponsesProtocol
         .models_url("https://gateway.example/v1/responses")
         .unwrap();
     assert_eq!(responses, "https://gateway.example/v1/models");
-    let codex = OpenAiCodexProtocol
-        .models_url("https://chatgpt.com/backend-api/codex")
-        .unwrap();
-    assert_eq!(
-        codex,
-        "https://chatgpt.com/backend-api/codex/models?client_version=0.144.0"
-    );
     assert_eq!(
         hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
             &OpenAiResponsesProtocol,
@@ -131,36 +86,10 @@ fn model_lists_use_model_resources_and_codex_rows() {
         .unwrap_err(),
         hya_provider_openai_core::codec::CatalogFailure::Schema
     );
-
-    let payload = json!({
-        "models": [
-            {
-                "slug": " gpt-5.6-sol ",
-                "default_reasoning_level": "low",
-                "supported_reasoning_levels": [
-                    {"effort": "low"},
-                    {"effort": "medium"},
-                    {"effort": "high"}
-                ]
-            },
-            {"slug": "gpt-5.3-codex-spark"}
-        ]
-    });
-    let models = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
-        &OpenAiCodexProtocol,
-        &payload,
-    )
-    .unwrap();
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].id, "gpt-5.6-sol");
-    assert_eq!(models[0].reasoning_default.as_deref(), Some("low"));
-    assert_eq!(models[0].reasoning_variants, vec!["low", "medium", "high"]);
-    assert_eq!(models[1].id, "gpt-5.3-codex-spark");
-    assert!(models[1].reasoning_variants.is_empty());
 }
 
 #[tokio::test]
-async fn responses_reasoning_efforts_and_codex_session_headers() {
+async fn responses_reasoning_efforts() {
     // OpenAI Responses across None + all 7 ReasoningEfforts.
     let completed = sse_ok(&[
         r#"data: {"type":"response.completed","response":{"status":"completed"}}"#,
@@ -177,14 +106,7 @@ async fn responses_reasoning_efforts_and_codex_session_headers() {
         Some(ReasoningEffort::Max),
     ];
     let (r_url, _, r_reqs) = start_scripted_server(vec![completed.clone(); efforts.len()]).await;
-    let r_prov = route(
-        "openai",
-        "openai-response",
-        &r_url,
-        Some("t".into()),
-        ["gpt-5.6-sol".into()],
-    )
-    .unwrap();
+    let r_prov = route("openai", &r_url, Some("t".into()), ["gpt-5.6-sol".into()]).unwrap();
     for effort in efforts {
         let mut r = req("openai/gpt-5.6-sol");
         r.system = Some("be terse".into());
@@ -222,43 +144,6 @@ async fn responses_reasoning_efforts_and_codex_session_headers() {
             }
         }
     }
-
-    // Codex encrypted reasoning include and session auth header.
-    let enc = Some(json!(["reasoning.encrypted_content"]));
-    let matrix = [
-        ("openai-codex", None, None),
-        ("openai-codex", Some(ReasoningEffort::Off), None),
-        ("openai-codex", Some(ReasoningEffort::High), enc),
-    ];
-    let (m_url, _, m_reqs) = start_scripted_server(vec![completed; matrix.len()]).await;
-    for (kind, effort, expected_include) in matrix {
-        let p = HttpProvider::new(
-            "route",
-            self::kind(kind),
-            &m_url,
-            credential("tok", Some("acct-42")),
-            ["model".into()],
-        )
-        .unwrap();
-        let mut r = req("route/model");
-        r.reasoning = effort;
-        let _ = p
-            .stream(r, SessionId::new(), MessageId::new())
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
-        let cap = m_reqs.lock().unwrap();
-        let last = cap.last().unwrap();
-        let lc = last.headers.to_ascii_lowercase();
-        let b: Value = serde_json::from_str(&last.body).unwrap();
-        assert_eq!(
-            b.get("include"),
-            expected_include.as_ref(),
-            "{kind:?} {effort:?}"
-        );
-        assert!(lc.contains("chatgpt-account-id: acct-42"));
-    }
 }
 
 #[tokio::test]
@@ -266,15 +151,9 @@ async fn responses_in_stream_failure_is_not_replayed() {
     let failed = r#"data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"The server had an error"}}}"#;
     let ok = sse_ok(&[r#"data: {"type":"response.completed","response":{"status":"completed"}}"#]);
     let (url, conns, _) = start_scripted_server(vec![sse_ok(&[failed]), ok]).await;
-    let provider = route(
-        "p",
-        "openai-response",
-        &url,
-        Some("t".into()),
-        ["gpt-5".into()],
-    )
-    .unwrap()
-    .with_retry(fast_retry(5));
+    let provider = route("p", &url, Some("t".into()), ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(5));
     let events: Vec<_> = provider
         .stream(req("gpt-5"), SessionId::new(), MessageId::new())
         .await
@@ -291,7 +170,6 @@ async fn responses_compaction_posts_input_items_to_responses_compact() {
     let (url, _, reqs) = start_scripted_server(vec![ok_json.into()]).await;
     let oai = route(
         "openai",
-        "openai-response",
         &format!("{url}/v1/"),
         Some("tok".into()),
         ["gpt-5".into()],
@@ -325,7 +203,7 @@ async fn responses_compaction_posts_input_items_to_responses_compact() {
 async fn http_provider_responses_stream_decoding_reasoning_tools_errors_and_replay() {
     // 1. reasoning_text.delta + typed terminal.
     let grok_sse = "data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"Need a file.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-    let grok_evs = response_events("openai-response", grok_sse)
+    let grok_evs = response_events(grok_sse)
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -340,28 +218,21 @@ async fn http_provider_responses_stream_decoding_reasoning_tools_errors_and_repl
         }
     ));
 
-    // 2. Responses kinds require a typed terminal and report malformed JSON.
+    // 2. Responses streams require a typed terminal and report malformed JSON.
     for empty_or_done in ["data: [DONE]\n\n", ""] {
-        for kind in ["openai-response", "openai-codex"] {
-            let evs = response_events(kind, empty_or_done).await;
-            assert!(matches!(
-                evs.as_slice(),
-                [Err(ProviderError::Decode(m))] if m == "Responses stream ended without response.completed or response.incomplete"
-            ));
-        }
-    }
-    for kind in ["openai-response", "openai-codex"] {
+        let evs = response_events(empty_or_done).await;
         assert!(matches!(
-            response_events(kind, "data: {not-json}\n\n")
-                .await
-                .as_slice(),
-            [Err(ProviderError::Json(_))]
+            evs.as_slice(),
+            [Err(ProviderError::Decode(m))] if m == "Responses stream ended without response.completed or response.incomplete"
         ));
     }
+    assert!(matches!(
+        response_events("data: {not-json}\n\n").await.as_slice(),
+        [Err(ProviderError::Json(_))]
+    ));
 
     // 3. Nested response.failed surfaces error message.
     let failed = response_events(
-        "openai-response",
         "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"quota exhausted\"}}}\n\n",
     )
     .await;
@@ -385,14 +256,7 @@ async fn http_provider_responses_stream_decoding_reasoning_tools_errors_and_repl
     .join("\n\n")
         + "\n\n";
     let (url, _rx) = start_sse_server(sse).await;
-    let p = route(
-        "openai",
-        "openai-response",
-        &url,
-        Some("t".into()),
-        ["gpt-5.6-sol".into()],
-    )
-    .unwrap();
+    let p = route("openai", &url, Some("t".into()), ["gpt-5.6-sol".into()]).unwrap();
     let mut r = req("openai/gpt-5.6-sol");
     r.reasoning = Some(ReasoningEffort::Low);
     let evs: Vec<Event> = p
@@ -428,14 +292,7 @@ async fn http_provider_responses_stream_decoding_reasoning_tools_errors_and_repl
             .into(),
     )
     .await;
-    let rep_p = route(
-        "openai",
-        "openai-response",
-        &rep_url,
-        Some("t".into()),
-        ["gpt-5.6-sol".into()],
-    )
-    .unwrap();
+    let rep_p = route("openai", &rep_url, Some("t".into()), ["gpt-5.6-sol".into()]).unwrap();
     let call_id = ToolCallId::new();
     let pdata = json!({"id": "rs_123", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Need a file."}], "encrypted_content": "opaque"});
     let rep_req = CompletionRequest {
@@ -499,14 +356,11 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
         "",
         "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"summary_index\":0,\"delta\":\"Plan.\"}\n\n",
     ] {
-        let evs = response_events(
-            "openai-response",
-            &format!("{streamed}data: {completed}\n\n"),
-        )
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        let evs = response_events(&format!("{streamed}data: {completed}\n\n"))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(
             evs.iter()
                 .filter(|e| matches!(e, Event::ReasoningEnd { .. }))
@@ -522,7 +376,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
         "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]}}\n\n",
     );
-    let closed_evs = response_events("openai-response", already_closed)
+    let closed_evs = response_events(already_closed)
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -551,14 +405,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
     .collect::<String>();
     let (session, user, message) = (SessionId::new(), MessageId::new(), MessageId::new());
     let (u, _) = start_sse_server(announced_sse).await;
-    let p = route(
-        "openai",
-        "openai-response",
-        &u,
-        Some("t".into()),
-        ["model".into()],
-    )
-    .unwrap();
+    let p = route("openai", &u, Some("t".into()), ["model".into()]).unwrap();
     let mut r = req("openai/model");
     r.reasoning = Some(ReasoningEffort::High);
     let decoded: Vec<Event> = p
@@ -708,7 +555,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
     .iter()
     .map(|f| format!("data: {f}\n\n"))
     .collect::<String>();
-    let unannounced_evs = response_events("openai-response", &unannounced_sse)
+    let unannounced_evs = response_events(&unannounced_sse)
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -739,7 +586,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
             json!({"type": "response.output_item.done", "output_index": 0, "item": summary}),
             term,
         ].iter().map(|f| format!("data: {f}\n\n")).collect::<String>();
-        let evs = response_events("openai-response", &sse)
+        let evs = response_events(&sse)
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -755,7 +602,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
         json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Reading"}),
         json!({"type": "response.completed", "response": {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Reading"}]}, reasoning]}}),
     ].iter().map(|f| format!("data: {f}\n\n")).collect::<String>();
-    let tr_evs = response_events("openai-response", &text_then_r)
+    let tr_evs = response_events(&text_then_r)
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -776,7 +623,6 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
     ));
 
     let inc_evs = response_events(
-        "openai-response",
         &format!("data: {}\n\n", json!({"type": "response.incomplete", "response": {"status": "incomplete", "output": [reasoning]}})),
     ).await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
     assert!(matches!(
@@ -806,7 +652,7 @@ async fn http_provider_responses_terminal_output_and_summary_edge_cases() {
         let sse = format!(
             "data: {{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"summary_index\":0,\"delta\":\"A\"}}\n\n{part_added}data: {{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,{idx}\"delta\":\"B\"}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"
         );
-        let text: String = response_events("openai-response", &sse)
+        let text: String = response_events(&sse)
             .await
             .into_iter()
             .map(Result::unwrap)
