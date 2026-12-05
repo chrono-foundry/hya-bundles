@@ -38,6 +38,6 @@ export default defineScenario({
     await ctx.streamReply("The scout finished.", { session: prompt.session });
   },
   actions: {
-    "Fail a task": (ctx) => ctx.toolCall("task", { agent: "hya-scout", description: "Read a missing file" }, { runMs: 500, output: { error: "no such file: missing.md" } }),
+    "Fail a task": (ctx) => ctx.toolCall("task", { agent: "hya-scout", description: "Read a missing file" }, { session: "hysec_lead", runMs: 500, error: "no such file: missing.md" }),
   },
 });
