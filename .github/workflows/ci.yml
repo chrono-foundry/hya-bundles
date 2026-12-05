@@ -87,6 +87,5 @@ jobs:
         run: |
           curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
           export PATH="$HOME/.bun/bin:$PATH"
-          ln -s hya-host/packages packages
-          bun install --cwd packages/hya-tui-sdk --frozen-lockfile
+          HYA_SRC=hya-host bash scripts/link-hya.sh
           bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/

@@ -32,6 +32,23 @@ fixture, which exports a tool named `conformance`, a service, a diagnostic
 stream, and the SessionStore grant. The shipped bundles use package verification
 and the real-host suite to exercise their own interfaces.
 
+## Testing and previewing bundle TUIs
+
+The bundle TUI tests load `@hya/tui-sdk` from a hya checkout through a
+`packages` link at the repository root, as CI does. Create the link once, then
+run the tests:
+
+```sh
+bash scripts/link-hya.sh            # HYA_SRC=/path/to/hya when it is not ../hya
+bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/
+```
+
+To see a bundle TUI while you edit it, run `bun run dev` in the hya
+checkout's `packages/hya-tui`. It loads every bundle here, reloads a bundle
+when you save one of its files, and offers each bundle's
+`tui/*.scenario.ts` scenarios on its page. See hya's
+`docs/contributing/tui-dev.md`.
+
 ## Releasing official bundles
 
 Push a `v*` tag to pack and attest the release on GitHub-hosted runners via
