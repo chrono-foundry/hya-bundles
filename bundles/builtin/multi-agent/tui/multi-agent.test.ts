@@ -241,6 +241,15 @@ test("a task card shows the subagent session's title and live status, and follow
       input: { id: "call_2", tool: "task", status: "completed", summary: "", input: { subagent_type: "hya-scout", description: "Survey docs" }, output: { child_session_id: "hysec_launched", metadata: { status: "running" } } },
     });
     expect(flattenText(launched.root)).toEqual(["● Survey docs · hya-scout  open ↗", "  running"]);
+
+    // A batch member's final result holds once its session is idle.
+    await call("tui/context", { context: { ...sampleContext, sessions: { ready: true, items: [{ id: "hysec_batch_1", title: "Check tests", agent: "hya-task", temporary: false, archived: false, busy: false, waiting: false, parent: "hysec_root" }] } } });
+    const batch = await call("tui/render", {
+      surface: { kind: "renderer", id: "task-card" },
+      width: 100, height: 30, now: 0,
+      input: { id: "call_3", tool: "task", status: "completed", summary: "", input: { tasks: [{ description: "check tests" }, { description: "check docs" }] }, output: { metadata: { members: [{ sessionId: "hysec_batch_1", status: "error", summary: "2 failures" }, { status: "completed" }] } } },
+    });
+    expect(flattenText(batch.root)).toEqual(["✗ Check tests · hya-task  open ↗", "  failed · 2 failures", "✓ check docs · hya-task", "  done"]);
   } finally {
     vm.dispose();
   }
