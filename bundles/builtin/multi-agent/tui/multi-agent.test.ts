@@ -181,10 +181,10 @@ test("task cards keep legacy batch members and failed launches visible", async (
         ] } },
       },
     });
-    expect(card.card?.summary).toBe("hya-task · inspect routes · 2 members");
+    expect(card.card?.summary).toBe("hya-task · 2 subagents");
     expect(flattenText(card.root)).toEqual([
-      "main/legacy · inspect routes", "done", "click to view · /open hysec_legacy",
-      "hya-task · inspect tests", "failed  ↳ capacity exhausted",
+      "✓ inspect routes · main/legacy  open ↗", "  done",
+      "✗ inspect tests · hya-task", "  failed · capacity exhausted",
     ]);
 
     expect(contributions.renderers.find((renderer) => renderer.id === "report-card")?.tools).toEqual(["report", "multi-agent__report"]);
@@ -204,6 +204,33 @@ test("task cards keep legacy batch members and failed launches visible", async (
     expect(reportCard.card?.summary).toBe("report · done");
     expect(reportCard.card?.statusChip).toBe("done");
     expect(flattenText(reportCard.root)).toEqual(["All checks green"]);
+  } finally {
+    vm.dispose();
+  }
+});
+
+test("a task card shows the subagent session's title and live status, and follows it", async () => {
+  const sessions = (waiting: boolean): ExtensionContext["sessions"] => ({
+    ready: true,
+    items: [{ id: "hysec_child_1", title: "Map the crate layout", agent: "hya-scout", temporary: false, archived: false, busy: true, waiting, parent: "hysec_root" }],
+  });
+  const { vm, call } = await open({ ...sampleContext, sessions: sessions(false) });
+  try {
+    const render = () => call("tui/render", {
+      surface: { kind: "renderer", id: "task-card" },
+      width: 100, height: 30, now: 0,
+      input: {
+        id: "call", tool: "task", status: "completed", summary: "",
+        input: { subagent_type: "hya-scout", description: "Inspect repository" },
+        output: { child_session_id: "hysec_child_1" },
+      },
+    });
+    const running = await render();
+    expect(flattenText(running.root)).toEqual(["● Map the crate layout · hya-scout  open ↗", "  running · Scanning crates/"]);
+    expect(JSON.stringify(running.root)).toContain('"action":{"name":"open-child","data":"hysec_child_1"}');
+
+    await call("tui/context", { context: { ...sampleContext, sessions: sessions(true) } });
+    expect(flattenText((await render()).root)).toEqual(["◌ Map the crate layout · hya-scout  open ↗", "  waiting for approval or an answer · Scanning crates/"]);
   } finally {
     vm.dispose();
   }
