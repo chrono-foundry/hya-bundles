@@ -88,13 +88,23 @@ function childPriority(session: Session, selected: string | undefined): number {
   return 3;
 }
 
-function render(state: ExtensionContext["sessions"], width: number): RenderNode {
+function pageAction(data: unknown): { readonly root: string; readonly page: number } | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const record = data as Record<string, unknown>;
+  if (typeof record.root !== "string" || typeof record.page !== "number" || !Number.isFinite(record.page)) {
+    return undefined;
+  }
+  return { root: record.root, page: Math.max(0, Math.floor(record.page)) };
+}
+
+function render(state: ExtensionContext["sessions"], width: number, pageByRoot: Map<string, number>): RenderNode {
   if (!state?.ready) return text("Loading…", "fg");
   if (!state.items.length) return text("No sessions. Type a prompt or /new.", "fg");
   const rows: RenderNode[] = [];
   const row = (value: string, id: string): RenderNode => text(truncate(value, width), "fg", { name: "open", data: { id } });
   const childLabels = buildChildLabels(state.items);
   const tree = sessionTree(state.items);
+  const activeRoots = new Set<string>();
   let announcedTemporary = false;
 
   // Group into root + descendants so large subagent fanouts stay well under RENDER_LIMITS.maxNodes.
@@ -109,6 +119,7 @@ function render(state: ExtensionContext["sessions"], width: number): RenderNode 
     }
 
     const { session, number } = rootEntry;
+    activeRoots.add(session.id);
     const mark = session.id === state.selected ? "▸" : " ";
     const running = session.waiting ? " · ◌ waiting" : session.busy ? " · running" : "";
     if (session.temporary && !announcedTemporary) {
@@ -120,6 +131,7 @@ function render(state: ExtensionContext["sessions"], width: number): RenderNode 
     rows.push(row(`   ${session.agent}${running}${session.archived ? " · archived" : ""}`, session.id));
 
     if (descendants.length <= MAX_VISIBLE_CHILDREN) {
+      pageByRoot.delete(session.id);
       for (const child of descendants) {
         const c = child.session;
         const cMark = c.id === state.selected ? "▸" : " ";
@@ -145,11 +157,16 @@ function render(state: ExtensionContext["sessions"], width: number): RenderNode 
     ].filter(Boolean).join(" · ");
     rows.push(text(truncate(`   ↳ ${stats}`, width), "muted"));
 
-    const visible = descendants
+    const ordered = descendants
       .map((entry, order) => ({ entry, order, prio: childPriority(entry.session, state.selected) }))
-      .sort((a, b) => a.prio - b.prio || a.order - b.order)
-      .slice(0, MAX_VISIBLE_CHILDREN)
-      .sort((a, b) => a.order - b.order);
+      .sort((a, b) => a.prio - b.prio || a.order - b.order);
+    const totalPages = Math.ceil(ordered.length / MAX_VISIBLE_CHILDREN);
+    const page = Math.max(0, Math.min(pageByRoot.get(session.id) ?? 0, totalPages - 1));
+    if (page === 0) pageByRoot.delete(session.id);
+    else pageByRoot.set(session.id, page);
+    const start = page * MAX_VISIBLE_CHILDREN;
+    const end = Math.min(ordered.length, start + MAX_VISIBLE_CHILDREN);
+    const visible = ordered.slice(start, end).sort((a, b) => a.order - b.order);
 
     for (const { entry: child } of visible) {
       const c = child.session;
@@ -158,21 +175,55 @@ function render(state: ExtensionContext["sessions"], width: number): RenderNode 
       const label = childLabels.get(c.id) || c.agent;
       rows.push(row(`${cMark}  ${"  ".repeat(child.depth - 1)}↳ ${child.number} ${label}${cRunning}`, c.id));
     }
-    const hidden = descendants.length - visible.length;
-    if (hidden > 0) {
-      rows.push(text(truncate(`   … +${hidden} more subagents`, width), "muted"));
+    if (page === 0) {
+      const hidden = ordered.length - end;
+      rows.push(
+        text(
+          truncate(`   … +${hidden} more subagents (page 1/${totalPages} · next ›)`, width),
+          "link",
+          { name: "page", data: { root: session.id, page: 1 } },
+        ),
+      );
+    } else {
+      const controls: RenderNode[] = [
+        text("   ", "muted"),
+        text("‹ prev", "link", { name: "page", data: { root: session.id, page: page - 1 } }),
+        text(` · ${start + 1}–${end}/${ordered.length} (${page + 1}/${totalPages})`, "muted"),
+      ];
+      if (page + 1 < totalPages) {
+        controls.push(
+          text(" · ", "muted"),
+          text(`next › (+${ordered.length - end})`, "link", { name: "page", data: { root: session.id, page: page + 1 } }),
+        );
+      }
+      controls.push(
+        text(" · ", "muted"),
+        text("collapse", "link", { name: "page", data: { root: session.id, page: 0 } }),
+      );
+      rows.push({ kind: "row", children: controls });
     }
+  }
+  for (const root of pageByRoot.keys()) {
+    if (!activeRoots.has(root)) pageByRoot.delete(root);
   }
   return { kind: "column", children: rows };
 }
 
 export function registerSessions(api: TuiExtensionApi): void {
+  const pageByRoot = new Map<string, number>();
   api.registerPanel({
     id: "sessions",
     title: "Sessions",
     replaces: "sessions",
-    render: ({ context, width }) => render(context.sessions, width),
+    render: ({ context, width }) => render(context.sessions, width, pageByRoot),
     onAction: (action) => {
+      if (action.name === "page") {
+        const target = pageAction(action.data);
+        if (!target) return { invalidate: false };
+        if (target.page === 0) pageByRoot.delete(target.root);
+        else pageByRoot.set(target.root, target.page);
+        return { invalidate: true };
+      }
       const id = actionId(action.data);
       if (!id) return { invalidate: false };
       return { invalidate: false, commands: [action.button === "right" ? { command: "session.menu", id } : { command: "session.open", id, token: "open" }] };

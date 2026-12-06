@@ -729,15 +729,31 @@ def gated_provider(expected):
         thread.join()
 
 
+DEFAULT_DEPTH0_STREAMS = 64
+OVERRIDE_CAP_STREAMS = 28
+
+
 def check_stream_capacity(hya, env, workdir, cfg, root, requested):
     profile_dir = cfg / "profiles"
     profile_dir.mkdir(exist_ok=True)
     (profile_dir / "default.toml").write_text('description = "Native ABI v3 acceptance"\n')
     project = None
-    for submitted, expected, override in ((30, 28, False), (requested, requested, True)):
+    cases = [
+        # Default bundle depth-0 stream cap (64, no [admission].streams override).
+        # Set steps >= 64 so older pinned hosts (default steps=56) still exercise the
+        # bundle's 64-stream cap instead of stopping at the host step ceiling.
+        ("default-64", DEFAULT_DEPTH0_STREAMS + 4, DEFAULT_DEPTH0_STREAMS, False, 128),
+        # Explicit host override below the bundle's default 64 cap.
+        ("override-cap-28", OVERRIDE_CAP_STREAMS + 4, OVERRIDE_CAP_STREAMS, True, OVERRIDE_CAP_STREAMS),
+        # Explicit host override at the requested concurrency level.
+        (f"override-{requested}", requested, requested, True, requested),
+    ]
+    for label, submitted, expected, override_streams, steps_cap in cases:
         config = 'schema_version = 3\ndefault_model = "fake/model"\n'
-        if override:
-            config += f"\n[admission]\nstreams = [{requested}, 50, 50]\nsteps = [{requested}, 100, 100]\n"
+        if override_streams:
+            config += f"\n[admission]\nstreams = [{expected}, 50, 50]\nsteps = [{steps_cap}, 100, 100]\n"
+        else:
+            config += f"\n[admission]\nsteps = [{steps_cap}, 100, 100]\n"
         (cfg / "config.toml").write_text(config)
         with gated_provider(expected) as (model, reached, release, counters):
             (cfg / "models.toml").write_text(
@@ -745,7 +761,7 @@ def check_stream_capacity(hya, env, workdir, cfg, root, requested):
                 f'base_url = "{model}/v1"\napi_key = "local-test-key"\n'
                 '[[providers.fake.models]]\nid = "model"\n'
             )
-            with host_server(hya, env, workdir, root / f"streams-{expected}.log", profile="default") as base:
+            with host_server(hya, env, workdir, root / f"streams-{label}.log", profile="default") as base:
                 if project is None:
                     project = request(f"{base}/v2/projects", {
                         "name": "Depth zero capacity", "roots": [str(workdir)],
@@ -770,13 +786,20 @@ def check_stream_capacity(hya, env, workdir, cfg, root, requested):
                 with ThreadPoolExecutor(max_workers=32) as workers:
                     try:
                         calls = list(workers.map(start, range(submitted)))
-                        assert reached.wait(90), (expected, counters)
+                        assert reached.wait(90), (label, expected, counters)
+                        if submitted > expected:
+                            # Hold the gate briefly after all turns are submitted so
+                            # an unenforced cap would visibly exceed `expected`.
+                            time.sleep(0.2)
                     finally:
                         release()
                     list(workers.map(finish, calls))
-                assert counters["total"] == submitted, counters
-                assert counters["peak"] == expected, counters
-                print(f"Default profile reached {expected} simultaneous provider streams ({submitted} turns finished).", flush=True)
+                assert counters["total"] == submitted, (label, counters)
+                assert counters["peak"] == expected, (label, counters)
+                print(
+                    f"Stream capacity [{label}] capped at {expected} simultaneous provider streams ({submitted} turns finished).",
+                    flush=True,
+                )
 
 
 def pack_sidecar_probe(root, cli):

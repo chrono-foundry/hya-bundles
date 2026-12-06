@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_bundle_sdk::conversion::{decode_body, decode_projection, encode_event, json, model_ref};
 use hya_bundle_sdk::dispatch::host::{bundle_storage, session_store};
@@ -25,7 +26,129 @@ type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 type Job = Box<dyn for<'a> FnOnce(&'a CallContext<'a>) -> JobFuture<'a> + Send>;
 
 const RPC_SHARDS: usize = 16;
+const RPC_SHARD_QUEUE_CAP: usize = 64;
+const RPC_SHARD_MAX_INFLIGHT: usize = 64;
+const RPC_SHARD_DRAIN_QUOTA: usize = 8;
 const EVENT_BUS_CAPACITY: usize = 16_384;
+
+/// Drive one bounded, fair RPC shard worker.
+///
+/// - Enforces a hard `max_inflight` cap on `FuturesUnordered` (disabling
+///   receives while saturated so callers experience backpressure via the
+///   bounded `mpsc::Receiver`).
+/// - Caps per-iteration receives to `drain_quota` so bursts never starve
+///   in-flight completions or caller cancellations.
+/// - Strictly alternates priority between accepting new work and polling
+///   in-flight futures when both are ready, while always prioritizing host
+///   cancellation first.
+async fn run_shard_loop<T, Fut>(
+    cancel: &CancellationToken,
+    mut jobs: mpsc::Receiver<T>,
+    max_inflight: usize,
+    drain_quota: usize,
+    mut start: impl FnMut(T) -> Fut,
+) where
+    Fut: Future<Output = ()> + Unpin,
+{
+    let max_inflight = max_inflight.max(1);
+    let drain_quota = drain_quota.max(1);
+    let mut running = FuturesUnordered::<Fut>::new();
+    let mut jobs_closed = false;
+    let mut accept_next = true;
+
+    let push_batch = |first: Option<T>,
+                      jobs: &mut mpsc::Receiver<T>,
+                      running: &mut FuturesUnordered<Fut>,
+                      jobs_closed: &mut bool,
+                      start: &mut dyn FnMut(T) -> Fut| {
+        let Some(job) = first else {
+            *jobs_closed = true;
+            return;
+        };
+        running.push(start(job));
+        let mut taken = 1;
+        while taken < drain_quota && running.len() < max_inflight {
+            match jobs.try_recv() {
+                Ok(next) => {
+                    running.push(start(next));
+                    taken += 1;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    *jobs_closed = true;
+                    break;
+                }
+            }
+        }
+    };
+
+    let drain_ready_completions = |running: &mut FuturesUnordered<Fut>| {
+        let mut completed = 1;
+        while completed < drain_quota && !cancel.is_cancelled() && !running.is_empty() {
+            match running.next().now_or_never() {
+                Some(Some(())) => completed += 1,
+                Some(None) | None => break,
+            }
+        }
+    };
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let can_accept = !jobs_closed && running.len() < max_inflight;
+        if !can_accept && running.is_empty() {
+            break;
+        }
+        if can_accept && !running.is_empty() {
+            if accept_next {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    first = jobs.recv() => {
+                        push_batch(first, &mut jobs, &mut running, &mut jobs_closed, &mut start);
+                        accept_next = false;
+                    }
+                    _ = running.next() => {
+                        drain_ready_completions(&mut running);
+                        accept_next = true;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = running.next() => {
+                        drain_ready_completions(&mut running);
+                        accept_next = true;
+                    }
+                    first = jobs.recv() => {
+                        push_batch(first, &mut jobs, &mut running, &mut jobs_closed, &mut start);
+                        accept_next = false;
+                    }
+                }
+            }
+        } else if can_accept {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                first = jobs.recv() => {
+                    push_batch(first, &mut jobs, &mut running, &mut jobs_closed, &mut start);
+                    accept_next = false;
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                _ = running.next() => {
+                    drain_ready_completions(&mut running);
+                    accept_next = true;
+                }
+            }
+        }
+    }
+}
 
 pub(crate) struct ServiceTasks(Vec<ServiceTask>);
 
@@ -44,7 +167,7 @@ impl ServiceTasks {
 }
 
 pub(crate) struct Runtime {
-    work: Vec<mpsc::UnboundedSender<Job>>,
+    work: Vec<mpsc::Sender<Job>>,
     next_shard: AtomicUsize,
     encoding: w::Encoding,
     admissions: Admissions,
@@ -116,28 +239,18 @@ impl Runtime {
 
         let mut work = Vec::with_capacity(RPC_SHARDS);
         for _ in 0..RPC_SHARDS {
-            let (tx, mut jobs) = mpsc::unbounded_channel::<Job>();
+            let (tx, jobs) = mpsc::channel::<Job>(RPC_SHARD_QUEUE_CAP);
             work.push(tx);
             tasks.push(context.spawn_service(move |host| {
                 Box::pin(async move {
-                    let mut running = FuturesUnordered::<JobFuture<'_>>::new();
-                    loop {
-                        while let Ok(job) = jobs.try_recv() {
-                            running.push(job(host));
-                        }
-                        tokio::select! {
-                            biased;
-                            () = host.cancellation().cancelled() => break,
-                            Some(job) = jobs.recv() => {
-                                running.push(job(host));
-                                while let Ok(job) = jobs.try_recv() {
-                                    running.push(job(host));
-                                }
-                            }
-                            _ = running.next(), if !running.is_empty() => {}
-                            else => break,
-                        }
-                    }
+                    run_shard_loop(
+                        host.cancellation(),
+                        jobs,
+                        RPC_SHARD_MAX_INFLIGHT,
+                        RPC_SHARD_DRAIN_QUOTA,
+                        |job| job(host),
+                    )
+                    .await;
                     Ok(())
                 })
             })?);
@@ -161,19 +274,43 @@ impl Runtime {
         packet: Packet<I, AttachmentData>,
     ) -> Result<Packet<O, AttachmentData>, HostError> {
         let (mut reply, answer) = oneshot::channel::<Reply<O>>();
-        let shard = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.work.len();
-        self.work[shard]
-            .send(Box::new(move |host| {
-                Box::pin(async move {
-                    let client = host.host();
-                    let result = tokio::select! {
-                        result = client.call(method, packet) => result,
-                        () = reply.closed() => return,
-                    };
-                    let _ = reply.send(result);
-                })
-            }))
-            .map_err(|_| HostError::Cancelled)?;
+        let job: Job = Box::new(move |host| {
+            Box::pin(async move {
+                if reply.is_closed() {
+                    return;
+                }
+                let client = host.host();
+                let result = tokio::select! {
+                    biased;
+                    () = reply.closed() => return,
+                    result = client.call(method, packet) => result,
+                };
+                let _ = reply.send(result);
+            })
+        });
+        let start = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.work.len();
+        let mut pending = Some(job);
+        for offset in 0..self.work.len() {
+            let Some(next) = pending.take() else {
+                break;
+            };
+            let idx = (start + offset) % self.work.len();
+            match self.work[idx].try_send(next) {
+                Ok(()) => break,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    pending = Some(returned);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(HostError::Cancelled);
+                }
+            }
+        }
+        if let Some(job) = pending {
+            self.work[start]
+                .send(job)
+                .await
+                .map_err(|_| HostError::Cancelled)?;
+        }
         answer
             .await
             .map_err(|_| HostError::Cancelled)?
@@ -1296,5 +1433,198 @@ async fn pump_session_end(
                 hooks.session_end(NativeSessionLifecycleInput { session });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shard_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn shard_loop_enforces_inflight_and_queue_bounds() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel::<Pin<Box<dyn Future<Output = ()> + Send>>>(4);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+
+        let worker = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                run_shard_loop(&cancel, rx, 4, 2, |fut| fut).await;
+            }
+        });
+
+        let make_job = || {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            let release = Arc::clone(&release);
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                release.notified().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            });
+            fut
+        };
+
+        // First 4 jobs fill max_inflight.
+        for _ in 0..4 {
+            tx.send(make_job()).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Next 4 jobs fill the bounded channel queue (cap = 4).
+        for _ in 0..4 {
+            tx.try_send(make_job()).unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(peak.load(Ordering::SeqCst), 4, "in-flight cap exceeded");
+
+        // 9th job MUST hit backpressure (Full) while 4 are in-flight and 4 are queued.
+        assert!(
+            matches!(
+                tx.try_send(make_job()),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "expected bounded queue backpressure"
+        );
+
+        // Release both waves and drop sender so worker drains all 8 and exits cleanly.
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while completed.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            while active.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            4,
+            "in-flight cap exceeded on second wave"
+        );
+        release.notify_waiters();
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn shard_loop_polls_completions_and_cancellations_fairly_under_sustained_enqueue() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel::<Pin<Box<dyn Future<Output = ()> + Send>>>(16);
+        let worker = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                run_shard_loop(&cancel, rx, 16, 4, |fut| fut).await;
+            }
+        });
+
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let flooded = Arc::new(AtomicUsize::new(0));
+        let producer = tokio::spawn({
+            let tx = tx.clone();
+            let stop_flood = Arc::clone(&stop_flood);
+            let flooded = Arc::clone(&flooded);
+            async move {
+                while !stop_flood.load(Ordering::Acquire) {
+                    let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async {
+                        tokio::task::yield_now().await;
+                    });
+                    if tx.send(fut).await.is_err() {
+                        break;
+                    }
+                    flooded.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Wait until the producer is actively flooding the shard.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while flooded.load(Ordering::Relaxed) < 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. Submit 8 ready-to-complete RPCs while flood is ongoing; all must complete promptly.
+        let mut replies = Vec::new();
+        for i in 0..8_usize {
+            let (reply_tx, reply_rx) = oneshot::channel::<usize>();
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                tokio::task::yield_now().await;
+                let _ = reply_tx.send(i);
+            });
+            tx.send(fut).await.unwrap();
+            replies.push((i, reply_rx));
+        }
+
+        // 2. Submit 4 cancellable RPCs whose callers immediately drop their receivers;
+        //    all must observe `reply.closed()` and exit promptly under flood.
+        let cancelled_observed = Arc::new(AtomicUsize::new(0));
+        for _ in 0..4 {
+            let (mut reply_tx, reply_rx) = oneshot::channel::<()>();
+            let cancelled_observed = Arc::clone(&cancelled_observed);
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = reply_tx.closed() => {
+                        cancelled_observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    () = std::future::pending::<()>() => {}
+                }
+            });
+            tx.send(fut).await.unwrap();
+            drop(reply_rx);
+        }
+
+        for (expected, rx) in replies {
+            let got = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .expect("in-flight completion starved under sustained enqueue")
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cancelled_observed.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("caller cancellation starved under sustained enqueue");
+
+        // 3. Host cancellation must exit the shard worker promptly even while the flood runs.
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("host cancellation starved under sustained enqueue")
+            .unwrap();
+
+        stop_flood.store(true, Ordering::Release);
+        drop(tx);
+        let _ = producer.await;
     }
 }

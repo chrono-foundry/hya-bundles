@@ -315,7 +315,7 @@ impl Team {
     /// Request every ending; the team leaves the live map at once.
     fn request_end(&self, ending: Ending) -> (bool, Vec<EpisodeDone>) {
         let mut state = self.lock();
-        state.mirror.dirty = true;
+        state.mirror.mark_dirty();
         let first = !state.phase.killed();
         if first {
             state.phase = TeamPhase::Killed(ending.clone());

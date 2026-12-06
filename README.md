@@ -32,6 +32,22 @@ fixture, which exports a tool named `conformance`, a service, a diagnostic
 stream, and the SessionStore grant. The shipped bundles use package verification
 and the real-host suite to exercise their own interfaces.
 
+### Multi-agent stream governor defaults
+
+When `hya/multi-agent` starts without an explicit host `[admission].streams`
+override, it configures three reserved host stream tiers aligned with the
+host's CPU-scaled `StreamGovernorPolicy`:
+
+- **Depth 0 (foreground root sessions):** `64` concurrent provider streams.
+- **Depth 1 (child subagents):** `(cpus * 8).clamp(16, 256)`.
+- **Depth 2+ (nested subagents):** `(cpus * 6).clamp(12, 128)`.
+
+Any explicit `[admission].streams` configuration in the host `config.toml`
+takes precedence over these defaults. On older hosts whose default depth-0 step
+limit is lower than `64` (e.g. `steps = [56, ...]`), effective depth-0
+concurrency remains bounded by the host's step limit unless `[admission].steps`
+is also raised.
+
 ## Testing and previewing bundle TUIs
 
 The bundle TUI tests load `@hya/tui-sdk` from a hya checkout through a

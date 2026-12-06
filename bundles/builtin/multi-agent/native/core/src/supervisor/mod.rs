@@ -379,7 +379,7 @@ impl Supervisor {
     pub(crate) fn recover_event_gap(&self) {
         let teams: Vec<Arc<Team>> = lock(&self.teams).values().cloned().collect();
         for team in teams {
-            team.lock().mirror.dirty = true;
+            team.lock().mirror.mark_dirty();
             team.notify_waiters();
             team.enqueue(TeamEvent::Recover);
         }
@@ -402,9 +402,13 @@ impl Supervisor {
                         team.notify_waiters();
                     }
                 } else if let Some(team) = self.team_with_member(*session) {
-                    team.lock()
-                        .mirror
-                        .apply_member_extension(*session, bundle, kind, payload);
+                    team.lock().mirror.apply_member_extension(
+                        *session,
+                        envelope.seq.0,
+                        bundle,
+                        kind,
+                        payload,
+                    );
                     if waiting::is_member_wait_relevant(bundle, kind) {
                         team.notify_waiters();
                     }
@@ -624,7 +628,7 @@ impl Supervisor {
         {
             return;
         }
-        state.mirror.dirty = true;
+        state.mirror.mark_dirty();
         teams.remove(&team.root);
         for (session, slot) in &mut state.slots {
             let _ = slot.request_end(team, *session, Ending::Shutdown(FinishCause::Shutdown));

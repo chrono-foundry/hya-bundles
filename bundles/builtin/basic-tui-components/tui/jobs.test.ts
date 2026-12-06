@@ -144,3 +144,103 @@ test("sessions and jobs panels window 250 subagents well below maxNodes", async 
     vm.dispose();
   }
 });
+
+function findTextNode(node: RenderNode | null | undefined, needle: string): Extract<RenderNode, { kind: "text" }> | undefined {
+  if (!node) return undefined;
+  if (node.kind === "text") return node.text.includes(needle) ? node : undefined;
+  if (node.kind === "row" || node.kind === "column" || node.kind === "box") {
+    for (const child of node.children) {
+      const found = findTextNode(child, needle);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+test("sessions panel paginates past 20 sub-sessions so members 21+ can be navigated to and opened", async () => {
+  const members = Array.from({ length: 25 }, (_, i) => ({
+    child: `c_${i}`,
+    handle: `main/hya-task-${i}`,
+  }));
+  const children = Array.from({ length: 25 }, (_, i) => ({
+    id: `c_${i}`,
+    agent: "hya-task",
+    parent: "root",
+    temporary: false,
+    archived: false,
+    busy: false,
+    waiting: false,
+    created: i + 1,
+  }));
+  const ctx: ExtensionContext = {
+    terminal: { columns: 100, rows: 30 },
+    session: { id: "root", title: "Root", agent: "hya-main", busy: false },
+    sessions: {
+      ready: true,
+      selected: "root",
+      items: [
+        { id: "root", title: "Root", agent: "hya-main", temporary: false, archived: false, busy: false, waiting: false, created: 0, members },
+        ...children,
+      ],
+    },
+  };
+  const { vm, call } = await open(ctx);
+  try {
+    // Default page shows first 20 children and hides index 20..24 behind a clickable pagination control.
+    const page1 = await call("tui/render", { surface: { kind: "panel", id: "sessions" }, width: 80, height: 30, now: 0 });
+    expect(countNodes(page1.root)).toBeLessThan(100);
+    const page1Text = lines(page1.root).join("\n");
+    expect(page1Text).toContain("main/hya-task-0");
+    expect(page1Text).toContain("main/hya-task-19");
+    expect(page1Text).not.toContain("main/hya-task-20");
+    expect(page1Text).not.toContain("main/hya-task-22");
+
+    const moreNode = findTextNode(page1.root, "+5 more subagents");
+    expect(moreNode?.action).toEqual({ name: "page", data: { root: "root", page: 1 } });
+
+    // Clicking the pagination control advances to page 2 and reveals members 21..25.
+    const nextResult = await call("tui/action", {
+      surface: { kind: "panel", id: "sessions" },
+      action: { ...moreNode!.action!, button: "left" },
+    });
+    expect(nextResult.invalidate).toBe(true);
+
+    const page2 = await call("tui/render", { surface: { kind: "panel", id: "sessions" }, width: 80, height: 30, now: 0 });
+    expect(countNodes(page2.root)).toBeLessThan(100);
+    const page2Text = lines(page2.root).join("\n");
+    expect(page2Text).not.toContain("main/hya-task-0");
+    expect(page2Text).toContain("main/hya-task-20");
+    expect(page2Text).toContain("main/hya-task-22");
+    expect(page2Text).toContain("main/hya-task-24");
+
+    // Member beyond index 20 can be clicked to open or right-clicked for menu.
+    const member22 = findTextNode(page2.root, "main/hya-task-22");
+    expect(member22?.action).toEqual({ name: "open", data: { id: "c_22" } });
+    const opened = await call("tui/action", {
+      surface: { kind: "panel", id: "sessions" },
+      action: { ...member22!.action!, button: "left" },
+    });
+    expect(opened.commands).toEqual([{ command: "session.open", id: "c_22", token: "open" }]);
+    const menu = await call("tui/action", {
+      surface: { kind: "panel", id: "sessions" },
+      action: { ...member22!.action!, button: "right" },
+    });
+    expect(menu.commands).toEqual([{ command: "session.menu", id: "c_22" }]);
+
+    // Clicking collapse returns to the default 20-row collapsed view.
+    const collapseNode = findTextNode(page2.root, "collapse");
+    expect(collapseNode?.action).toEqual({ name: "page", data: { root: "root", page: 0 } });
+    const collapsed = await call("tui/action", {
+      surface: { kind: "panel", id: "sessions" },
+      action: { ...collapseNode!.action!, button: "left" },
+    });
+    expect(collapsed.invalidate).toBe(true);
+
+    const backToPage1 = await call("tui/render", { surface: { kind: "panel", id: "sessions" }, width: 80, height: 30, now: 0 });
+    const backText = lines(backToPage1.root).join("\n");
+    expect(backText).toContain("main/hya-task-0");
+    expect(backText).not.toContain("main/hya-task-22");
+  } finally {
+    vm.dispose();
+  }
+});

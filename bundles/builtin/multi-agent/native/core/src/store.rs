@@ -4,7 +4,6 @@
 //! between the read and the write) decides again, up to [`MAX_CONFLICTS`]
 //! times.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::runtime_types::{
@@ -24,9 +23,11 @@ use crate::model::{
     SubagentMode, SubagentReported, TeamState, scope,
 };
 
-/// Maximum members registered per `append_batch` call so `expect + events + acquire + release`
-/// stays well within the host's `PAGE_ITEMS = 32` per-RPC batch bound (~6 ops/member + fixed ops).
-const REGISTER_CHUNK_MEMBERS: usize = 4;
+/// Maximum total operations (`expect + events + acquire + release`) allowed in
+/// a single atomic registration `append_batch` call (matches the host's
+/// `MAX_BATCH_WRITES` budget). Checked before writing so oversized groups fail
+/// atomically with zero persisted members.
+pub const MAX_REGISTER_BATCH_OPS: usize = 2048;
 
 /// Reason recorded when recovery aborts interrupted work.
 pub const RECOVERY_REASON: &str = "aborted by resident recovery";
@@ -422,11 +423,12 @@ pub struct Directives {
     pub mails: Vec<(String, String)>,
 }
 
-/// Commit a registration batch: the lead's roster row (once), then each
-/// member's session, member row, and roster row, then the `directives`
-/// mail, with the members' `fences` taken. Large batches are chunked into
-/// groups of at most [`REGISTER_CHUNK_MEMBERS`] so every `append_batch`
-/// stays within the host's per-call operation limit. Returns the leases of
+/// Commit a registration batch atomically in a single `append_batch` call:
+/// the lead's roster row (once), then each member's session, member row, and
+/// roster row, then the `directives` mail, with the members' `fences` taken.
+/// Rejects the entire group before the first write if mail preparation fails
+/// or the batch exceeds the single-transaction operation budget (or if an
+/// older host enforces a tighter per-batch limit). Returns the leases of
 /// `fences`, in order.
 pub async fn register(
     host: &dyn HostRuntime,
@@ -436,92 +438,26 @@ pub async fn register(
     directives: Option<Directives>,
     fences: Vec<BundleClaimRequest>,
 ) -> Result<Vec<BundleClaimLease>, HostError> {
-    if members.len() <= REGISTER_CHUNK_MEMBERS {
-        return retry_conflicts(|| {
-            register_once(
-                host,
-                parent_claim,
-                root,
-                members.clone(),
-                directives.as_ref(),
-                fences.clone(),
-            )
-        })
-        .await;
-    }
-
-    let aligned_fences = fences.len() == members.len();
-    let mut member_iter = members.into_iter();
-    let (mut fence_iter, mut remaining_fences) = if aligned_fences {
-        (Some(fences.into_iter()), None)
-    } else {
-        (None, Some(fences))
-    };
-    let mut acquired = Vec::new();
-    let mut all_mails = directives
-        .as_ref()
-        .map(|dir| (dir.from, dir.mails.as_slice()));
-
-    loop {
-        let chunk_members: Vec<Registration> =
-            member_iter.by_ref().take(REGISTER_CHUNK_MEMBERS).collect();
-        if chunk_members.is_empty() {
-            break;
-        }
-        let chunk_fences = match &mut fence_iter {
-            Some(iter) => iter.by_ref().take(chunk_members.len()).collect(),
-            None => remaining_fences.take().unwrap_or_default(),
-        };
-        let chunk_directives = all_mails.map(|(from, mails)| {
-            let handles: HashSet<String> = chunk_members
-                .iter()
-                .map(|member| scope::join_path(&member.parent_handle, &member.leaf))
-                .collect();
-            let chunk_mails: Vec<(String, String)> = mails
-                .iter()
-                .filter(|(to, _)| handles.contains(to))
-                .cloned()
-                .collect();
-            Directives {
-                from,
-                mails: chunk_mails,
-            }
-        });
-        match retry_conflicts(|| {
-            register_once(
-                host,
-                parent_claim,
-                root,
-                chunk_members.clone(),
-                chunk_directives.as_ref(),
-                chunk_fences.clone(),
-            )
-        })
-        .await
-        {
-            Ok(leases) => acquired.extend(leases),
-            Err(error) => {
-                for lease in &acquired {
-                    let _ = host.bundle_storage().release_claim(lease).await;
-                }
-                return Err(error);
-            }
-        }
-        if all_mails.is_some_and(|(_, mails)| mails.is_empty()) {
-            all_mails = None;
-        }
-    }
-
-    Ok(acquired)
+    retry_conflicts(|| {
+        register_once(
+            host,
+            parent_claim,
+            root,
+            &members,
+            directives.as_ref(),
+            &fences,
+        )
+    })
+    .await
 }
 
 async fn register_once(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
     root: SessionId,
-    members: Vec<Registration>,
+    members: &[Registration],
     directives: Option<&Directives>,
-    fences: Vec<BundleClaimRequest>,
+    fences: &[BundleClaimRequest],
 ) -> Result<Vec<BundleClaimLease>, HostError> {
     let (root_team, root_seq) = team_with_seq(host, root).await?;
     let pending: Vec<serde_json::Value> = members
@@ -556,14 +492,14 @@ async fn register_once(
         ));
     }
     for member in members {
-        events.extend(member.events);
+        events.extend(member.events.iter().cloned());
         events.push((
             root,
             Fact::AgentRegistered(AgentRegistered {
                 agent_session: member.session,
-                handle: member.leaf,
-                parent: Some(member.parent_handle),
-                agent_type: member.agent,
+                handle: member.leaf.clone(),
+                parent: Some(member.parent_handle.clone()),
+                agent_type: member.agent.clone(),
                 mode: SubagentMode::Resident,
             })
             .into_event(root),
@@ -590,13 +526,22 @@ async fn register_once(
         grants = prepared.grants;
         expect.push((root, root_seq));
     }
+    let op_count = expect
+        .len()
+        .saturating_add(events.len())
+        .saturating_add(fences.len());
+    if op_count > MAX_REGISTER_BATCH_OPS {
+        return Err(HostError::InvalidInput(format!(
+            "registration batch requires {op_count} operations, exceeding the atomic limit of {MAX_REGISTER_BATCH_OPS}"
+        )));
+    }
     host.session_store()
         .append_batch(AppendBatch {
             fence: parent_claim,
             expect,
             events,
             prepared: grants,
-            acquire: fences,
+            acquire: fences.to_vec(),
             release: Vec::new(),
         })
         .await

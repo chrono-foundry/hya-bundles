@@ -69,16 +69,27 @@ fn terminal(status: RosterStatus) -> bool {
 
 async fn generation(
     host: &dyn HostRuntime,
+    live_team: Option<&super::team::Team>,
     session: SessionId,
-    handoff_cache: &HashMap<SessionId, u32>,
+    reloaded_behind: &mut bool,
 ) -> Result<u32, HostError> {
-    if let Some(&handoff_gen) = handoff_cache.get(&session) {
+    if let Some(live) = live_team
+        && let Some(handoff_gen) = live.lock().mirror.clean_handoff_gen(session)
+    {
         return Ok(handoff_gen);
     }
-    Ok(store::team(host, session)
-        .await?
-        .handoff
-        .map_or(0, |handoff| handoff.generation))
+    let (fresh, seq) = store::team_with_seq(host, session).await?;
+    let state = if let Some(live) = live_team {
+        let (synced, dirty) = live
+            .lock()
+            .mirror
+            .sync_member_from_store(session, fresh, seq.0);
+        *reloaded_behind |= dirty;
+        synced
+    } else {
+        fresh
+    };
+    Ok(state.handoff.map_or(0, |handoff| handoff.generation))
 }
 
 fn wait_targets(
@@ -210,17 +221,14 @@ impl Supervisor {
             None
         };
         let (initial_team, initial_seq) = store::team_with_seq(host.as_ref(), root).await?;
-        let initial_handoff_cache = if let Some(live) = &live_team {
-            let mut state = live.lock();
-            state
+        if let Some(live) = &live_team {
+            live.lock()
                 .mirror
                 .sync_from_store(initial_team.clone(), initial_seq.0);
-            state.mirror.handoff_gen.clone()
-        } else {
-            HashMap::new()
-        };
+        }
         let caller_path = handle_in(&initial_team, root, caller)?;
         let mut targets = Vec::new();
+        let mut initial_behind = false;
         for (handle, session) in wait_targets(&initial_team, root, &caller_path, &spec.targets)? {
             let done_at_start = initial_team
                 .roster
@@ -231,7 +239,13 @@ impl Supervisor {
             // generation (to detect a post-revival finish); live targets skip
             // all upfront projection reads.
             let handoff_gen = if done_at_start {
-                generation(host.as_ref(), session, &initial_handoff_cache).await?
+                generation(
+                    host.as_ref(),
+                    live_team.as_deref(),
+                    session,
+                    &mut initial_behind,
+                )
+                .await?
             } else {
                 0
             };
@@ -271,59 +285,37 @@ impl Supervisor {
             }
 
             let mut reloaded_behind = false;
-            let (team, nested_members, handoff_cache) = if let Some(initial) = first_eval.take() {
-                let (nested, handoffs) = live_team
-                    .as_ref()
-                    .map(|live| {
-                        let state = live.lock();
-                        (
-                            state.mirror.nested_members.clone(),
-                            state.mirror.handoff_gen.clone(),
-                        )
-                    })
-                    .unwrap_or_default();
-                (initial, nested, handoffs)
+            let team = if let Some(initial) = first_eval.take() {
+                initial
             } else if let Some(live) = &live_team {
                 let cached = {
                     let state = live.lock();
-                    if !state.mirror.dirty {
-                        Some((
-                            state.mirror.root_state.clone(),
-                            state.mirror.nested_members.clone(),
-                            state.mirror.handoff_gen.clone(),
-                        ))
-                    } else {
-                        None
-                    }
+                    (!state.mirror.dirty).then(|| state.mirror.root_state.clone())
                 };
                 match cached {
                     Some(hit) => hit,
                     None => {
                         let (fresh, seq) = store::team_with_seq(host.as_ref(), root).await?;
                         let mut state = live.lock();
-                        state.mirror.sync_from_store(fresh.clone(), seq.0);
+                        state.mirror.sync_from_store(fresh, seq.0);
                         reloaded_behind = state.mirror.dirty;
-                        (
-                            fresh,
-                            state.mirror.nested_members.clone(),
-                            state.mirror.handoff_gen.clone(),
-                        )
+                        state.mirror.root_state.clone()
                     }
                 }
             } else {
                 let (fresh, _) = store::team_with_seq(host.as_ref(), root).await?;
-                (fresh, HashMap::new(), HashMap::new())
+                fresh
             };
 
             let standing = self
                 .evaluate(
                     host.as_ref(),
+                    live_team.as_deref(),
                     root,
                     &team,
                     &caller_path,
                     &targets,
-                    &nested_members,
-                    &handoff_cache,
+                    &mut reloaded_behind,
                 )
                 .await?;
             let (mut mail, mail_positions, mut through) = self.scan_inbox(
@@ -447,12 +439,12 @@ impl Supervisor {
     async fn evaluate(
         &self,
         host: &dyn HostRuntime,
+        live_team: Option<&super::team::Team>,
         root: SessionId,
         team: &TeamState,
         caller: &str,
         targets: &[Target],
-        nested_members: &HashMap<SessionId, TeamState>,
-        handoff_cache: &HashMap<SessionId, u32>,
+        reloaded_behind: &mut bool,
     ) -> Result<Standing, HostError> {
         let mut standing = Standing::default();
         // Precompute O(1) lookup tables once per evaluation instead of O(N^2) scans.
@@ -531,13 +523,14 @@ impl Supervisor {
             };
             let row = terminal_row_fast(
                 host,
+                live_team,
                 root,
                 team,
                 &target.handle,
                 target.session,
                 &root_members_by_child,
-                nested_members,
                 &mut nested_parent_cache,
+                reloaded_behind,
             )
             .await?;
             let (state, outcome, full) = match (reason, row) {
@@ -578,7 +571,8 @@ impl Supervisor {
                     .flatten(),
             };
             let fresh = !target.done_at_start
-                || generation(host, target.session, handoff_cache).await? > target.generation;
+                || generation(host, live_team, target.session, reloaded_behind).await?
+                    > target.generation;
             if fresh {
                 if state == WaitMemberState::Reported
                     && let Some(body) = full
@@ -677,13 +671,14 @@ impl Supervisor {
 #[allow(clippy::too_many_arguments)]
 async fn terminal_row_fast(
     host: &dyn HostRuntime,
+    live_team: Option<&super::team::Team>,
     root: SessionId,
     team: &TeamState,
     handle: &str,
     child: SessionId,
     root_members_by_child: &HashMap<SessionId, (MemberRunStatus, &str)>,
-    nested_members: &HashMap<SessionId, TeamState>,
     nested_parent_cache: &mut HashMap<SessionId, Arc<Vec<MemberProjection>>>,
+    reloaded_behind: &mut bool,
 ) -> Result<Option<(MemberRunStatus, String)>, HostError> {
     let parent_handle = scope::parent_path(handle);
     if parent_handle == Some(scope::ROOT_HANDLE)
@@ -715,22 +710,27 @@ async fn terminal_row_fast(
             .get(&child)
             .map(|&(status, summary)| (status, summary.to_owned())));
     }
-    if let Some(mirrored) = nested_members.get(&parent)
-        && let Some(row) = mirrored
-            .members
-            .iter()
-            .rev()
-            .find(|row| row.child == Some(child))
+    let rows = if let Some(rows) = nested_parent_cache.get(&parent) {
+        Arc::clone(rows)
+    } else if let Some(live) = live_team
+        && let Some(rows) = live.lock().mirror.clean_member_members(parent)
     {
-        return Ok(Some((row.status, row.summary.clone())));
-    }
-    let rows = match nested_parent_cache.get(&parent) {
-        Some(rows) => Arc::clone(rows),
-        None => {
-            let rows = store::team(host, parent).await?.members;
-            nested_parent_cache.insert(parent, Arc::clone(&rows));
-            rows
-        }
+        nested_parent_cache.insert(parent, Arc::clone(&rows));
+        rows
+    } else {
+        let (fresh, seq) = store::team_with_seq(host, parent).await?;
+        let rows = if let Some(live) = live_team {
+            let (synced, dirty) = live
+                .lock()
+                .mirror
+                .sync_member_from_store(parent, fresh, seq.0);
+            *reloaded_behind |= dirty;
+            synced.members
+        } else {
+            fresh.members
+        };
+        nested_parent_cache.insert(parent, Arc::clone(&rows));
+        rows
     };
     Ok(rows
         .iter()

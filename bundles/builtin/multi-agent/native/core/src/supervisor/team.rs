@@ -16,7 +16,7 @@ use super::episode::{Activation, episode_task};
 use super::report::PendingReport;
 use super::{RootDriver, Supervisor, lock};
 use crate::claims::FencedActorLease;
-use crate::model::{BUNDLE_ID, Fact, MailEndpoint, RosterStatus, TeamState, scope};
+use crate::model::{BUNDLE_ID, MailEndpoint, RosterStatus, TeamState, scope};
 
 /// Minimum spacing between heartbeats of one busy slot.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -148,6 +148,25 @@ impl Slot {
     }
 }
 
+/// Per-member-session mirror entry guarded by that session's own `EventSeq`.
+pub(crate) struct SessionMirror {
+    pub(crate) state: TeamState,
+    pub(crate) seq: u64,
+    pub(crate) last_bus_seq: u64,
+    pub(crate) dirty: bool,
+}
+
+impl SessionMirror {
+    fn dirty_empty() -> Self {
+        Self {
+            state: TeamState::default(),
+            seq: 0,
+            last_bus_seq: 0,
+            dirty: true,
+        }
+    }
+}
+
 /// Event-sourced in-memory mirror of a live team's folded state, updated
 /// incrementally from the host event bus so `wait` evaluates targets in O(N)
 /// RAM without per-wakeup reverse RPCs.
@@ -156,8 +175,10 @@ pub(crate) struct TeamMirror {
     pub(crate) root_seq: u64,
     pub(crate) last_bus_seq: u64,
     pub(crate) dirty: bool,
-    pub(crate) nested_members: HashMap<SessionId, TeamState>,
-    pub(crate) handoff_gen: HashMap<SessionId, u32>,
+    /// Per-member-session mirrors (nested `members` and `handoff` generation),
+    /// invalidated together with `root_state` on any broadcast lag/gap and
+    /// guarded against stale overwrites by each session's `EventSeq`.
+    pub(crate) member_states: HashMap<SessionId, SessionMirror>,
 }
 
 impl TeamMirror {
@@ -167,20 +188,80 @@ impl TeamMirror {
             root_seq: 0,
             last_bus_seq: 0,
             dirty: true,
-            nested_members: HashMap::new(),
-            handoff_gen: HashMap::new(),
+            member_states: HashMap::new(),
+        }
+    }
+
+    /// Invalidate both root and all cached nested/member session mirrors (e.g.
+    /// after broadcast `Lagged`, event conduit reconnect, or team teardown).
+    /// Preserves each session's highest observed sequence numbers so in-flight
+    /// stale store snapshots cannot overwrite newer state.
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+        for entry in self.member_states.values_mut() {
+            entry.dirty = true;
         }
     }
 
     pub(crate) fn sync_from_store(&mut self, mut state: TeamState, seq: u64) {
-        if self.dirty || seq > self.root_seq {
+        if seq >= self.root_seq && (self.dirty || seq > self.root_seq) {
             state.rebuild_member_index();
             self.root_state = state;
             self.root_seq = seq;
         }
-        if seq >= self.last_bus_seq {
+        if self.root_seq >= self.last_bus_seq {
             self.dirty = false;
         }
+    }
+
+    /// Merge a fresh store snapshot for `session` guarded by its `EventSeq`.
+    /// Returns the mirror's freshest `TeamState` and whether it is still behind
+    /// a newer bus event (`dirty`).
+    pub(crate) fn sync_member_from_store(
+        &mut self,
+        session: SessionId,
+        mut state: TeamState,
+        seq: u64,
+    ) -> (TeamState, bool) {
+        let entry = self
+            .member_states
+            .entry(session)
+            .or_insert_with(SessionMirror::dirty_empty);
+        if seq >= entry.seq && (entry.dirty || seq > entry.seq) {
+            state.rebuild_member_index();
+            entry.state = state;
+            entry.seq = seq;
+        }
+        if entry.seq >= entry.last_bus_seq {
+            entry.dirty = false;
+        }
+        (entry.state.clone(), entry.dirty)
+    }
+
+    pub(crate) fn clean_member_members(
+        &self,
+        session: SessionId,
+    ) -> Option<Arc<Vec<crate::model::MemberProjection>>> {
+        let entry = self.member_states.get(&session)?;
+        (!entry.dirty).then(|| Arc::clone(&entry.state.members))
+    }
+
+    pub(crate) fn clean_handoff_gen(&self, session: SessionId) -> Option<u32> {
+        let entry = self.member_states.get(&session)?;
+        (!entry.dirty).then(|| {
+            entry
+                .state
+                .handoff
+                .as_ref()
+                .map_or(0, |handoff| handoff.generation)
+        })
+    }
+
+    pub(crate) fn dirty_member_sessions(&self) -> Vec<SessionId> {
+        self.member_states
+            .iter()
+            .filter_map(|(&session, entry)| entry.dirty.then_some(session))
+            .collect()
     }
 
     pub(crate) fn apply_root_extension(
@@ -200,6 +281,7 @@ impl TeamMirror {
     pub(crate) fn apply_member_extension(
         &mut self,
         session: SessionId,
+        seq: u64,
         bundle: &str,
         kind: &str,
         payload: &serde_json::Value,
@@ -207,16 +289,32 @@ impl TeamMirror {
         if bundle != BUNDLE_ID {
             return;
         }
-        if kind == "handoff_committed" {
-            if let Some(Fact::HandoffCommitted(handoff)) = Fact::decode(kind, payload) {
-                self.handoff_gen.insert(session, handoff.generation);
-            }
-        } else if matches!(
+        if !matches!(
             kind,
-            "member_spawned" | "member_status_changed" | "member_finished" | "subagent_reported"
+            "handoff_committed"
+                | "member_spawned"
+                | "member_status_changed"
+                | "member_finished"
+                | "subagent_reported"
         ) {
-            let state = self.nested_members.entry(session).or_default();
-            crate::fold::fold_extension(state, bundle, kind, payload);
+            return;
+        }
+        match self.member_states.get_mut(&session) {
+            Some(entry) => {
+                entry.last_bus_seq = entry.last_bus_seq.max(seq);
+                if !entry.dirty && seq > entry.seq {
+                    crate::fold::fold_extension(&mut entry.state, bundle, kind, payload);
+                    entry.seq = seq;
+                }
+            }
+            None => {
+                // Record the bus sequence as dirty so the first reader syncs
+                // the full authoritative sub-session projection from the host
+                // rather than folding onto an empty state.
+                let mut entry = SessionMirror::dirty_empty();
+                entry.last_bus_seq = seq;
+                self.member_states.insert(session, entry);
+            }
         }
     }
 }
@@ -852,5 +950,156 @@ impl Team {
         if let Some(slot) = self.take_slot(session, claim) {
             slot.done.send_replace(Some(Ok(())));
         }
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::model::{
+        Fact, HandoffCommitted, MemberFinished, MemberRunStatus, MemberSpawned, SubagentReported,
+    };
+
+    #[test]
+    fn lag_invalidates_nested_caches_and_guards_overwrites_by_seq() {
+        let mut mirror = TeamMirror::new();
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let member_id = MemberId::new();
+
+        // Populate root at seq 10 and nested parent at seq 5 (with child Running + handoff gen 1).
+        mirror.sync_from_store(TeamState::default(), 10);
+        assert!(!mirror.dirty);
+
+        let mut parent_state = TeamState::default();
+        let spawned = Fact::MemberSpawned(MemberSpawned {
+            member: member_id,
+            child: Some(child),
+            subagent_type: AgentName::new("hya-task"),
+            description: "grandchild".into(),
+            depth: 2,
+            directive: "do work".into(),
+            tool_call: None,
+        });
+        let handoff1 = Fact::HandoffCommitted(HandoffCommitted {
+            handle: "main/child".into(),
+            generation: 1,
+            doc: "gen1".into(),
+            degraded: false,
+        });
+        crate::fold::fold_extension(
+            &mut parent_state,
+            BUNDLE_ID,
+            spawned.kind(),
+            &serde_json::to_value(match &spawned {
+                Fact::MemberSpawned(v) => v,
+                _ => unreachable!(),
+            })
+            .unwrap(),
+        );
+        crate::fold::fold_extension(
+            &mut parent_state,
+            BUNDLE_ID,
+            handoff1.kind(),
+            &serde_json::to_value(match &handoff1 {
+                Fact::HandoffCommitted(v) => v,
+                _ => unreachable!(),
+            })
+            .unwrap(),
+        );
+        let (_, dirty) = mirror.sync_member_from_store(parent, parent_state.clone(), 5);
+        assert!(!dirty);
+        assert_eq!(mirror.clean_handoff_gen(parent), Some(1));
+        assert_eq!(
+            mirror.clean_member_members(parent).unwrap()[0].status,
+            MemberRunStatus::Spawning
+        );
+
+        // Broadcast Lagged: both root AND nested/handoff caches must become dirty.
+        mirror.mark_dirty();
+        assert!(mirror.dirty);
+        assert!(mirror.clean_member_members(parent).is_none());
+        assert!(mirror.clean_handoff_gen(parent).is_none());
+        assert_eq!(mirror.dirty_member_sessions(), vec![parent]);
+
+        // A post-gap bus event at seq 8 must record last_bus_seq=8 without clearing dirty.
+        let reported = SubagentReported {
+            member: member_id,
+            child,
+            outcome: crate::model::ReportOutcome::Done,
+            report: "post-gap report".into(),
+            handle: "main/child/grandchild".into(),
+        };
+        mirror.apply_member_extension(
+            parent,
+            8,
+            BUNDLE_ID,
+            "subagent_reported",
+            &serde_json::to_value(&reported).unwrap(),
+        );
+        assert!(mirror.clean_member_members(parent).is_none());
+        assert!(mirror.clean_handoff_gen(parent).is_none());
+
+        // Stale store snapshot (seq 4 < cached seq 5) must NOT regress seq or overwrite state.
+        let (synced_stale, still_dirty) =
+            mirror.sync_member_from_store(parent, TeamState::default(), 4);
+        assert!(still_dirty);
+        assert_eq!(synced_stale.members.len(), 1);
+        assert_eq!(synced_stale.handoff.as_ref().unwrap().generation, 1);
+
+        // Stale root snapshot (seq 9 < root_seq 10) must NOT regress root_seq.
+        mirror.sync_from_store(TeamState::default(), 9);
+        assert_eq!(mirror.root_seq, 10);
+
+        // Fresh store snapshot at seq 8 (>= last_bus_seq 8) replaces state and clears dirty.
+        let mut fresh_parent = parent_state;
+        crate::fold::fold_extension(
+            &mut fresh_parent,
+            BUNDLE_ID,
+            "member_finished",
+            &serde_json::to_value(MemberFinished {
+                member: member_id,
+                status: MemberRunStatus::Done,
+                summary: "fresh grandchild report".into(),
+                child: Some(child),
+            })
+            .unwrap(),
+        );
+        crate::fold::fold_extension(
+            &mut fresh_parent,
+            BUNDLE_ID,
+            "handoff_committed",
+            &serde_json::to_value(HandoffCommitted {
+                handle: "main/child".into(),
+                generation: 2,
+                doc: "gen2".into(),
+                degraded: false,
+            })
+            .unwrap(),
+        );
+        let (_, dirty_after) = mirror.sync_member_from_store(parent, fresh_parent, 8);
+        assert!(!dirty_after);
+        assert_eq!(mirror.clean_handoff_gen(parent), Some(2));
+        let rows = mirror.clean_member_members(parent).unwrap();
+        assert_eq!(rows[0].status, MemberRunStatus::Done);
+        assert_eq!(rows[0].summary, "fresh grandchild report");
+
+        // Subsequent strictly newer bus event (seq 9) folds cleanly onto the synced mirror.
+        mirror.apply_member_extension(
+            parent,
+            9,
+            BUNDLE_ID,
+            "handoff_committed",
+            &serde_json::to_value(HandoffCommitted {
+                handle: "main/child".into(),
+                generation: 3,
+                doc: "gen3".into(),
+                degraded: false,
+            })
+            .unwrap(),
+        );
+        assert_eq!(mirror.clean_handoff_gen(parent), Some(3));
     }
 }
