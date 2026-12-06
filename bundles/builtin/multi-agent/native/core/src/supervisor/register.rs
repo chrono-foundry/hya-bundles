@@ -147,14 +147,14 @@ impl Supervisor {
             ));
         }
         let (workdir, parent_project, parent_kind) = {
-            let parent_projection = store::projection(host.as_ref(), parent).await?;
-            let workdir = parent_projection.session.workdir.clone().ok_or_else(|| {
+            let parent_header = host.session_store().read_session_header(parent).await?;
+            let workdir = parent_header.session.workdir.clone().ok_or_else(|| {
                 HostError::InvalidInput(format!("session {parent} has no workdir"))
             })?;
             (
                 workdir,
-                parent_projection.session.project,
-                parent_projection.session.kind,
+                parent_header.session.project,
+                parent_header.session.kind,
             )
         };
         let team = store::team(host.as_ref(), root).await?;
@@ -176,7 +176,7 @@ impl Supervisor {
                 } else {
                     &spec.subagent_type
                 }),
-                taken.clone(),
+                &taken,
             );
             taken.insert(reservation.leaf.clone());
             let session = SessionId::new();
@@ -268,6 +268,8 @@ impl Supervisor {
         for ((session, leaf, member, spec), lease) in installs.into_iter().zip(leases) {
             let handle = scope::join_path(&parent_path, &leaf);
             let mut slot = Slot::new(handle.clone(), spec.agent.clone(), Some(lease));
+            slot.parent = Some(parent);
+            slot.member_id = Some(member);
             slot.guidance = spec.guidance;
             slot.route = spec.route;
             slot.system = spec.system;
@@ -279,7 +281,7 @@ impl Supervisor {
                     slot.initial = Some((parent_path.clone(), spec.directive.clone()));
                 }
             }
-            registration.install_episode(session, slot).await;
+            registration.install_episode_quiet(session, slot);
             spawned.push(SpawnedMember {
                 session,
                 handle,
@@ -287,19 +289,32 @@ impl Supervisor {
                 model: spec.model,
             });
         }
+        registration.publish_mark().await;
         drop(write);
-        for member in &spawned {
-            if let Err(error) = host
-                .extension_registry()
-                .invoke_hook(
-                    Some(parent),
-                    SPAWN_POINT,
-                    json!({ "parent": root, "child": member.session }),
-                )
-                .await
-            {
-                tracing::warn!(child = %member.session, %error, "spawn point dispatch failed");
-            }
+        if host
+            .extension_registry()
+            .has_hook(Some(parent), SPAWN_POINT)
+            .await
+            .unwrap_or(true)
+        {
+            let hooks = spawned.iter().map(|member| {
+                let host = std::sync::Arc::clone(&host);
+                let child = member.session;
+                async move {
+                    if let Err(error) = host
+                        .extension_registry()
+                        .invoke_hook(
+                            Some(parent),
+                            SPAWN_POINT,
+                            json!({ "parent": root, "child": child }),
+                        )
+                        .await
+                    {
+                        tracing::warn!(%child, %error, "spawn point dispatch failed");
+                    }
+                }
+            });
+            futures::future::join_all(hooks).await;
         }
         Ok(spawned)
     }

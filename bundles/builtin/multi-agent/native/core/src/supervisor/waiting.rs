@@ -8,7 +8,9 @@
 //! past the caller's durable cursor, a stall is reported once per stopped
 //! turn, and a user-stopped member is neither a finish nor a stall.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::runtime_types::{HostError, HostRuntime};
@@ -17,7 +19,8 @@ use hya_bundle_sdk::{ActorClaim, Event, MessageId, SessionId, ToolCallId};
 use super::ending::resolve_member;
 use super::{Supervisor, handle_in, lineage, lock};
 use crate::model::{
-    ArchiveReason, Fact, MailFact, MemberRunStatus, RosterStatus, TeamState, scope,
+    ArchiveReason, BUNDLE_ID, CHANNELS_BUNDLE_ID, ChannelKind, Fact, MailFact, MemberProjection,
+    MemberRunStatus, RosterStatus, TeamState, scope,
 };
 use crate::store;
 use crate::wait::{
@@ -64,10 +67,32 @@ fn terminal(status: RosterStatus) -> bool {
     matches!(status, RosterStatus::Done | RosterStatus::Failed)
 }
 
-async fn generation(host: &dyn HostRuntime, session: SessionId) -> Result<u32, HostError> {
-    Ok(TeamState::of(&*store::projection(host, session).await?)?
-        .handoff
-        .map_or(0, |handoff| handoff.generation))
+async fn generation(
+    host: &dyn HostRuntime,
+    live_team: Option<&super::team::Team>,
+    session: SessionId,
+    reloaded_behind: &mut bool,
+) -> Result<u32, HostError> {
+    if let Some(live) = live_team
+        && let Some(handoff_gen) = live.lock().mirror.clean_handoff_gen(session)
+    {
+        return Ok(handoff_gen);
+    }
+    let read_epoch = live_team.map(|live| live.lock().mirror.dirty_epoch);
+    let (fresh, seq) = store::team_with_seq(host, session).await?;
+    let state = if let Some(live) = live_team {
+        let (synced, dirty) = live.lock().mirror.sync_member_from_store(
+            session,
+            fresh,
+            seq.0,
+            read_epoch.unwrap_or_default(),
+        );
+        *reloaded_behind |= dirty;
+        synced
+    } else {
+        fresh
+    };
+    Ok(state.handoff.map_or(0, |handoff| handoff.generation))
 }
 
 fn wait_targets(
@@ -85,6 +110,7 @@ fn wait_targets(
             .collect());
     }
     let mut targets: Vec<(String, SessionId)> = Vec::new();
+    let mut seen: HashSet<SessionId> = HashSet::with_capacity(requested.len());
     for raw in requested {
         let (handle, session, _) = resolve_member(team, root, caller, raw)?;
         if session == root || handle == scope::ROOT_HANDLE {
@@ -97,11 +123,40 @@ fn wait_targets(
                 "`{handle}` is not one of your subagents; you can only wait on agents you spawned (or their subagents)"
             )));
         }
-        if !targets.iter().any(|(_, known)| *known == session) {
+        if seen.insert(session) {
             targets.push((handle, session));
         }
     }
     Ok(targets)
+}
+
+pub(crate) fn is_wait_relevant(bundle: &str, kind: &str) -> bool {
+    if bundle == BUNDLE_ID {
+        matches!(
+            kind,
+            "agent_activity_changed"
+                | "agent_archived"
+                | "agent_restarted"
+                | "agent_registered"
+                | "resident_work_started"
+                | "resident_work_finished"
+                | "subagent_reported"
+                | "member_finished"
+                | "mail_consumed"
+        )
+    } else if bundle == CHANNELS_BUNDLE_ID {
+        matches!(kind, "mail_sent" | "mail_consumed")
+    } else {
+        false
+    }
+}
+
+pub(crate) fn is_member_wait_relevant(bundle: &str, kind: &str) -> bool {
+    bundle == BUNDLE_ID
+        && matches!(
+            kind,
+            "handoff_committed" | "subagent_reported" | "member_finished" | "member_status_changed"
+        )
 }
 
 fn relevant(event: &Event, root: SessionId, caller: SessionId) -> bool {
@@ -161,37 +216,119 @@ impl Supervisor {
     ) -> Result<(WaitOutcome, Option<WaitAck>), HostError> {
         let started = Instant::now();
         let host = self.host()?;
-        let mut bus = host.event_bus().subscribe().await?;
         let (root, _) = lineage(host.as_ref(), caller).await?;
-        let team = store::team(host.as_ref(), root).await?;
-        let caller_path = handle_in(&team, root, caller)?;
+        let mut live_team = self.team(root);
+        let mut fallback_bus = if live_team.is_none() {
+            Some(host.event_bus().subscribe().await?)
+        } else {
+            None
+        };
+        let initial_epoch = live_team
+            .as_ref()
+            .map(|live| live.lock().mirror.dirty_epoch);
+        let (initial_team, initial_seq) = store::team_with_seq(host.as_ref(), root).await?;
+        if let Some(live) = &live_team {
+            live.lock().mirror.sync_from_store(
+                initial_team.clone(),
+                initial_seq.0,
+                initial_epoch.unwrap_or_default(),
+            );
+        }
+        let caller_path = handle_in(&initial_team, root, caller)?;
         let mut targets = Vec::new();
-        for (handle, session) in wait_targets(&team, root, &caller_path, &spec.targets)? {
-            let done_at_start = team
+        let mut initial_behind = false;
+        for (handle, session) in wait_targets(&initial_team, root, &caller_path, &spec.targets)? {
+            let done_at_start = initial_team
                 .roster
                 .get(&handle)
                 .filter(|entry| entry.session == session)
                 .is_none_or(|entry| terminal(entry.status));
+            // Only targets already terminal at start ever compare handoff
+            // generation (to detect a post-revival finish); live targets skip
+            // all upfront projection reads.
+            let handoff_gen = if done_at_start {
+                generation(
+                    host.as_ref(),
+                    live_team.as_deref(),
+                    session,
+                    &mut initial_behind,
+                )
+                .await?
+            } else {
+                0
+            };
             targets.push(Target {
                 handle,
                 session,
                 done_at_start,
-                generation: generation(host.as_ref(), session).await?,
+                generation: handoff_gen,
             });
         }
-        let cursor = team.cursor(&caller_path).max(
-            team.roster
+        let cursor = initial_team.cursor(&caller_path).max(
+            initial_team
+                .roster
                 .get(&caller_path)
                 .map_or(0, crate::model::RosterEntry::read_through),
         );
         let mail_only = targets.is_empty() && spec.wake_on_mail && caller != root;
         let timeout = spec.timeout;
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut first_eval = Some(initial_team);
         loop {
             let mark = self.mail_mark(caller);
-            let team = store::team(host.as_ref(), root).await?;
+            if live_team
+                .as_ref()
+                .is_none_or(|live| !self.is_live_team(live))
+            {
+                live_team = self.team(root);
+                if live_team.is_none() && fallback_bus.is_none() {
+                    fallback_bus = Some(host.event_bus().subscribe().await?);
+                }
+            }
+            let notify_arc = live_team.as_ref().map(|live| Arc::clone(&live.wait_notify));
+            let notified = notify_arc.as_ref().map(|notify| notify.notified());
+            tokio::pin!(notified);
+            if let Some(fut) = notified.as_mut().as_pin_mut() {
+                let _ = fut.enable();
+            }
+
+            let mut reloaded_behind = false;
+            let team = if let Some(initial) = first_eval.take() {
+                initial
+            } else if let Some(live) = &live_team {
+                let cached = {
+                    let state = live.lock();
+                    if !state.mirror.dirty {
+                        Ok(state.mirror.root_state.clone())
+                    } else {
+                        Err(state.mirror.dirty_epoch)
+                    }
+                };
+                match cached {
+                    Ok(hit) => hit,
+                    Err(read_epoch) => {
+                        let (fresh, seq) = store::team_with_seq(host.as_ref(), root).await?;
+                        let mut state = live.lock();
+                        state.mirror.sync_from_store(fresh, seq.0, read_epoch);
+                        reloaded_behind = state.mirror.dirty;
+                        state.mirror.root_state.clone()
+                    }
+                }
+            } else {
+                let (fresh, _) = store::team_with_seq(host.as_ref(), root).await?;
+                fresh
+            };
+
             let standing = self
-                .evaluate(host.as_ref(), root, &team, &caller_path, &targets)
+                .evaluate(
+                    host.as_ref(),
+                    live_team.as_deref(),
+                    root,
+                    &team,
+                    &caller_path,
+                    &targets,
+                    &mut reloaded_behind,
+                )
                 .await?;
             let (mut mail, mail_positions, mut through) = self.scan_inbox(
                 root,
@@ -274,32 +411,83 @@ impl Supervisor {
                 }
                 return Ok((outcome, ack));
             }
+            if reloaded_behind {
+                continue;
+            }
+            if self.bus_closed.load(Ordering::Acquire) {
+                return Err(HostError::Unavailable(
+                    "the event bus closed during wait".into(),
+                ));
+            }
             let recheck = (tokio::time::Instant::now() + RECHECK).min(deadline);
-            loop {
+            if let Some(fut) = notified.as_pin_mut() {
                 tokio::select! {
-                    () = tokio::time::sleep_until(recheck) => break,
-                    received = bus.recv() => match received {
-                        Ok(envelope) if relevant(&envelope.event, root, caller) => break,
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Err(HostError::Unavailable("the event bus closed during wait".into()));
-                        }
-                    },
+                    () = tokio::time::sleep_until(recheck) => {}
+                    () = fut => {}
                 }
+            } else if let Some(bus) = fallback_bus.as_mut() {
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(recheck) => break,
+                        received = bus.recv() => match received {
+                            Ok(envelope) if relevant(&envelope.event, root, caller) => break,
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                return Err(HostError::Unavailable(
+                                    "the event bus closed during wait".into(),
+                                ));
+                            }
+                        },
+                    }
+                }
+            } else {
+                tokio::time::sleep_until(recheck).await;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate(
         &self,
         host: &dyn HostRuntime,
+        live_team: Option<&super::team::Team>,
         root: SessionId,
         team: &TeamState,
         caller: &str,
         targets: &[Target],
+        reloaded_behind: &mut bool,
     ) -> Result<Standing, HostError> {
         let mut standing = Standing::default();
+        // Precompute O(1) lookup tables once per evaluation instead of O(N^2) scans.
+        let live_parents: HashSet<&str> = team
+            .roster
+            .keys()
+            .filter_map(|path| scope::parent_path(path))
+            .collect();
+        let mut root_members_by_child: HashMap<SessionId, (MemberRunStatus, &str)> =
+            HashMap::with_capacity(team.members.len());
+        for row in team.members.iter() {
+            if let Some(child) = row.child {
+                root_members_by_child.insert(child, (row.status, row.summary.as_str()));
+            }
+        }
+        let mut dm_by_peer: HashMap<&str, &str> = HashMap::new();
+        for (id, channel) in team.channels.iter() {
+            if channel.kind == ChannelKind::Dm
+                && channel.members.len() == 2
+                && channel.members.contains(caller)
+                && let Some(peer) = channel
+                    .members
+                    .iter()
+                    .find(|member| member.as_str() != caller)
+            {
+                dm_by_peer.entry(peer.as_str()).or_insert(id.as_str());
+            }
+        }
+        let mut nested_parent_cache: HashMap<SessionId, Arc<Vec<MemberProjection>>> =
+            HashMap::new();
+
         for target in targets {
             let live = team
                 .roster
@@ -313,10 +501,7 @@ impl Supervisor {
                         .unread(&target.handle, team.cursor(&target.handle))
                         .next()
                         .is_some();
-                let leads_live = team
-                    .roster
-                    .keys()
-                    .any(|path| scope::parent_path(path) == Some(target.handle.as_str()));
+                let leads_live = live_parents.contains(target.handle.as_str());
                 let stopped = self.member_stopped_by_user(target.session)
                     && !self.turn_active(target.session);
                 let state = if stopped {
@@ -348,7 +533,18 @@ impl Supervisor {
                     .filter(|entry| entry.session == target.session)
                     .map(|entry| entry.reason)
             };
-            let row = terminal_row(host, target.session).await?;
+            let row = terminal_row_fast(
+                host,
+                live_team,
+                root,
+                team,
+                &target.handle,
+                target.session,
+                &root_members_by_child,
+                &mut nested_parent_cache,
+                reloaded_behind,
+            )
+            .await?;
             let (state, outcome, full) = match (reason, row) {
                 (None | Some(ArchiveReason::Reported), Some((MemberRunStatus::Done, summary))) => {
                     (WaitMemberState::Reported, Some("done"), Some(summary))
@@ -379,11 +575,16 @@ impl Supervisor {
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned),
                 channel: (scope::parent_path(&target.handle) == Some(caller))
-                    .then(|| team.dm_between(&target.handle, caller).map(str::to_owned))
+                    .then(|| {
+                        dm_by_peer
+                            .get(target.handle.as_str())
+                            .map(|id| (*id).to_owned())
+                    })
                     .flatten(),
             };
             let fresh = !target.done_at_start
-                || generation(host, target.session).await? > target.generation;
+                || generation(host, live_team, target.session, reloaded_behind).await?
+                    > target.generation;
             if fresh {
                 if state == WaitMemberState::Reported
                     && let Some(body) = full
@@ -414,6 +615,21 @@ impl Supervisor {
         let Some(inbox) = team.inboxes.get(caller) else {
             return (Vec::new(), Vec::new(), cursor);
         };
+        let report_set: HashSet<(&str, &str)> = standing
+            .reports
+            .iter()
+            .map(|(handle, body)| (handle.as_str(), body.as_str()))
+            .collect();
+        let archiving_handles: HashSet<&str> = if wake_on_mail {
+            standing
+                .running
+                .iter()
+                .filter(|member| self.member_archiving(root, member.session))
+                .map(|member| member.handle.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut mail = Vec::new();
         let mut positions = Vec::new();
         let mut through = cursor.min(inbox.len());
@@ -421,10 +637,8 @@ impl Supervisor {
         for (offset, message) in inbox.after(cursor).enumerate() {
             let position = cursor.max(inbox.base) + offset as u64;
             let own = message.from == caller;
-            let finish_report = standing
-                .reports
-                .iter()
-                .any(|(handle, body)| *handle == message.from && *body == message.body);
+            let finish_report =
+                report_set.contains(&(message.from.as_str(), message.body.as_str()));
             if own || finish_report {
                 if contiguous {
                     through = position + 1;
@@ -436,10 +650,7 @@ impl Supervisor {
                 continue;
             }
             through = position + 1;
-            let pending_report = standing.running.iter().any(|member| {
-                member.handle == message.from && self.member_archiving(root, member.session)
-            });
-            if pending_report {
+            if archiving_handles.contains(message.from.as_str()) {
                 continue;
             }
             positions.push(position);
@@ -469,18 +680,76 @@ impl Supervisor {
     }
 }
 
-async fn terminal_row(
+#[allow(clippy::too_many_arguments)]
+async fn terminal_row_fast(
     host: &dyn HostRuntime,
+    live_team: Option<&super::team::Team>,
+    root: SessionId,
+    team: &TeamState,
+    handle: &str,
     child: SessionId,
+    root_members_by_child: &HashMap<SessionId, (MemberRunStatus, &str)>,
+    nested_parent_cache: &mut HashMap<SessionId, Arc<Vec<MemberProjection>>>,
+    reloaded_behind: &mut bool,
 ) -> Result<Option<(MemberRunStatus, String)>, HostError> {
-    let Some(parent) = store::projection(host, child).await?.session.parent else {
-        return Ok(None);
+    let parent_handle = scope::parent_path(handle);
+    if parent_handle == Some(scope::ROOT_HANDLE)
+        && let Some(&(status, summary)) = root_members_by_child.get(&child)
+    {
+        return Ok(Some((status, summary.to_owned())));
+    }
+    let parent_session = match parent_handle {
+        Some(scope::ROOT_HANDLE) => Some(root),
+        Some(parent_path) => team
+            .roster
+            .get(parent_path)
+            .map(|entry| entry.session)
+            .or_else(|| team.archived.get(parent_path).map(|entry| entry.session)),
+        None => None,
     };
-    Ok(
-        Arc::unwrap_or_clone(TeamState::of(&*store::projection(host, parent).await?)?.members)
-            .into_iter()
-            .rev()
-            .find(|row| row.child == Some(child))
-            .map(|row| (row.status, row.summary)),
-    )
+    let parent = match parent_session {
+        Some(parent) => parent,
+        None => match host.session_store().session_metadata(child).await? {
+            Some(meta) => match meta.parent {
+                Some(parent) => parent,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        },
+    };
+    if parent == root {
+        return Ok(root_members_by_child
+            .get(&child)
+            .map(|&(status, summary)| (status, summary.to_owned())));
+    }
+    let rows = if let Some(rows) = nested_parent_cache.get(&parent) {
+        Arc::clone(rows)
+    } else if let Some(live) = live_team
+        && let Some(rows) = live.lock().mirror.clean_member_members(parent)
+    {
+        nested_parent_cache.insert(parent, Arc::clone(&rows));
+        rows
+    } else {
+        let read_epoch = live_team.map(|live| live.lock().mirror.dirty_epoch);
+        let (fresh, seq) = store::team_with_seq(host, parent).await?;
+        let rows = if let Some(live) = live_team {
+            let (synced, dirty) = live.lock().mirror.sync_member_from_store(
+                parent,
+                fresh,
+                seq.0,
+                read_epoch.unwrap_or_default(),
+            );
+            *reloaded_behind |= dirty;
+            synced.members
+        } else {
+            fresh.members
+        };
+        nested_parent_cache.insert(parent, Arc::clone(&rows));
+        rows
+    };
+    Ok(rows
+        .iter()
+        .rev()
+        .find(|row| row.child == Some(child))
+        .map(|row| (row.status, row.summary.clone())))
 }

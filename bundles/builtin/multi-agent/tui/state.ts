@@ -183,10 +183,11 @@ export function buildSubagentRows(
   // Fallback / enrichment from context.sessions child rows of the active session.
   const activeId = context.session?.id;
   if (activeId && context.sessions?.items) {
-    const parentSession = context.sessions.items.find((s) => s.id === activeId);
+    const sessionById = new Map(context.sessions.items.map((item) => [item.id, item]));
+    const parentSession = sessionById.get(activeId);
     for (const member of parentSession?.members ?? []) {
       if (!member.child || bySession.has(member.child)) continue;
-      const childSession = context.sessions.items.find((s) => s.id === member.child);
+      const childSession = sessionById.get(member.child);
       const handle = member.handle;
       const agent = member.agent || childSession?.agent || "subagent";
       const archived = childSession?.archived === true;

@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -30,6 +30,34 @@ use super::{
 type WirePacket<M> = Packet<M, AttachmentData>;
 type Reply<M> = Result<WirePacket<M>, CallError>;
 
+const MAP_SHARDS: usize = 16;
+
+struct ShardedMap<V>([Mutex<HashMap<u64, V>>; MAP_SHARDS]);
+
+impl<V> ShardedMap<V> {
+    fn new() -> Self {
+        Self(std::array::from_fn(|_| Mutex::new(HashMap::new())))
+    }
+
+    fn shard(&self, key: u64) -> &Mutex<HashMap<u64, V>> {
+        &self.0[(key as usize) & (MAP_SHARDS - 1)]
+    }
+
+    fn insert(&self, key: u64, value: V) {
+        lock(self.shard(key)).insert(key, value);
+    }
+
+    fn remove(&self, key: u64) -> Option<V> {
+        lock(self.shard(key)).remove(&key)
+    }
+}
+
+impl<V: Clone> ShardedMap<V> {
+    fn get(&self, key: u64) -> Option<V> {
+        lock(self.shard(key)).get(&key).cloned()
+    }
+}
+
 /// Choose the providers exported by a native bundle.
 pub trait Providers: Send + Sync + 'static {
     /// Control-plane OAuth state for this bundle.
@@ -41,9 +69,9 @@ pub trait Providers: Send + Sync + 'static {
 
 /// Generation-local state, released by the matching ABI calls.
 pub struct ProviderBundle<P: Providers> {
-    protocols: Mutex<Vec<Arc<dyn Protocol>>>,
-    encoders: Mutex<HashMap<u64, Arc<Mutex<Encoder>>>>,
-    decoders: Mutex<HashMap<u64, Arc<Mutex<DecodeSession>>>>,
+    protocols: RwLock<Vec<Arc<dyn Protocol>>>,
+    encoders: ShardedMap<Arc<Mutex<Encoder>>>,
+    decoders: ShardedMap<Arc<Mutex<DecodeSession>>>,
     next: AtomicU64,
     flows: Mutex<HashMap<u64, P::Auth>>,
 }
@@ -51,17 +79,20 @@ pub struct ProviderBundle<P: Providers> {
 impl<P: Providers> BundleAuthor for ProviderBundle<P> {
     fn new() -> Self {
         Self {
-            protocols: Mutex::new(P::protocols("")),
-            encoders: Mutex::default(),
-            decoders: Mutex::default(),
+            protocols: RwLock::new(P::protocols("")),
+            encoders: ShardedMap::new(),
+            decoders: ShardedMap::new(),
             next: AtomicU64::new(1),
             flows: Mutex::default(),
         }
     }
 
     fn describe(&self) -> h::DescribeResponse {
-        let mut description = h::DescribeResponse::default();
-        for (index, codec) in lock(&self.protocols).iter().enumerate() {
+        let mut description = h::DescribeResponse {
+            concurrency: h::Concurrency::Concurrent as i32,
+            ..Default::default()
+        };
+        for (index, codec) in read_lock(&self.protocols).iter().enumerate() {
             let handle = index as u64 + 1;
             description.exports.push(export(
                 "hya.native.v3.provider.Protocol",
@@ -132,7 +163,7 @@ impl<P: Providers> BundleAuthor for ProviderBundle<P> {
     }
 
     fn negotiate(&self, context: &NegotiateContext) -> Result<(), CallError> {
-        *lock(&self.protocols) = P::protocols(&context.host_version);
+        *write_lock(&self.protocols) = P::protocols(&context.host_version);
         Ok(())
     }
 
@@ -150,6 +181,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn export(interface: &str, interface_id: u32, handle: u64, name: &str) -> h::Export {
     h::Export {
         interface: interface.into(),
@@ -164,7 +205,7 @@ fn export(interface: &str, interface_id: u32, handle: u64, name: &str) -> h::Exp
 impl<P: Providers> ProviderBundle<P> {
     fn protocol(&self, handle: u64) -> Result<Arc<dyn Protocol>, CallError> {
         let index = handle.checked_sub(1).ok_or(STATUS_INVALID_ARGUMENT)?;
-        lock(&self.protocols)
+        read_lock(&self.protocols)
             .get(index as usize)
             .cloned()
             .ok_or_else(|| STATUS_NOT_FOUND.into())
@@ -614,8 +655,80 @@ fn bare_model(model: &ModelRef) -> &str {
 
 struct DecodeSession {
     decoder: Box<dyn Decoder>,
+    session: SessionId,
+    session_str: String,
     conduit: u64,
     seq: u64,
+}
+
+fn push_coalesced(events: &mut Vec<hya_bundle_sdk::Event>, incoming: Vec<hya_bundle_sdk::Event>) {
+    use hya_bundle_sdk::Event;
+    for event in incoming {
+        match (events.last_mut(), &event) {
+            (
+                Some(Event::TextDelta {
+                    session: prev_s,
+                    message: prev_m,
+                    part: prev_p,
+                    delta: prev_d,
+                }),
+                Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta,
+                },
+            ) if prev_s == session && prev_m == message && prev_p == part => {
+                prev_d.push_str(delta);
+                continue;
+            }
+            (
+                Some(Event::ReasoningDelta {
+                    session: prev_s,
+                    message: prev_m,
+                    part: prev_p,
+                    delta: prev_d,
+                }),
+                Event::ReasoningDelta {
+                    session,
+                    message,
+                    part,
+                    delta,
+                },
+            ) if prev_s == session && prev_m == message && prev_p == part => {
+                prev_d.push_str(delta);
+                continue;
+            }
+            (
+                Some(Event::ToolInputDelta {
+                    session: prev_s,
+                    message: prev_m,
+                    part: prev_p,
+                    call: prev_c,
+                    name: prev_n,
+                    delta: prev_d,
+                }),
+                Event::ToolInputDelta {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name,
+                    delta,
+                },
+            ) if prev_s == session
+                && prev_m == message
+                && prev_p == part
+                && prev_c == call
+                && prev_n == name =>
+            {
+                prev_d.push_str(delta);
+                continue;
+            }
+            _ => {}
+        }
+        events.push(event);
+    }
 }
 
 fn frames(
@@ -626,7 +739,7 @@ fn frames(
     let input = &request.message;
     let mut push = |bytes: &[u8]| -> Result<(), CallError> {
         let data = std::str::from_utf8(bytes).map_err(codec_error)?;
-        events.extend(decoder.push(data).map_err(codec_error)?);
+        push_coalesced(events, decoder.push(data).map_err(codec_error)?);
         Ok(())
     };
     match (&input.data, &input.frame_offsets) {
@@ -659,7 +772,7 @@ fn frames(
         _ => return Err(STATUS_INVALID_ARGUMENT.into()),
     }
     if input.eof {
-        events.extend(decoder.finish().map_err(codec_error)?);
+        push_coalesced(events, decoder.finish().map_err(codec_error)?);
     }
     Ok(())
 }
@@ -675,10 +788,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         let existing = request.message.encoder;
         let handle = existing.unwrap_or_else(|| self.next());
         let entry = match existing {
-            Some(handle) => lock(&self.encoders)
-                .get(&handle)
-                .cloned()
-                .ok_or(STATUS_NOT_FOUND)?,
+            Some(handle) => self.encoders.get(handle).ok_or(STATUS_NOT_FOUND)?,
             None => Arc::new(Mutex::new(Encoder {
                 protocol: input.handle,
                 ..Default::default()
@@ -723,7 +833,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         let result = encoder.render(codec.as_ref(), input, &fields)?;
         drop(encoder);
         if existing.is_none() {
-            lock(&self.encoders).insert(handle, entry);
+            self.encoders.insert(handle, entry);
         }
         Ok(Packet {
             message: p::EncodeResponse {
@@ -739,7 +849,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         _: &CallContext<'_>,
         request: WirePacket<p::ReleaseEncoderRequest>,
     ) -> Reply<w::Empty> {
-        lock(&self.encoders).remove(&request.message.encoder);
+        self.encoders.remove(request.message.encoder);
         Ok(Packet::new(w::Empty {}))
     }
 
@@ -750,8 +860,10 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
     ) -> Reply<p::OpenDecoderResponse> {
         let input = request.message;
         let codec = self.protocol(input.handle)?;
+        let session = input.session.parse::<SessionId>().map_err(codec_error)?;
+        let session_str = session.to_string();
         let decoder = codec.decoder(
-            input.session.parse::<SessionId>().map_err(codec_error)?,
+            session,
             input.message_id.parse::<MessageId>().map_err(codec_error)?,
             input
                 .reasoning_effort
@@ -770,10 +882,12 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
             })?
             .id();
         let handle = self.next();
-        lock(&self.decoders).insert(
+        self.decoders.insert(
             handle,
             Arc::new(Mutex::new(DecodeSession {
                 decoder,
+                session,
+                session_str,
                 conduit,
                 seq: 0,
             })),
@@ -790,10 +904,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         request: WirePacket<p::DecodeReadRequest>,
     ) -> Reply<p::DecodeReadResponse> {
         let handle = request.message.decoder;
-        let entry = lock(&self.decoders)
-            .get(&handle)
-            .cloned()
-            .ok_or(STATUS_NOT_FOUND)?;
+        let entry = self.decoders.get(handle).ok_or(STATUS_NOT_FOUND)?;
         let (conduit, mut batch, decoded) = {
             let mut session = lock(&entry);
             if session.conduit != request.message.durable_conduit {
@@ -808,7 +919,11 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
                 let mut output = Packet::new(());
                 let event = conversion::encode_event(&mut output, &event)?;
                 let envelope = w::Envelope {
-                    session: bound.to_string(),
+                    session: if bound == session.session {
+                        session.session_str.clone()
+                    } else {
+                        bound.to_string()
+                    },
                     event: Some(event),
                     ..Default::default()
                 };
@@ -849,7 +964,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         context: &CallContext<'_>,
         request: WirePacket<p::ReleaseDecoderRequest>,
     ) -> Reply<w::Empty> {
-        let session = lock(&self.decoders).remove(&request.message.decoder);
+        let session = self.decoders.remove(request.message.decoder);
         if let Some(session) = session {
             context.conduit(lock(&session).conduit)?.close()?;
         }
@@ -1172,6 +1287,79 @@ mod tests {
                 .payload
                 .windows(b"valid prefix".len())
                 .any(|part| part == b"valid prefix")
+        );
+    }
+
+    #[test]
+    fn describe_declares_concurrent_execution() {
+        let bundle = ProviderBundle::<Responses>::new();
+        assert_eq!(
+            bundle.describe().concurrency,
+            h::Concurrency::Concurrent as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_read_coalesces_consecutive_text_deltas() {
+        let bundle = ProviderBundle::<Responses>::new();
+        let host = TestHost::new("hya/provider-openai");
+        let context = host.context();
+        let decoder = bundle
+            .open_decoder(
+                &context,
+                Packet::new(p::OpenDecoderRequest {
+                    handle: 1,
+                    session: SessionId::new().to_string(),
+                    message_id: MessageId::new().to_string(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .message;
+        let mut request = Packet::new(p::DecodeReadRequest {
+            decoder: decoder.decoder,
+            durable_conduit: decoder.durable_conduit,
+            ..Default::default()
+        });
+        let f1 = br#"{"type":"response.output_text.delta","delta":"hello "}"#;
+        let f2 = br#"{"type":"response.output_text.delta","delta":"world"}"#;
+        let f3 = br#"{"type":"response.output_text.delta","delta":"!"}"#;
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for frame in [f1.as_slice(), f2.as_slice(), f3.as_slice()] {
+            data.extend_from_slice(frame);
+            offsets.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        }
+        request.message.data = Some(
+            request
+                .attach(AttachmentData {
+                    media: MEDIA_TEXT,
+                    bytes: data,
+                })
+                .unwrap(),
+        );
+        request.message.frame_offsets = Some(
+            request
+                .attach(AttachmentData {
+                    media: MEDIA_OPAQUE,
+                    bytes: offsets,
+                })
+                .unwrap(),
+        );
+        let reply = bundle.decode_read(&context, request).await.unwrap().message;
+        // TextStart + 1 coalesced TextDelta (instead of 3 separate TextDeltas).
+        assert_eq!(reply.records_emitted, 2);
+        let events = host
+            .receive_stream(decoder.durable_conduit, decoder.decoder, 2)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events[1]
+                .payload
+                .windows(b"hello world!".len())
+                .any(|part| part == b"hello world!")
         );
     }
 }

@@ -7,11 +7,35 @@ use hya_bundle_sdk::{CallContext, CallError};
 /// Hardcoded subagent recursion depth limit (ADR-0015): root -> child -> grandchild.
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 
+/// Default concurrent provider stream cap for depth-0 (foreground root)
+/// sessions when the host has no explicit `[admission].streams` override.
+/// Aligned with `hya-backend`'s `StreamGovernorPolicy::default()`.
+pub const DEFAULT_DEPTH0_STREAMS: u32 = 64;
+
+/// CPU-scaled stream capacities for depth tiers `0`, `1`, and `2+`.
+///
+/// Depth 0 (foreground root sessions) defaults to [`DEFAULT_DEPTH0_STREAMS`]
+/// (`64`), while depth-1 (`(cpus * 8).clamp(16, 256)`) and depth-2+
+/// (`(cpus * 6).clamp(12, 128)`) subagent tiers match physical CPU capacity
+/// so 200+ concurrent subagents queue cleanly without saturating low-core hosts.
+/// Any explicit host `[admission].streams` override takes precedence.
+#[must_use]
+pub fn stream_tier_capacities() -> [u32; 3] {
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get() as u32)
+        .unwrap_or(2);
+    [
+        DEFAULT_DEPTH0_STREAMS,
+        cpus.saturating_mul(8).clamp(16, 256),
+        cpus.saturating_mul(6).clamp(12, 128),
+    ]
+}
+
 /// Configure isolated host pools so recursive depth-1 and depth-2 turns
 /// cannot exhaust each other's stream capacity. The host applies its own
 /// configured capacities when an override is present.
 pub async fn configure_streams(host: &CallContext<'_>) -> Result<(), CallError> {
-    let capacities = [28, 50, 50];
+    let capacities = stream_tier_capacities();
     let tiers = capacities
         .into_iter()
         .enumerate()

@@ -10,7 +10,7 @@ use crate::runtime_types::{
     HostError, HostRuntime, ResolvedModelRoute, TurnAdmission, TurnRouteOutcome, TurnStart,
     TurnStartRequest,
 };
-use hya_bundle_sdk::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
+use hya_bundle_sdk::{ActorClaim, FinishCause, FinishReason, MemberId, MessageId, Role, SessionId};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +38,8 @@ struct WakeAdmission {
     prompt: WakePrompt,
     task_label: String,
     mark_running: bool,
+    parent: Option<SessionId>,
+    member_id: Option<MemberId>,
     started_ms: Option<u64>,
     heartbeat: Option<hya_bundle_sdk::Event>,
     coalesced: Arc<AtomicBool>,
@@ -73,6 +75,8 @@ impl TurnAdmission for WakeAdmission {
             &self.prompt,
             &self.task_label,
             self.mark_running,
+            self.parent,
+            self.member_id,
             self.heartbeat.as_ref(),
         )
         .await?
@@ -88,6 +92,9 @@ impl TurnAdmission for WakeAdmission {
             return Ok(None);
         };
         slot.cursor = slot.cursor.max(self.inbox_len);
+        if self.mark_running {
+            slot.marked_running = true;
+        }
         // Liveness moves only for an admitted turn.
         if let Some(started_ms) = self.started_ms {
             slot.last_activity = Some(started_ms);
@@ -187,6 +194,9 @@ pub(crate) type Directive = (String, String);
 pub(crate) struct RunPlan {
     handle: String,
     is_main: bool,
+    parent: Option<SessionId>,
+    member_id: Option<MemberId>,
+    mark_running: bool,
     cursor: u64,
     synth: bool,
     initial: Option<Directive>,
@@ -506,6 +516,9 @@ impl Team {
         let plan = RunPlan {
             handle: slot.handle.clone(),
             is_main: slot.is_main,
+            parent: slot.parent,
+            member_id: slot.member_id,
+            mark_running: !slot.is_main && !slot.marked_running,
             cursor: slot.cursor,
             synth: std::mem::take(&mut slot.synth_pending),
             initial: slot.initial.take(),
@@ -579,6 +592,9 @@ impl Team {
         let RunPlan {
             handle,
             is_main,
+            parent,
+            member_id,
+            mark_running,
             mut cursor,
             synth,
             initial,
@@ -742,7 +758,9 @@ impl Team {
             inbox_len,
             prompt,
             task_label,
-            mark_running: !is_main,
+            mark_running,
+            parent,
+            member_id,
             started_ms,
             heartbeat,
             coalesced: Arc::clone(&coalesced),

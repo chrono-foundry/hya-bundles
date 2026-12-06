@@ -109,13 +109,16 @@ impl HandleRng for SplitMix64 {
 /// pair from a random start; the numbered last resort only exists so the
 /// function is total (it needs every one of the ~175k pairs taken).
 pub fn mint_leaf(prefix: &str, taken: &BTreeSet<String>, rng: &mut dyn HandleRng) -> String {
+    mint_leaf_with(prefix, |leaf| !taken.contains(leaf), rng)
+}
+
+fn mint_leaf_with(prefix: &str, free: impl Fn(&String) -> bool, rng: &mut dyn HandleRng) -> String {
     let names = operator_names();
     let count = names.len();
-    let free = |leaf: &String| !taken.contains(leaf);
     if count == 0 {
         return (1..)
             .map(|ordinal| format!("{prefix}-{ordinal}"))
-            .find(free)
+            .find(&free)
             .unwrap_or_default();
     }
     let single = |index: usize| format!("{prefix}-{}", names[index]);
@@ -151,7 +154,7 @@ pub fn mint_leaf(prefix: &str, taken: &BTreeSet<String>, rng: &mut dyn HandleRng
     }
     (1..)
         .map(|ordinal| format!("{}-{ordinal}", pair(0, count.min(2) - 1)))
-        .find(free)
+        .find(&free)
         .unwrap_or_default()
 }
 
@@ -212,7 +215,7 @@ impl HandleNamer {
         self: &Arc<Self>,
         root: SessionId,
         prefix: &str,
-        taken: BTreeSet<String>,
+        taken: &BTreeSet<String>,
     ) -> HandleReservation {
         HandleReservation {
             leaf: self.mint(root, prefix, taken),
@@ -223,11 +226,14 @@ impl HandleNamer {
 
     /// Mint and reserve a leaf for `prefix` in `root`'s team; `taken` holds the
     /// team's durable leaves.
-    pub fn mint(&self, root: SessionId, prefix: &str, mut taken: BTreeSet<String>) -> String {
+    pub fn mint(&self, root: SessionId, prefix: &str, taken: &BTreeSet<String>) -> String {
         let mut minted = lock(&self.minted);
         let reserved = minted.entry(root).or_default();
-        taken.extend(reserved.iter().cloned());
-        let leaf = mint_leaf(prefix, &taken, lock(&self.rng).as_mut());
+        let leaf = mint_leaf_with(
+            prefix,
+            |candidate| !taken.contains(candidate) && !reserved.contains(candidate),
+            lock(&self.rng).as_mut(),
+        );
         reserved.insert(leaf.clone());
         leaf
     }

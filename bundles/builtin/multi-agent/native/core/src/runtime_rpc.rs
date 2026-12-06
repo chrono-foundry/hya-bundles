@@ -3,14 +3,16 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_bundle_sdk::conversion::{decode_body, decode_projection, encode_event, json, model_ref};
 use hya_bundle_sdk::dispatch::host::{bundle_storage, session_store};
 use hya_bundle_sdk::status::*;
 use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{ActorClaim, Envelope, OwnerRunId, Projection, SessionId};
+use hya_bundle_sdk::{ActorClaim, Envelope, EventSeq, OwnerRunId, Projection, SessionId};
 use hya_bundle_sdk::{
     AttachmentData, CallContext, CallError, Method, Packet, ServiceTask, WireMessage,
 };
@@ -23,8 +25,150 @@ type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 type Job = Box<dyn for<'a> FnOnce(&'a CallContext<'a>) -> JobFuture<'a> + Send>;
 
+const RPC_SHARDS: usize = 16;
+const RPC_SHARD_QUEUE_CAP: usize = 64;
+const RPC_SHARD_MAX_INFLIGHT: usize = 64;
+const RPC_SHARD_DRAIN_QUOTA: usize = 8;
+const EVENT_BUS_CAPACITY: usize = 16_384;
+
+/// Drive one bounded, fair RPC shard worker.
+///
+/// - Enforces a hard `max_inflight` cap on `FuturesUnordered` (disabling
+///   receives while saturated so callers experience backpressure via the
+///   bounded `mpsc::Receiver`).
+/// - Caps per-iteration receives to `drain_quota` so bursts never starve
+///   in-flight completions or caller cancellations.
+/// - Strictly alternates priority between accepting new work and polling
+///   in-flight futures when both are ready, while always prioritizing host
+///   cancellation first.
+async fn run_shard_loop<T, Fut>(
+    cancel: &CancellationToken,
+    mut jobs: mpsc::Receiver<T>,
+    max_inflight: usize,
+    drain_quota: usize,
+    mut start: impl FnMut(T) -> Fut,
+) where
+    Fut: Future<Output = ()> + Unpin,
+{
+    let max_inflight = max_inflight.max(1);
+    let drain_quota = drain_quota.max(1);
+    let mut running = FuturesUnordered::<Fut>::new();
+    let mut jobs_closed = false;
+    let mut accept_next = true;
+
+    let push_batch = |first: Option<T>,
+                      jobs: &mut mpsc::Receiver<T>,
+                      running: &mut FuturesUnordered<Fut>,
+                      jobs_closed: &mut bool,
+                      start: &mut dyn FnMut(T) -> Fut| {
+        let Some(job) = first else {
+            *jobs_closed = true;
+            return;
+        };
+        running.push(start(job));
+        let mut taken = 1;
+        while taken < drain_quota && running.len() < max_inflight {
+            match jobs.try_recv() {
+                Ok(next) => {
+                    running.push(start(next));
+                    taken += 1;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    *jobs_closed = true;
+                    break;
+                }
+            }
+        }
+    };
+
+    let drain_ready_completions = |running: &mut FuturesUnordered<Fut>| {
+        let mut completed = 1;
+        while completed < drain_quota && !cancel.is_cancelled() && !running.is_empty() {
+            match running.next().now_or_never() {
+                Some(Some(())) => completed += 1,
+                Some(None) | None => break,
+            }
+        }
+    };
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let can_accept = !jobs_closed && running.len() < max_inflight;
+        if !can_accept && running.is_empty() {
+            break;
+        }
+        if can_accept && !running.is_empty() {
+            if accept_next {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    first = jobs.recv() => {
+                        push_batch(first, &mut jobs, &mut running, &mut jobs_closed, &mut start);
+                        accept_next = false;
+                    }
+                    _ = running.next() => {
+                        drain_ready_completions(&mut running);
+                        accept_next = true;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = running.next() => {
+                        drain_ready_completions(&mut running);
+                        accept_next = true;
+                    }
+                    first = jobs.recv() => {
+                        push_batch(first, &mut jobs, &mut running, &mut jobs_closed, &mut start);
+                        accept_next = false;
+                    }
+                }
+            }
+        } else if can_accept {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                first = jobs.recv() => {
+                    push_batch(first, &mut jobs, &mut running, &mut jobs_closed, &mut start);
+                    accept_next = false;
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                _ = running.next() => {
+                    drain_ready_completions(&mut running);
+                    accept_next = true;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct ServiceTasks(Vec<ServiceTask>);
+
+impl ServiceTasks {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.iter().any(ServiceTask::is_finished)
+    }
+
+    pub(crate) async fn stop(self) -> Result<(), CallError> {
+        let results = futures::future::join_all(self.0.into_iter().map(ServiceTask::stop)).await;
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Runtime {
-    work: mpsc::UnboundedSender<Job>,
+    work: Vec<mpsc::Sender<Job>>,
+    next_shard: AtomicUsize,
     encoding: w::Encoding,
     admissions: Admissions,
     events: broadcast::Sender<Envelope>,
@@ -35,63 +179,92 @@ impl Runtime {
         context: &CallContext<'_>,
         end: u64,
         hooks: Arc<crate::MultiAgentHooks>,
-    ) -> Result<(Arc<Self>, ServiceTask), CallError> {
-        let (work, mut jobs) = mpsc::unbounded_channel::<Job>();
+    ) -> Result<(Arc<Self>, ServiceTasks), CallError> {
         let event_conduit = subscribe_events(context).await?;
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = broadcast::channel(EVENT_BUS_CAPACITY);
         let event_sender = events.clone();
-        let task = context.spawn_service(move |host| {
+        let mut tasks = Vec::with_capacity(RPC_SHARDS + 2);
+
+        let event_hooks = hooks.clone();
+        tasks.push(context.spawn_service(move |host| {
             Box::pin(async move {
-                let mut running = FuturesUnordered::<JobFuture<'_>>::new();
-                let event_hooks = hooks.clone();
-                running.push(Box::pin(async move {
-                    let mut id = event_conduit;
-                    loop {
-                        match pump_events(host, id, &event_sender, &event_hooks).await {
-                            Err(err) if matches!(err.code, STATUS_CLOSED | STATUS_DATA_LOSS) => {}
-                            Err(err) => {
-                                tracing::error!(%err, "supervisor event conduit stopped");
-                                return;
-                            }
-                            Ok(()) => return,
-                        }
-                        match subscribe_events(host).await {
-                            Ok(conduit) => {
-                                id = conduit;
-                                event_hooks.event_gap();
-                            }
-                            Err(err) => {
-                                tracing::error!(%err, "supervisor event conduit could not resume");
-                                return;
-                            }
-                        }
-                    }
-                }));
-                running.push(Box::pin(async move {
-                    if let Err(err) = pump_session_end(host, end, hooks).await {
-                        tracing::error!(%err, "session-end conduit stopped");
-                    }
-                }));
+                let mut id = event_conduit;
                 loop {
-                    tokio::select! {
+                    let result = tokio::select! {
                         biased;
-                        () = host.cancellation().cancelled() => break,
-                        _ = running.next(), if !running.is_empty() => {}
-                        Some(job) = jobs.recv() => running.push(job(host)),
-                        else => break,
+                        () = host.cancellation().cancelled() => return Ok(()),
+                        result = pump_events(host, id, &event_sender, &event_hooks) => result,
+                    };
+                    match result {
+                        Err(err) if matches!(err.code, STATUS_CLOSED | STATUS_DATA_LOSS) => {}
+                        Err(err) => {
+                            tracing::error!(%err, "supervisor event conduit stopped");
+                            return Ok(());
+                        }
+                        Ok(()) => return Ok(()),
+                    }
+                    let resumed = tokio::select! {
+                        biased;
+                        () = host.cancellation().cancelled() => return Ok(()),
+                        resumed = subscribe_events(host) => resumed,
+                    };
+                    match resumed {
+                        Ok(conduit) => {
+                            id = conduit;
+                            event_hooks.event_gap();
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "supervisor event conduit could not resume");
+                            return Ok(());
+                        }
+                    }
+                }
+            })
+        })?);
+
+        tasks.push(context.spawn_service(move |host| {
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = host.cancellation().cancelled() => {}
+                    result = pump_session_end(host, end, hooks) => {
+                        if let Err(err) = result {
+                            tracing::error!(%err, "session-end conduit stopped");
+                        }
                     }
                 }
                 Ok(())
             })
-        })?;
+        })?);
+
+        let mut work = Vec::with_capacity(RPC_SHARDS);
+        for _ in 0..RPC_SHARDS {
+            let (tx, jobs) = mpsc::channel::<Job>(RPC_SHARD_QUEUE_CAP);
+            work.push(tx);
+            tasks.push(context.spawn_service(move |host| {
+                Box::pin(async move {
+                    run_shard_loop(
+                        host.cancellation(),
+                        jobs,
+                        RPC_SHARD_MAX_INFLIGHT,
+                        RPC_SHARD_DRAIN_QUOTA,
+                        |job| job(host),
+                    )
+                    .await;
+                    Ok(())
+                })
+            })?);
+        }
+
         Ok((
             Arc::new(Self {
                 work,
+                next_shard: AtomicUsize::new(0),
                 encoding: context.encoding(),
                 admissions: Arc::default(),
                 events,
             }),
-            task,
+            ServiceTasks(tasks),
         ))
     }
 
@@ -101,18 +274,43 @@ impl Runtime {
         packet: Packet<I, AttachmentData>,
     ) -> Result<Packet<O, AttachmentData>, HostError> {
         let (mut reply, answer) = oneshot::channel::<Reply<O>>();
-        self.work
-            .send(Box::new(move |host| {
-                Box::pin(async move {
-                    let client = host.host();
-                    let result = tokio::select! {
-                        result = client.call(method, packet) => result,
-                        () = reply.closed() => return,
-                    };
-                    let _ = reply.send(result);
-                })
-            }))
-            .map_err(|_| HostError::Cancelled)?;
+        let job: Job = Box::new(move |host| {
+            Box::pin(async move {
+                if reply.is_closed() {
+                    return;
+                }
+                let client = host.host();
+                let result = tokio::select! {
+                    biased;
+                    () = reply.closed() => return,
+                    result = client.call(method, packet) => result,
+                };
+                let _ = reply.send(result);
+            })
+        });
+        let start = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.work.len();
+        let mut pending = Some(job);
+        for offset in 0..self.work.len() {
+            let Some(next) = pending.take() else {
+                break;
+            };
+            let idx = (start + offset) % self.work.len();
+            match self.work[idx].try_send(next) {
+                Ok(()) => break,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    pending = Some(returned);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(HostError::Cancelled);
+                }
+            }
+        }
+        if let Some(job) = pending {
+            self.work[start]
+                .send(job)
+                .await
+                .map_err(|_| HostError::Cancelled)?;
+        }
         answer
             .await
             .map_err(|_| HostError::Cancelled)?
@@ -268,11 +466,38 @@ impl HostSessionStore for Runtime {
         }
     }
 
+    async fn read_session_header(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        let mut reply = self
+            .call(
+                session_store::READ_PROJECTION,
+                Packet::new(h::ReadProjectionRequest {
+                    session: session.to_string(),
+                    field_mask: Some(w::FieldMask {
+                        paths: ["session", "last_seq"].map(str::to_owned).into(),
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let view = required(reply.message.projection.take(), "projection")?;
+        Ok(Arc::new(decode_projection(&reply, view, self.encoding)?))
+    }
+
     async fn read_extension_state(
         &self,
         session: SessionId,
         bundle: &str,
     ) -> Result<Option<Value>, HostError> {
+        self.read_extension_state_with_seq(session, bundle)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn read_extension_state_with_seq(
+        &self,
+        session: SessionId,
+        bundle: &str,
+    ) -> Result<(Option<Value>, EventSeq), HostError> {
         let reply = self
             .call(
                 session_store::READ_EXTENSION_STATE,
@@ -283,7 +508,8 @@ impl HostSessionStore for Runtime {
                 }),
             )
             .await?;
-        Ok(decode_body(&reply, &reply.message.value)?)
+        let seq = EventSeq(reply.message.revision);
+        Ok((decode_body(&reply, &reply.message.value)?, seq))
     }
 
     async fn session_metadata(
@@ -1037,7 +1263,7 @@ impl HostExtensionRegistry for Runtime {
                 session,
                 required(row.event.clone(), "prepared event")?,
             )?;
-            let grant = required(row.capability.clone(), "prepared event capability")?;
+            let grant = required(row.capability, "prepared event capability")?;
             prepared.push((session, event, grant));
         }
         Ok(BundleApiResult {
@@ -1046,6 +1272,19 @@ impl HostExtensionRegistry for Runtime {
             body: decode_body(&reply, &result.body)?.unwrap_or(Value::Null),
             prepared,
         })
+    }
+
+    async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
+        let reply = self
+            .call(
+                extension_registry::HAS_HOOK,
+                Packet::new(h::HasHookRequest {
+                    session: session.map(|id| id.to_string()),
+                    point: point.into(),
+                }),
+            )
+            .await?;
+        Ok(reply.message.present)
     }
 
     async fn invoke_hook(
@@ -1121,7 +1360,7 @@ async fn subscribe_events(host: &CallContext<'_>) -> Result<u64, CallError> {
             event_bus::SUBSCRIBE,
             Packet::new(h::SubscribeRequest {
                 filter: Some(w::stream::EventFilter {
-                    event_kinds: ["extension", "message_finished", "tool_result", "error"]
+                    event_kinds: ["extension", "message_finished", "error"]
                         .map(str::to_owned)
                         .into(),
                     ..Default::default()
@@ -1194,5 +1433,198 @@ async fn pump_session_end(
                 hooks.session_end(NativeSessionLifecycleInput { session });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shard_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn shard_loop_enforces_inflight_and_queue_bounds() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel::<Pin<Box<dyn Future<Output = ()> + Send>>>(4);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+
+        let worker = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                run_shard_loop(&cancel, rx, 4, 2, |fut| fut).await;
+            }
+        });
+
+        let make_job = || {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            let release = Arc::clone(&release);
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                release.notified().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            });
+            fut
+        };
+
+        // First 4 jobs fill max_inflight.
+        for _ in 0..4 {
+            tx.send(make_job()).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Next 4 jobs fill the bounded channel queue (cap = 4).
+        for _ in 0..4 {
+            tx.try_send(make_job()).unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(peak.load(Ordering::SeqCst), 4, "in-flight cap exceeded");
+
+        // 9th job MUST hit backpressure (Full) while 4 are in-flight and 4 are queued.
+        assert!(
+            matches!(
+                tx.try_send(make_job()),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "expected bounded queue backpressure"
+        );
+
+        // Release both waves and drop sender so worker drains all 8 and exits cleanly.
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while completed.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            while active.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            4,
+            "in-flight cap exceeded on second wave"
+        );
+        release.notify_waiters();
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn shard_loop_polls_completions_and_cancellations_fairly_under_sustained_enqueue() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel::<Pin<Box<dyn Future<Output = ()> + Send>>>(16);
+        let worker = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                run_shard_loop(&cancel, rx, 16, 4, |fut| fut).await;
+            }
+        });
+
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let flooded = Arc::new(AtomicUsize::new(0));
+        let producer = tokio::spawn({
+            let tx = tx.clone();
+            let stop_flood = Arc::clone(&stop_flood);
+            let flooded = Arc::clone(&flooded);
+            async move {
+                while !stop_flood.load(Ordering::Acquire) {
+                    let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async {
+                        tokio::task::yield_now().await;
+                    });
+                    if tx.send(fut).await.is_err() {
+                        break;
+                    }
+                    flooded.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Wait until the producer is actively flooding the shard.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while flooded.load(Ordering::Relaxed) < 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. Submit 8 ready-to-complete RPCs while flood is ongoing; all must complete promptly.
+        let mut replies = Vec::new();
+        for i in 0..8_usize {
+            let (reply_tx, reply_rx) = oneshot::channel::<usize>();
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                tokio::task::yield_now().await;
+                let _ = reply_tx.send(i);
+            });
+            tx.send(fut).await.unwrap();
+            replies.push((i, reply_rx));
+        }
+
+        // 2. Submit 4 cancellable RPCs whose callers immediately drop their receivers;
+        //    all must observe `reply.closed()` and exit promptly under flood.
+        let cancelled_observed = Arc::new(AtomicUsize::new(0));
+        for _ in 0..4 {
+            let (mut reply_tx, reply_rx) = oneshot::channel::<()>();
+            let cancelled_observed = Arc::clone(&cancelled_observed);
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = reply_tx.closed() => {
+                        cancelled_observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    () = std::future::pending::<()>() => {}
+                }
+            });
+            tx.send(fut).await.unwrap();
+            drop(reply_rx);
+        }
+
+        for (expected, rx) in replies {
+            let got = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .expect("in-flight completion starved under sustained enqueue")
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cancelled_observed.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("caller cancellation starved under sustained enqueue");
+
+        // 3. Host cancellation must exit the shard worker promptly even while the flood runs.
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("host cancellation starved under sustained enqueue")
+            .unwrap();
+
+        stop_flood.store(true, Ordering::Release);
+        drop(tx);
+        let _ = producer.await;
     }
 }

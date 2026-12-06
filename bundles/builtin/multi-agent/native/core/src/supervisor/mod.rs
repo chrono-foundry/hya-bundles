@@ -115,6 +115,8 @@ pub struct Supervisor {
     handoff_max_tokens: std::sync::atomic::AtomicU32,
     /// Whether `hya/agent-channels` was loaded at start.
     channels: AtomicBool,
+    /// Whether the supervisor's event bus stream has closed.
+    pub(crate) bus_closed: AtomicBool,
     pub(crate) namer: Arc<HandleNamer>,
     teams: Mutex<HashMap<SessionId, Arc<Team>>>,
     /// Member session -> its team, including killed generations.
@@ -156,6 +158,7 @@ impl Supervisor {
                 crate::handoff::DEFAULT_HANDOFF_MAX_TOKENS,
             ),
             channels: AtomicBool::new(false),
+            bus_closed: AtomicBool::new(false),
             namer: Arc::new(HandleNamer::default()),
             teams: Mutex::new(HashMap::new()),
             episodes: Mutex::new(HashMap::new()),
@@ -256,6 +259,7 @@ impl Supervisor {
                 HostError::Unavailable("the host has no runtime owner id for claim fencing".into())
             })?;
         let bus = host.event_bus().subscribe().await?;
+        self.bus_closed.store(false, Ordering::Release);
         self.channels.store(
             mail::channels_loaded(host.as_ref()).await?,
             Ordering::Release,
@@ -360,13 +364,23 @@ impl Supervisor {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     supervisor.recover_event_gap();
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    supervisor.bus_closed.store(true, Ordering::Release);
+                    let teams: Vec<Arc<Team>> = lock(&supervisor.teams).values().cloned().collect();
+                    for team in teams {
+                        team.notify_waiters();
+                    }
+                    break;
+                }
             }
         }
     }
 
     pub(crate) fn recover_event_gap(&self) {
-        for team in lock(&self.teams).values() {
+        let teams: Vec<Arc<Team>> = lock(&self.teams).values().cloned().collect();
+        for team in teams {
+            team.lock().mirror.mark_dirty();
+            team.notify_waiters();
             team.enqueue(TeamEvent::Recover);
         }
     }
@@ -378,13 +392,36 @@ impl Supervisor {
             kind,
             payload,
         } = &envelope.event
-            && bundle == crate::model::CHANNELS_BUNDLE_ID
-            && kind == hya_bundle_team_contract::MAIL_CONSUMED_NOTICE_KIND
-            && let Ok(notice) =
-                serde_json::from_value::<crate::contract::MailConsumedNotice>(payload.clone())
-            && notice.incoming
         {
-            self.on_mail_consumed(*session, notice.mark);
+            if bundle == crate::model::BUNDLE_ID || bundle == crate::model::CHANNELS_BUNDLE_ID {
+                if let Some(team) = self.team(*session) {
+                    team.lock()
+                        .mirror
+                        .apply_root_extension(envelope.seq.0, bundle, kind, payload);
+                    if waiting::is_wait_relevant(bundle, kind) {
+                        team.notify_waiters();
+                    }
+                } else if let Some(team) = self.team_with_member(*session) {
+                    team.lock().mirror.apply_member_extension(
+                        *session,
+                        envelope.seq.0,
+                        bundle,
+                        kind,
+                        payload,
+                    );
+                    if waiting::is_member_wait_relevant(bundle, kind) {
+                        team.notify_waiters();
+                    }
+                }
+            }
+            if bundle == crate::model::CHANNELS_BUNDLE_ID
+                && kind == hya_bundle_team_contract::MAIL_CONSUMED_NOTICE_KIND
+                && let Ok(notice) =
+                    serde_json::from_value::<crate::contract::MailConsumedNotice>(payload.clone())
+                && notice.incoming
+            {
+                self.on_mail_consumed(*session, notice.mark);
+            }
         }
         if let Some((root, MailFact::Sent(mail))) = MailFact::from_event(&envelope.event) {
             if let Some(team) = lock(&self.teams).get(&root) {
@@ -411,6 +448,12 @@ impl Supervisor {
 
     pub(crate) fn team(&self, root: SessionId) -> Option<Arc<Team>> {
         lock(&self.teams).get(&root).cloned()
+    }
+
+    pub(crate) fn is_live_team(&self, team: &Team) -> bool {
+        lock(&self.teams)
+            .get(&team.root)
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), team))
     }
 
     /// A member's team (any generation), or the team a lead leads.
@@ -585,11 +628,15 @@ impl Supervisor {
         {
             return;
         }
+        state.mirror.mark_dirty();
         teams.remove(&team.root);
         for (session, slot) in &mut state.slots {
             let _ = slot.request_end(team, *session, Ending::Shutdown(FinishCause::Shutdown));
         }
         team.cancel.cancel();
+        drop(state);
+        drop(teams);
+        team.notify_waiters();
     }
 
     /// Hold sole ownership of root continuations until the guard drops.

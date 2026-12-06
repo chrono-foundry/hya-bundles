@@ -481,15 +481,16 @@ async fn host_stream_policy_counts_root_and_subagents_and_keeps_fixed_depth() {
         .await
         .unwrap();
     let policy = host.governor().unwrap();
+    let [root_cap, child_cap, grand_cap] = crate::governor::stream_tier_capacities();
     assert_eq!(MAX_SUBAGENT_DEPTH, 2);
-    assert_eq!(policy.total_capacity, 128);
-    assert_eq!(policy.tiers[0].reserved, 28);
+    assert_eq!(policy.total_capacity, root_cap + child_cap + grand_cap);
+    assert_eq!(policy.tiers[0].reserved, root_cap);
     assert_eq!(
         policy.tiers[1..]
             .iter()
             .map(|row| row.reserved)
             .sum::<u32>(),
-        100
+        child_cap + grand_cap
     );
 }
 
@@ -509,9 +510,10 @@ fn handle_namer_mints_unique_leaves_and_releases_reservations() {
 
     let namer = Arc::new(HandleNamer::new(Box::new(Fixed(2))));
     let root = SessionId::new();
+    let empty = BTreeSet::new();
     {
-        let r1 = namer.reserve(root, "hya-task", BTreeSet::new());
-        let r2 = namer.reserve(root, "hya-task", BTreeSet::new());
+        let r1 = namer.reserve(root, "hya-task", &empty);
+        let r2 = namer.reserve(root, "hya-task", &empty);
         assert_ne!(r1.leaf, r2.leaf);
         assert_eq!(namer.reserved_count(root), 2);
     }
