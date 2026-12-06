@@ -78,12 +78,15 @@ async fn generation(
     {
         return Ok(handoff_gen);
     }
+    let read_epoch = live_team.map(|live| live.lock().mirror.dirty_epoch);
     let (fresh, seq) = store::team_with_seq(host, session).await?;
     let state = if let Some(live) = live_team {
-        let (synced, dirty) = live
-            .lock()
-            .mirror
-            .sync_member_from_store(session, fresh, seq.0);
+        let (synced, dirty) = live.lock().mirror.sync_member_from_store(
+            session,
+            fresh,
+            seq.0,
+            read_epoch.unwrap_or_default(),
+        );
         *reloaded_behind |= dirty;
         synced
     } else {
@@ -220,11 +223,16 @@ impl Supervisor {
         } else {
             None
         };
+        let initial_epoch = live_team
+            .as_ref()
+            .map(|live| live.lock().mirror.dirty_epoch);
         let (initial_team, initial_seq) = store::team_with_seq(host.as_ref(), root).await?;
         if let Some(live) = &live_team {
-            live.lock()
-                .mirror
-                .sync_from_store(initial_team.clone(), initial_seq.0);
+            live.lock().mirror.sync_from_store(
+                initial_team.clone(),
+                initial_seq.0,
+                initial_epoch.unwrap_or_default(),
+            );
         }
         let caller_path = handle_in(&initial_team, root, caller)?;
         let mut targets = Vec::new();
@@ -290,14 +298,18 @@ impl Supervisor {
             } else if let Some(live) = &live_team {
                 let cached = {
                     let state = live.lock();
-                    (!state.mirror.dirty).then(|| state.mirror.root_state.clone())
+                    if !state.mirror.dirty {
+                        Ok(state.mirror.root_state.clone())
+                    } else {
+                        Err(state.mirror.dirty_epoch)
+                    }
                 };
                 match cached {
-                    Some(hit) => hit,
-                    None => {
+                    Ok(hit) => hit,
+                    Err(read_epoch) => {
                         let (fresh, seq) = store::team_with_seq(host.as_ref(), root).await?;
                         let mut state = live.lock();
-                        state.mirror.sync_from_store(fresh, seq.0);
+                        state.mirror.sync_from_store(fresh, seq.0, read_epoch);
                         reloaded_behind = state.mirror.dirty;
                         state.mirror.root_state.clone()
                     }
@@ -718,12 +730,15 @@ async fn terminal_row_fast(
         nested_parent_cache.insert(parent, Arc::clone(&rows));
         rows
     } else {
+        let read_epoch = live_team.map(|live| live.lock().mirror.dirty_epoch);
         let (fresh, seq) = store::team_with_seq(host, parent).await?;
         let rows = if let Some(live) = live_team {
-            let (synced, dirty) = live
-                .lock()
-                .mirror
-                .sync_member_from_store(parent, fresh, seq.0);
+            let (synced, dirty) = live.lock().mirror.sync_member_from_store(
+                parent,
+                fresh,
+                seq.0,
+                read_epoch.unwrap_or_default(),
+            );
             *reloaded_behind |= dirty;
             synced.members
         } else {

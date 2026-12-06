@@ -743,8 +743,9 @@ def check_stream_capacity(hya, env, workdir, cfg, root, requested):
         # Set steps >= 64 so older pinned hosts (default steps=56) still exercise the
         # bundle's 64-stream cap instead of stopping at the host step ceiling.
         ("default-64", DEFAULT_DEPTH0_STREAMS + 4, DEFAULT_DEPTH0_STREAMS, False, 128),
-        # Explicit host override below the bundle's default 64 cap.
-        ("override-cap-28", OVERRIDE_CAP_STREAMS + 4, OVERRIDE_CAP_STREAMS, True, OVERRIDE_CAP_STREAMS),
+        # Explicit host override below the bundle's default 64 cap (keep steps > submitted
+        # so [admission].streams unambiguously enforces the 28-stream ceiling).
+        ("override-cap-28", OVERRIDE_CAP_STREAMS + 4, OVERRIDE_CAP_STREAMS, True, 128),
         # Explicit host override at the requested concurrency level.
         (f"override-{requested}", requested, requested, True, requested),
     ]

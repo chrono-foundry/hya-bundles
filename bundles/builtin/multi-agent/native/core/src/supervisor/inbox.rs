@@ -195,6 +195,7 @@ impl Team {
             return;
         };
         let Ok(host) = supervisor.host() else { return };
+        let root_read_epoch = self.lock().mirror.dirty_epoch;
         let read = async {
             let projection = crate::store::projection(host.as_ref(), self.root).await?;
             Ok::<_, crate::runtime_types::HostError>((TeamState::of(&projection)?, projection))
@@ -213,7 +214,7 @@ impl Team {
             }
             state
                 .mirror
-                .sync_from_store(team.clone(), projection.last_seq);
+                .sync_from_store(team.clone(), projection.last_seq, root_read_epoch);
             let dirty_members = state.mirror.dirty_member_sessions();
             state.routing_mail.retain(|seq| *seq > projection.last_seq);
             let targets = state
@@ -224,12 +225,14 @@ impl Team {
             (targets, dirty_members)
         };
         for member_session in dirty_members {
+            let member_read_epoch = self.lock().mirror.dirty_epoch;
             match crate::store::team_with_seq(host.as_ref(), member_session).await {
                 Ok((member_team, member_seq)) => {
                     self.lock().mirror.sync_member_from_store(
                         member_session,
                         member_team,
                         member_seq.0,
+                        member_read_epoch,
                     );
                 }
                 Err(error) => {

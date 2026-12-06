@@ -970,10 +970,11 @@ async fn broadcast_lag_reloads_nested_member_report_and_handoff_gen_for_wait() {
                 .await
                 .unwrap();
         let mut core = live_team.lock();
+        let epoch = core.mirror.dirty_epoch;
         core.mirror
-            .sync_member_from_store(child.session, child_state, child_seq.0);
+            .sync_member_from_store(child.session, child_state, child_seq.0, epoch);
         core.mirror
-            .sync_member_from_store(grandchild.session, grand_state, grand_seq.0);
+            .sync_member_from_store(grandchild.session, grand_state, grand_seq.0, epoch);
         assert_eq!(core.mirror.clean_handoff_gen(grandchild.session), Some(1));
         assert!(core.mirror.clean_member_members(child.session).is_some());
     }

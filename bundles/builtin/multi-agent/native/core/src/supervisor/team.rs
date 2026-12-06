@@ -175,6 +175,9 @@ pub(crate) struct TeamMirror {
     pub(crate) root_seq: u64,
     pub(crate) last_bus_seq: u64,
     pub(crate) dirty: bool,
+    /// Monotonic counter incremented on every `mark_dirty()` so store reads
+    /// started before a broadcast lag/gap cannot clear `dirty`.
+    pub(crate) dirty_epoch: u64,
     /// Per-member-session mirrors (nested `members` and `handoff` generation),
     /// invalidated together with `root_state` on any broadcast lag/gap and
     /// guarded against stale overwrites by each session's `EventSeq`.
@@ -188,51 +191,65 @@ impl TeamMirror {
             root_seq: 0,
             last_bus_seq: 0,
             dirty: true,
+            dirty_epoch: 0,
             member_states: HashMap::new(),
         }
     }
 
     /// Invalidate both root and all cached nested/member session mirrors (e.g.
     /// after broadcast `Lagged`, event conduit reconnect, or team teardown).
-    /// Preserves each session's highest observed sequence numbers so in-flight
-    /// stale store snapshots cannot overwrite newer state.
+    /// Preserves each session's highest observed sequence numbers and advances
+    /// `dirty_epoch` so in-flight pre-lag or stale store snapshots cannot
+    /// overwrite newer state or clear `dirty`.
     pub(crate) fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
         for entry in self.member_states.values_mut() {
             entry.dirty = true;
         }
     }
 
-    pub(crate) fn sync_from_store(&mut self, mut state: TeamState, seq: u64) {
-        if seq >= self.root_seq && (self.dirty || seq > self.root_seq) {
+    pub(crate) fn sync_from_store(&mut self, mut state: TeamState, seq: u64, read_epoch: u64) {
+        let applied = if seq > self.root_seq
+            || (self.dirty && seq == self.root_seq && read_epoch == self.dirty_epoch)
+        {
             state.rebuild_member_index();
             self.root_state = state;
             self.root_seq = seq;
-        }
-        if self.root_seq >= self.last_bus_seq {
+            true
+        } else {
+            false
+        };
+        if applied && read_epoch == self.dirty_epoch && self.root_seq >= self.last_bus_seq {
             self.dirty = false;
         }
     }
 
-    /// Merge a fresh store snapshot for `session` guarded by its `EventSeq`.
-    /// Returns the mirror's freshest `TeamState` and whether it is still behind
-    /// a newer bus event (`dirty`).
+    /// Merge a fresh store snapshot for `session` guarded by its `EventSeq`
+    /// and the `read_epoch` captured before the store read began.
+    /// Returns the mirror's freshest `TeamState` and whether it is still dirty.
     pub(crate) fn sync_member_from_store(
         &mut self,
         session: SessionId,
         mut state: TeamState,
         seq: u64,
+        read_epoch: u64,
     ) -> (TeamState, bool) {
         let entry = self
             .member_states
             .entry(session)
             .or_insert_with(SessionMirror::dirty_empty);
-        if seq >= entry.seq && (entry.dirty || seq > entry.seq) {
+        let applied = if seq > entry.seq
+            || (entry.dirty && seq == entry.seq && read_epoch == self.dirty_epoch)
+        {
             state.rebuild_member_index();
             entry.state = state;
             entry.seq = seq;
-        }
-        if entry.seq >= entry.last_bus_seq {
+            true
+        } else {
+            false
+        };
+        if applied && read_epoch == self.dirty_epoch && entry.seq >= entry.last_bus_seq {
             entry.dirty = false;
         }
         (entry.state.clone(), entry.dirty)
@@ -970,7 +987,8 @@ mod mirror_tests {
         let member_id = MemberId::new();
 
         // Populate root at seq 10 and nested parent at seq 5 (with child Running + handoff gen 1).
-        mirror.sync_from_store(TeamState::default(), 10);
+        let epoch0 = mirror.dirty_epoch;
+        mirror.sync_from_store(TeamState::default(), 10, epoch0);
         assert!(!mirror.dirty);
 
         let mut parent_state = TeamState::default();
@@ -1009,7 +1027,7 @@ mod mirror_tests {
             })
             .unwrap(),
         );
-        let (_, dirty) = mirror.sync_member_from_store(parent, parent_state.clone(), 5);
+        let (_, dirty) = mirror.sync_member_from_store(parent, parent_state.clone(), 5, epoch0);
         assert!(!dirty);
         assert_eq!(mirror.clean_handoff_gen(parent), Some(1));
         assert_eq!(
@@ -1019,10 +1037,31 @@ mod mirror_tests {
 
         // Broadcast Lagged: both root AND nested/handoff caches must become dirty.
         mirror.mark_dirty();
+        let epoch1 = mirror.dirty_epoch;
+        assert_ne!(epoch1, epoch0);
         assert!(mirror.dirty);
         assert!(mirror.clean_member_members(parent).is_none());
         assert!(mirror.clean_handoff_gen(parent).is_none());
         assert_eq!(mirror.dirty_member_sessions(), vec![parent]);
+
+        // Even with NO post-gap bus event (last_bus_seq == current_seq), a rejected
+        // stale snapshot (seq < current_seq) MUST NOT clear `dirty`.
+        let (_, member_still_dirty) =
+            mirror.sync_member_from_store(parent, TeamState::default(), 4, epoch1);
+        assert!(member_still_dirty);
+        assert!(mirror.clean_member_members(parent).is_none());
+        mirror.sync_from_store(TeamState::default(), 9, epoch1);
+        assert!(mirror.dirty);
+        assert_eq!(mirror.root_seq, 10);
+
+        // A pre-lag in-flight store read (captured at epoch0) returning seq == current_seq
+        // after `mark_dirty()` MUST NOT clear `dirty` (otherwise missed event N+1 is dropped).
+        let (_, pre_lag_member_dirty) =
+            mirror.sync_member_from_store(parent, parent_state.clone(), 5, epoch0);
+        assert!(pre_lag_member_dirty);
+        assert!(mirror.clean_member_members(parent).is_none());
+        mirror.sync_from_store(TeamState::default(), 10, epoch0);
+        assert!(mirror.dirty);
 
         // A post-gap bus event at seq 8 must record last_bus_seq=8 without clearing dirty.
         let reported = SubagentReported {
@@ -1044,16 +1083,17 @@ mod mirror_tests {
 
         // Stale store snapshot (seq 4 < cached seq 5) must NOT regress seq or overwrite state.
         let (synced_stale, still_dirty) =
-            mirror.sync_member_from_store(parent, TeamState::default(), 4);
+            mirror.sync_member_from_store(parent, TeamState::default(), 4, epoch1);
         assert!(still_dirty);
         assert_eq!(synced_stale.members.len(), 1);
         assert_eq!(synced_stale.handoff.as_ref().unwrap().generation, 1);
 
         // Stale root snapshot (seq 9 < root_seq 10) must NOT regress root_seq.
-        mirror.sync_from_store(TeamState::default(), 9);
+        mirror.sync_from_store(TeamState::default(), 9, epoch1);
         assert_eq!(mirror.root_seq, 10);
 
-        // Fresh store snapshot at seq 8 (>= last_bus_seq 8) replaces state and clears dirty.
+        // Fresh store snapshot at seq 8 (>= last_bus_seq 8) with post-lag epoch1
+        // replaces state and clears dirty.
         let mut fresh_parent = parent_state;
         crate::fold::fold_extension(
             &mut fresh_parent,
@@ -1079,12 +1119,16 @@ mod mirror_tests {
             })
             .unwrap(),
         );
-        let (_, dirty_after) = mirror.sync_member_from_store(parent, fresh_parent, 8);
+        let (_, dirty_after) = mirror.sync_member_from_store(parent, fresh_parent, 8, epoch1);
         assert!(!dirty_after);
         assert_eq!(mirror.clean_handoff_gen(parent), Some(2));
         let rows = mirror.clean_member_members(parent).unwrap();
         assert_eq!(rows[0].status, MemberRunStatus::Done);
         assert_eq!(rows[0].summary, "fresh grandchild report");
+
+        // Post-lag root snapshot at epoch1 clears root dirty.
+        mirror.sync_from_store(TeamState::default(), 10, epoch1);
+        assert!(!mirror.dirty);
 
         // Subsequent strictly newer bus event (seq 9) folds cleanly onto the synced mirror.
         mirror.apply_member_extension(
