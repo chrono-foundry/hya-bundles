@@ -6,7 +6,7 @@
 //! `channel_created`); this crate decodes them without depending on that
 //! bundle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::runtime_types::HostError;
@@ -623,10 +623,12 @@ impl Inbox {
 
 /// State folded under `projection.extensions["hya/multi-agent"]`.
 #[allow(missing_docs)]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TeamState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Arc<Vec<MemberProjection>>,
+    #[serde(skip)]
+    pub(crate) member_index: Arc<HashMap<MemberId, usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Arc<HandoffProjection>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -644,7 +646,37 @@ pub struct TeamState {
     pub cursors: Arc<BTreeMap<String, u64>>,
 }
 
+impl PartialEq for TeamState {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.members, &other.members) || self.members == other.members)
+            && match (&self.handoff, &other.handoff) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+            && (Arc::ptr_eq(&self.roster, &other.roster) || self.roster == other.roster)
+            && (Arc::ptr_eq(&self.archived, &other.archived) || self.archived == other.archived)
+            && (Arc::ptr_eq(&self.channels, &other.channels) || self.channels == other.channels)
+            && (Arc::ptr_eq(&self.inboxes, &other.inboxes) || self.inboxes == other.inboxes)
+            && (Arc::ptr_eq(&self.cursors, &other.cursors) || self.cursors == other.cursors)
+    }
+}
+
 impl TeamState {
+    /// Rebuild the in-memory `MemberId -> index` lookup table from `members`.
+    pub(crate) fn rebuild_member_index(&mut self) {
+        if self.members.is_empty() {
+            if !self.member_index.is_empty() {
+                self.member_index = Arc::default();
+            }
+            return;
+        }
+        let mut index = HashMap::with_capacity(self.members.len());
+        for (pos, row) in self.members.iter().enumerate() {
+            index.insert(row.member, pos);
+        }
+        self.member_index = Arc::new(index);
+    }
     /// Read the folded state of `projection`; empty before the first event.
     ///
     /// # Errors

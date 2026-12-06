@@ -26,6 +26,28 @@ function statusColor(row: SubagentRow): string {
   }
 }
 
+const MAX_VISIBLE_ROWS = 20;
+
+function formatHistogram(rows: readonly SubagentRow[]): string {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
+  }
+  const order = ["running", "starting", "waiting", "failed", "done", "cancelled", "idle", "archived"];
+  const parts: string[] = [];
+  for (const key of order) {
+    const n = counts.get(key);
+    if (n) {
+      parts.push(`${n} ${key}`);
+      counts.delete(key);
+    }
+  }
+  for (const [key, n] of counts) {
+    if (n) parts.push(`${n} ${key}`);
+  }
+  return parts.join(" · ");
+}
+
 export function registerSubagentsPane(api: TuiExtensionApi, ui: MultiAgentUiState): void {
   const render = (context: ExtensionContext, width: number): RenderNode => {
     const state = api.extensionState.get();
@@ -52,7 +74,31 @@ export function registerSubagentsPane(api: TuiExtensionApi, ui: MultiAgentUiStat
         style: { color: "muted" },
       });
     } else {
-      for (const row of rows) {
+      let start = 0;
+      let end = rows.length;
+      if (rows.length > MAX_VISIBLE_ROWS) {
+        children.push({
+          kind: "text",
+          text: truncate(formatHistogram(rows), width),
+          style: { color: "muted" },
+        });
+        const selectedIdx = selected
+          ? Math.max(0, rows.findIndex((row) => row.sessionId === selected.sessionId))
+          : 0;
+        const half = Math.floor(MAX_VISIBLE_ROWS / 2);
+        start = Math.max(0, Math.min(selectedIdx - half, rows.length - MAX_VISIBLE_ROWS));
+        end = Math.min(rows.length, start + MAX_VISIBLE_ROWS);
+        if (start > 0) {
+          children.push({
+            kind: "text",
+            text: truncate(`↑ +${start} more above`, width),
+            style: { color: "muted" },
+          });
+        }
+      }
+
+      for (let i = start; i < end; i++) {
+        const row = rows[i]!;
         const active = selected?.sessionId === row.sessionId;
         const prefix = `${active ? "▸" : " "}${"  ".repeat(row.depth)}`;
         const action = { name: "select", data: { sessionId: row.sessionId } };
@@ -81,6 +127,14 @@ export function registerSubagentsPane(api: TuiExtensionApi, ui: MultiAgentUiStat
           text: truncate(`  ${"  ".repeat(row.depth)}${detail}`, width),
           style: { color: "muted" },
           action,
+        });
+      }
+
+      if (end < rows.length) {
+        children.push({
+          kind: "text",
+          text: truncate(`↓ +${rows.length - end} more below`, width),
+          style: { color: "muted" },
         });
       }
     }

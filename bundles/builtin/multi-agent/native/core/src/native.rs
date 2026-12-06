@@ -24,7 +24,6 @@ use hya_bundle_sdk::wire::{
 };
 use hya_bundle_sdk::{
     AttachmentData, BundleAuthor, CallContext, CallError, NegotiateContext, Packet, Router,
-    ServiceTask,
 };
 use serde_json::Value;
 
@@ -32,7 +31,9 @@ use crate::api::SupervisorApiHandler;
 use crate::fold::TeamReducer;
 use crate::hooks::{COMMIT_HANDLE, MultiAgentHooks};
 use crate::model::{BUNDLE_ID, CHANNELS_BUNDLE_ID};
-use crate::runtime_rpc::{ADMISSION_HANDLE, Runtime, actor_claim, http_method, parse};
+use crate::runtime_rpc::{
+    ADMISSION_HANDLE, Runtime, ServiceTasks, actor_claim, http_method, parse,
+};
 use crate::runtime_types::*;
 use crate::service::{MULTI_AGENT_SERVICE_ID, SupervisorService};
 use crate::supervisor::{Supervisor, lock};
@@ -54,7 +55,7 @@ pub struct MultiAgent {
     hooks: Arc<MultiAgentHooks>,
     service: SupervisorService,
     reducers: Reducers<TeamReducer>,
-    runtime: Mutex<Option<(Arc<Runtime>, ServiceTask)>>,
+    runtime: Mutex<Option<(Arc<Runtime>, ServiceTasks)>>,
     end_conduit: OnceLock<u64>,
     next_readiness: AtomicU64,
     readiness: Mutex<HashMap<u64, oneshot::Receiver<()>>>,

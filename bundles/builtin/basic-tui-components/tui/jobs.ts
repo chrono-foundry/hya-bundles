@@ -8,17 +8,25 @@ import { actionId, text, truncate } from "./text";
 
 type SessionItem = NonNullable<ExtensionContext["sessions"]>["items"][number];
 
-function childLabel(session: SessionItem, sessions: readonly SessionItem[]): string {
-  const member = sessions
-    .find((candidate) => candidate.id === session.parent)
-    ?.members?.find((candidate) => candidate.child === session.id);
-  return member?.handle || member?.description || member?.agent || session.agent;
+const MAX_VISIBLE_CHILD_JOBS = 20;
+
+function buildChildLabels(sessions: readonly SessionItem[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  for (const session of sessions) {
+    for (const member of session.members ?? []) {
+      if (!member.child) continue;
+      const label = member.handle || member.description || member.agent;
+      if (label) labels.set(member.child, label);
+    }
+  }
+  return labels;
 }
 
 function render(context: ExtensionContext, width: number): RenderNode {
   const rows: RenderNode[] = [];
   const active = context.session;
   const sessions = context.sessions?.items ?? [];
+  const childLabels = buildChildLabels(sessions);
 
   if (active?.busy && active.id) {
     const label = active.title || active.id;
@@ -31,24 +39,19 @@ function render(context: ExtensionContext, width: number): RenderNode {
     );
   }
 
+  const activeChildren: SessionItem[] = [];
+  const topLevelRows: RenderNode[] = [];
+
   for (const session of sessions) {
     if (session.archived) continue;
     const isActiveRunning = Boolean(active?.busy && active.id === session.id);
     if (session.parent) {
       if (!session.busy && !session.waiting) continue;
-      const state = session.waiting ? "waiting for input" : "running";
-      const color = session.waiting ? "warning" : "activity";
-      rows.push(
-        text(
-          truncate(`↳ ${childLabel(session, sessions)} · ${state}`, width),
-          color,
-          { name: "open", data: { id: session.id } },
-        ),
-      );
+      activeChildren.push(session);
       continue;
     }
     if (session.waiting) {
-      rows.push(
+      topLevelRows.push(
         text(
           truncate(`◌ ${session.title || session.id} · waiting for input`, width),
           "warning",
@@ -58,7 +61,7 @@ function render(context: ExtensionContext, width: number): RenderNode {
       continue;
     }
     if (session.busy && !isActiveRunning) {
-      rows.push(
+      topLevelRows.push(
         text(
           truncate(`● ${session.title || session.id} · busy`, width),
           "warning",
@@ -67,6 +70,50 @@ function render(context: ExtensionContext, width: number): RenderNode {
       );
     }
   }
+
+  if (activeChildren.length <= MAX_VISIBLE_CHILD_JOBS) {
+    for (const session of activeChildren) {
+      const state = session.waiting ? "waiting for input" : "running";
+      const color = session.waiting ? "warning" : "activity";
+      rows.push(
+        text(
+          truncate(`↳ ${childLabels.get(session.id) || session.agent} · ${state}`, width),
+          color,
+          { name: "open", data: { id: session.id } },
+        ),
+      );
+    }
+  } else {
+    let waitingCount = 0;
+    for (const child of activeChildren) {
+      if (child.waiting) waitingCount += 1;
+    }
+    const runningCount = activeChildren.length - waitingCount;
+    const visible = activeChildren
+      .map((session, order) => ({ session, order, prio: session.waiting ? 0 : 1 }))
+      .sort((a, b) => a.prio - b.prio || a.order - b.order)
+      .slice(0, MAX_VISIBLE_CHILD_JOBS);
+    for (const { session } of visible) {
+      const state = session.waiting ? "waiting for input" : "running";
+      const color = session.waiting ? "warning" : "activity";
+      rows.push(
+        text(
+          truncate(`↳ ${childLabels.get(session.id) || session.agent} · ${state}`, width),
+          color,
+          { name: "open", data: { id: session.id } },
+        ),
+      );
+    }
+    const hidden = activeChildren.length - visible.length;
+    const summary = [
+      `… +${hidden} more active subagents`,
+      runningCount ? `${runningCount} running` : "",
+      waitingCount ? `${waitingCount} waiting` : "",
+    ].filter(Boolean).join(" · ");
+    rows.push(text(truncate(summary, width), "muted"));
+  }
+
+  rows.push(...topLevelRows);
 
   if (!rows.length) {
     return text("No active jobs. Busy sessions and waiting requests appear here live.", "muted");

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crate::runtime_types::ResolvedModelRoute;
-use hya_bundle_sdk::{ActorClaim, AgentName, FinishCause, SessionId};
+use hya_bundle_sdk::{ActorClaim, AgentName, FinishCause, MemberId, SessionId};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -16,7 +16,7 @@ use super::episode::{Activation, episode_task};
 use super::report::PendingReport;
 use super::{RootDriver, Supervisor, lock};
 use crate::claims::FencedActorLease;
-use crate::model::{MailEndpoint, RosterStatus, scope};
+use crate::model::{BUNDLE_ID, Fact, MailEndpoint, RosterStatus, TeamState, scope};
 
 /// Minimum spacing between heartbeats of one busy slot.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -46,6 +46,12 @@ pub(crate) struct Slot {
     pub(crate) handle: String,
     pub(crate) agent: AgentName,
     pub(crate) is_main: bool,
+    /// Parent session id, when known in memory (avoids `read_projection` in `begin_work`).
+    pub(crate) parent: Option<SessionId>,
+    /// Parent-log `MemberId`, when known in memory (avoids `team(parent)` in `begin_work`).
+    pub(crate) member_id: Option<MemberId>,
+    /// Whether `MemberStatusChanged(Running)` was already committed for this episode.
+    pub(crate) marked_running: bool,
     pub(crate) status: SlotStatus,
     /// Mail arrived; a turn is owed.
     pub(crate) pending: bool,
@@ -82,6 +88,9 @@ impl Slot {
             handle,
             agent,
             is_main: false,
+            parent: None,
+            member_id: None,
+            marked_running: false,
             status: SlotStatus::Idle,
             pending: false,
             synth_pending: false,
@@ -139,6 +148,79 @@ impl Slot {
     }
 }
 
+/// Event-sourced in-memory mirror of a live team's folded state, updated
+/// incrementally from the host event bus so `wait` evaluates targets in O(N)
+/// RAM without per-wakeup reverse RPCs.
+pub(crate) struct TeamMirror {
+    pub(crate) root_state: TeamState,
+    pub(crate) root_seq: u64,
+    pub(crate) last_bus_seq: u64,
+    pub(crate) dirty: bool,
+    pub(crate) nested_members: HashMap<SessionId, TeamState>,
+    pub(crate) handoff_gen: HashMap<SessionId, u32>,
+}
+
+impl TeamMirror {
+    pub(crate) fn new() -> Self {
+        Self {
+            root_state: TeamState::default(),
+            root_seq: 0,
+            last_bus_seq: 0,
+            dirty: true,
+            nested_members: HashMap::new(),
+            handoff_gen: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn sync_from_store(&mut self, mut state: TeamState, seq: u64) {
+        if self.dirty || seq > self.root_seq {
+            state.rebuild_member_index();
+            self.root_state = state;
+            self.root_seq = seq;
+        }
+        if seq >= self.last_bus_seq {
+            self.dirty = false;
+        }
+    }
+
+    pub(crate) fn apply_root_extension(
+        &mut self,
+        seq: u64,
+        bundle: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) {
+        self.last_bus_seq = self.last_bus_seq.max(seq);
+        if !self.dirty && seq > self.root_seq {
+            crate::fold::fold_extension(&mut self.root_state, bundle, kind, payload);
+            self.root_seq = seq;
+        }
+    }
+
+    pub(crate) fn apply_member_extension(
+        &mut self,
+        session: SessionId,
+        bundle: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) {
+        if bundle != BUNDLE_ID {
+            return;
+        }
+        if kind == "handoff_committed" {
+            if let Some(Fact::HandoffCommitted(handoff)) = Fact::decode(kind, payload) {
+                self.handoff_gen.insert(session, handoff.generation);
+            }
+        } else if matches!(
+            kind,
+            "member_spawned" | "member_status_changed" | "member_finished" | "subagent_reported"
+        ) {
+            let state = self.nested_members.entry(session).or_default();
+            crate::fold::fold_extension(state, bundle, kind, payload);
+        }
+    }
+}
+
 /// Lock-guarded state of one team.
 pub(crate) struct TeamCore {
     pub(crate) slots: HashMap<SessionId, Slot>,
@@ -157,6 +239,7 @@ pub(crate) struct TeamCore {
     /// `work_seq` at the last synthesis (`u64::MAX`: none yet).
     pub(crate) last_synth_work_seq: u64,
     pub(crate) lead_failed: bool,
+    pub(crate) mirror: TeamMirror,
 }
 
 pub(crate) enum TeamEvent {
@@ -179,6 +262,7 @@ impl TeamEvent {
 pub(crate) struct Team {
     pub(crate) root: SessionId,
     pub(crate) cancel: CancellationToken,
+    pub(crate) wait_notify: Arc<Notify>,
     state: Mutex<TeamCore>,
     pub(crate) supervisor: Weak<Supervisor>,
     pub(crate) tasks: TaskTracker,
@@ -228,6 +312,7 @@ impl Team {
         Self {
             root,
             cancel: CancellationToken::new(),
+            wait_notify: Arc::new(Notify::new()),
             state: Mutex::new(TeamCore {
                 slots: HashMap::new(),
                 busy: 0,
@@ -241,11 +326,16 @@ impl Team {
                 work_seq: 0,
                 last_synth_work_seq: u64::MAX,
                 lead_failed: false,
+                mirror: TeamMirror::new(),
             }),
             supervisor,
             tasks,
             events,
         }
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        self.wait_notify.notify_waiters();
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, TeamCore> {
@@ -296,7 +386,7 @@ impl Team {
         ));
     }
 
-    pub(crate) async fn install_episode(self: &Arc<Self>, session: SessionId, mut slot: Slot) {
+    pub(crate) fn install_episode_quiet(self: &Arc<Self>, session: SessionId, mut slot: Slot) {
         let claim = slot.claim();
         slot.cancel = self.cancel.child_token();
         let cancel = slot.cancel.clone();
@@ -327,6 +417,11 @@ impl Team {
         if pending {
             notify.notify_one();
         }
+        self.notify_waiters();
+    }
+
+    pub(crate) async fn install_episode(self: &Arc<Self>, session: SessionId, slot: Slot) {
+        self.install_episode_quiet(session, slot);
         self.publish_mark().await;
     }
 
@@ -557,6 +652,7 @@ impl Team {
             self.maybe_fire_quiescence(&mut state);
         }
         drop(state);
+        self.notify_waiters();
         if let Some(supervisor) = self.supervisor() {
             supervisor.retire_team(self);
         }
@@ -606,6 +702,7 @@ impl Team {
         }
         self.maybe_fire_quiescence(&mut state);
         drop(state);
+        self.notify_waiters();
         if let Some(supervisor) = self.supervisor() {
             supervisor.retire_team(self);
         }
@@ -680,6 +777,8 @@ impl Team {
                 slot.synth_pending = false;
             }
         }
+        drop(state);
+        self.notify_waiters();
         stopped
     }
 
@@ -694,6 +793,8 @@ impl Team {
                 slot.notify.notify_one();
             }
         }
+        drop(state);
+        self.notify_waiters();
     }
 
     /// Wake an activated parent waiting for `child`'s archive.
@@ -728,6 +829,7 @@ impl Team {
             slot
         };
         self.wake_activated_parent(&slot.handle);
+        self.notify_waiters();
         if let Some(supervisor) = self.supervisor() {
             {
                 let mut episodes = lock(&supervisor.episodes);

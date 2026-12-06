@@ -16,6 +16,71 @@ function preview(raw: string, max: number): string {
 const statusColors: Record<string, string> = { running: "activity", starting: "activity", waiting: "warning", done: "success", failed: "error", cancelled: "warning" };
 const statusGlyphs: Record<string, string> = { running: "●", starting: "●", waiting: "◌", done: "✓", failed: "✗", cancelled: "!" };
 
+const MAX_VISIBLE_TASK_MEMBERS = 20;
+
+interface TaskCardEntry {
+  readonly order: number;
+  readonly child?: string;
+  readonly who: string;
+  readonly title: string;
+  readonly status: string;
+  readonly color: string;
+  readonly badge: string;
+  readonly summary?: string;
+}
+
+function taskStatusPriority(status: string): number {
+  switch (status) {
+    case "waiting":
+      return 0;
+    case "failed":
+      return 1;
+    case "running":
+    case "starting":
+      return 2;
+    case "cancelled":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function formatStatusHistogram(entries: readonly { readonly status: string }[]): string {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1);
+  }
+  const order = ["running", "starting", "waiting", "failed", "done", "cancelled", "idle", "archived"];
+  const parts: string[] = [];
+  for (const key of order) {
+    const n = counts.get(key);
+    if (n) {
+      parts.push(`${n} ${key}`);
+      counts.delete(key);
+    }
+  }
+  for (const [key, n] of counts) {
+    if (n) parts.push(`${n} ${key}`);
+  }
+  return parts.join(" · ");
+}
+
+function pushEntryNodes(children: RenderNode[], entry: TaskCardEntry): void {
+  const action = entry.child ? { action: { name: "open-child", data: entry.child } } : {};
+  children.push(
+    { kind: "row", children: [
+      { kind: "text", text: `${statusGlyphs[entry.status] ?? "○"} `, style: { color: entry.color }, ...action },
+      { kind: "text", text: entry.title, style: { bold: true }, ...action },
+      ...(entry.who !== entry.title ? [{ kind: "text", text: ` · ${entry.who}`, style: { color: "muted" }, ...action } as const] : []),
+      ...(entry.child ? [{ kind: "text", text: "  open ↗", style: { color: "focus" }, ...action } as const] : []),
+    ] },
+    { kind: "row", children: [
+      { kind: "text", text: `  ${entry.badge}`, style: { color: entry.color } },
+      ...(entry.summary ? [{ kind: "text", text: ` · ${entry.summary}`, style: { color: "muted" } } as const] : []),
+    ] },
+  );
+}
+
 /**
  * A `task` card: per subagent, its session's title (a click opens the
  * session) and, below, its status and what it reports doing (selectable text). Both follow the
@@ -31,7 +96,9 @@ function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly
   const agent = text((specs[0] ?? input).subagent_type) || text(metadata.subagent_type) || "hya-task";
   const description = text((specs[0] ?? input).description) ?? text(output.title) ?? "";
   const count = Math.max(specs.length, outcomes.length);
-  const children: RenderNode[] = [];
+  const sessionById = new Map((context.sessions?.items ?? []).map((item) => [item.id, item]));
+  const rowBySession = new Map(rows.map((item) => [item.sessionId, item]));
+  const entries: TaskCardEntry[] = [];
   for (let index = 0; call.status !== "error" && index < (count || 1); index++) {
     const spec = count ? specs[index] ?? {} : input;
     const outcome = count ? outcomes[index] ?? {} : metadata;
@@ -39,8 +106,8 @@ function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly
     const handle = text(outcome.handle) || text(outcome.member);
     const who = handle || (count ? text(outcome.subagent_type) || text(spec.subagent_type) || "hya-task" : agent);
     const detail = count ? text(outcome.description) ?? text(spec.description) : description;
-    const session = child ? context.sessions?.items.find((item) => item.id === child) : undefined;
-    const row = child ? rows.find((item) => item.sessionId === child) : undefined;
+    const session = child ? sessionById.get(child) : undefined;
+    const row = child ? rowBySession.get(child) : undefined;
     const title = session?.title || detail || who;
     // A member's live state wins; an idle row (also what a bare session yields) yields to a final report
     // (completed, error); a launch report ("running") stands in only until the session says more.
@@ -57,20 +124,43 @@ function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly
     // The member's summary falls back to its task, which the title already says.
     const live = row?.summary && row.summary !== title && row.summary !== detail ? row.summary : undefined;
     const summary = live ?? (count ? text(outcome.summary) : undefined);
-    const action = child ? { action: { name: "open-child", data: child } } : {};
-    children.push(
-      { kind: "row", children: [
-        { kind: "text", text: `${statusGlyphs[status] ?? "○"} `, style: { color }, ...action },
-        { kind: "text", text: title, style: { bold: true }, ...action },
-        ...(who !== title ? [{ kind: "text", text: ` · ${who}`, style: { color: "muted" }, ...action } as const] : []),
-        ...(child ? [{ kind: "text", text: "  open ↗", style: { color: "focus" }, ...action } as const] : []),
-      ] },
-      { kind: "row", children: [
-        { kind: "text", text: `  ${badge}`, style: { color } },
-        ...(summary ? [{ kind: "text", text: ` · ${summary}`, style: { color: "muted" } } as const] : []),
-      ] },
-    );
+    entries.push({
+      order: index,
+      ...(child ? { child } : {}),
+      who,
+      title,
+      status,
+      color,
+      badge,
+      ...(summary ? { summary } : {}),
+    });
   }
+
+  const children: RenderNode[] = [];
+  if (entries.length <= MAX_VISIBLE_TASK_MEMBERS) {
+    for (const entry of entries) pushEntryNodes(children, entry);
+  } else {
+    const histogram = formatStatusHistogram(entries);
+    children.push({
+      kind: "text",
+      text: `${entries.length} subagents · ${histogram}`,
+      style: { color: "heading", bold: true },
+    });
+    const visible = [...entries]
+      .sort((a, b) => taskStatusPriority(a.status) - taskStatusPriority(b.status) || a.order - b.order)
+      .slice(0, MAX_VISIBLE_TASK_MEMBERS)
+      .sort((a, b) => a.order - b.order);
+    for (const entry of visible) pushEntryNodes(children, entry);
+    const hidden = entries.length - visible.length;
+    if (hidden > 0) {
+      children.push({
+        kind: "text",
+        text: `… +${hidden} more subagents (open /subagents to inspect all)`,
+        style: { color: "muted" },
+      });
+    }
+  }
+
   return {
     // A batch lists each task below; the header counts them.
     summary: [agent, count > 1 ? `${count} subagents` : description].filter(Boolean).join(" · "),

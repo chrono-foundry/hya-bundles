@@ -725,12 +725,30 @@ pub trait HostSessionStore: Send + Sync {
     /// Read the folded projection for `session`.
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError>;
 
+    /// Read session header metadata (`session` + `last_seq`) without messages or extensions.
+    async fn read_session_header(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        self.read_projection(session).await
+    }
+
     /// Read folded extension state for `(session, bundle)`, if any exists.
     async fn read_extension_state(
         &self,
         session: SessionId,
         bundle: &str,
     ) -> Result<Option<Value>, HostError>;
+
+    /// Read folded extension state for `(session, bundle)` together with `session`'s `last_seq`.
+    async fn read_extension_state_with_seq(
+        &self,
+        session: SessionId,
+        bundle: &str,
+    ) -> Result<(Option<Value>, EventSeq), HostError> {
+        let projection = self.read_projection(session).await?;
+        Ok((
+            projection.extensions.get(bundle).cloned(),
+            EventSeq(projection.last_seq),
+        ))
+    }
 
     /// Read summary metadata for `session`.
     async fn session_metadata(
@@ -1044,6 +1062,11 @@ pub trait HostExtensionRegistry: Send + Sync {
         &self,
         call: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError>;
+
+    /// Return `true` if any loaded bundle implements hook `point` for `session`.
+    async fn has_hook(&self, _session: Option<SessionId>, _point: &str) -> Result<bool, HostError> {
+        Ok(true)
+    }
 
     /// Dispatch the bundle-declared hook point `point` for `session`: the
     /// first implementer that answers wins, a failing implementer is skipped

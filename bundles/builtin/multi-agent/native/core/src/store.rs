@@ -4,13 +4,14 @@
 //! between the read and the write) decides again, up to [`MAX_CONFLICTS`]
 //! times.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::runtime_types::{
     AppendBatch, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime,
 };
 use hya_bundle_sdk::{
-    ActorClaim, Envelope, Event, EventSeq, FinishCause, FinishReason, MessageId, PartId,
+    ActorClaim, Envelope, Event, EventSeq, FinishCause, FinishReason, MemberId, MessageId, PartId,
     PartProjection, Projection, Role, SessionId, ToolPartState,
 };
 use serde_json::json;
@@ -22,6 +23,10 @@ use crate::model::{
     ReportOutcome, ResidentWorkFinished, ResidentWorkProjection, ResidentWorkStarted, RosterStatus,
     SubagentMode, SubagentReported, TeamState, scope,
 };
+
+/// Maximum members registered per `append_batch` call so `expect + events + acquire + release`
+/// stays well within the host's `PAGE_ITEMS = 32` per-RPC batch bound (~6 ops/member + fixed ops).
+const REGISTER_CHUNK_MEMBERS: usize = 4;
 
 /// Reason recorded when recovery aborts interrupted work.
 pub const RECOVERY_REASON: &str = "aborted by resident recovery";
@@ -63,6 +68,18 @@ pub async fn team(host: &dyn HostRuntime, root: SessionId) -> Result<TeamState, 
         .read_extension_state(root, crate::model::BUNDLE_ID)
         .await?;
     TeamState::from_extension(value.as_ref())
+}
+
+/// Read the folded team state of `root` together with its current `last_seq`.
+pub async fn team_with_seq(
+    host: &dyn HostRuntime,
+    root: SessionId,
+) -> Result<(TeamState, EventSeq), HostError> {
+    let (value, seq) = host
+        .session_store()
+        .read_extension_state_with_seq(root, crate::model::BUNDLE_ID)
+        .await?;
+    Ok((TeamState::from_extension(value.as_ref())?, seq))
 }
 
 /// Commit `events` under `fence` in one batch.
@@ -212,28 +229,42 @@ pub async fn begin_work(
     prompt: &WakePrompt,
     current_task: &str,
     mark_running: bool,
+    known_parent: Option<SessionId>,
+    known_member: Option<MemberId>,
     heartbeat: Option<&Event>,
 ) -> Result<Option<MessageId>, HostError> {
     let attempt = || async {
-        let actor = projection(host, session).await?;
         let mut events = Vec::new();
-        // Only this slot writes its own log between wakes; the lead's log is
-        // also the user's. The host turn lease is already held here, so only a
-        // concurrent cursor advance can supersede this wake.
-        let expect = vec![(session, last_seq(&actor))];
-        if claim.is_none() && TeamState::of(&actor)?.cursor(handle) > cursor {
-            return Ok(None);
-        }
-        let (admitted, text) = match prompt {
-            WakePrompt::Text(text) => (None, text.clone()),
+        let (expect, parent_hint, admitted, text) = match prompt {
+            WakePrompt::Text(text) if claim.is_some() => {
+                // Fenced resident turns run exclusively under the session's turn
+                // lease and append a fresh user message without reading prior
+                // transcript history, so no full `read_projection` is needed.
+                (Vec::new(), known_parent, None, text.clone())
+            }
+            WakePrompt::Text(text) => {
+                // Unfenced lead wake: check the root cursor and sequence via
+                // lightweight extension-state read (no transcript messages).
+                let (state, seq) = team_with_seq(host, session).await?;
+                if state.cursor(handle) > cursor {
+                    return Ok(None);
+                }
+                (vec![(session, seq)], known_parent, None, text.clone())
+            }
             WakePrompt::Resume { message, append } => {
+                let actor = projection(host, session).await?;
+                let expect = vec![(session, last_seq(&actor))];
+                if claim.is_none() && TeamState::of(&actor)?.cursor(handle) > cursor {
+                    return Ok(None);
+                }
+                let parent_hint = known_parent.or(actor.session.parent);
                 let tail = actor
                     .session
                     .messages
                     .iter()
                     .rev()
                     .find(|entry| entry.role != Role::Assistant || !entry.parts.is_empty());
-                if tail.is_some_and(|entry| entry.id == *message) {
+                let (admitted, text) = if tail.is_some_and(|entry| entry.id == *message) {
                     if !append.is_empty() {
                         let (part, text) = tail
                             .and_then(|entry| {
@@ -257,8 +288,8 @@ pub async fn begin_work(
                     }
                     (Some(*message), String::new())
                 } else {
-                    let root_projection = projection(host, root).await?;
-                    if let Some(work) = TeamState::of(&root_projection)?
+                    if let Some(work) = team(host, root)
+                        .await?
                         .roster
                         .get(handle)
                         .and_then(|entry| entry.resident_work)
@@ -274,7 +305,10 @@ pub async fn begin_work(
                         ));
                     }
                     (None, append.clone())
-                }
+                };
+                // The commit would copy a projection still held here.
+                drop(actor);
+                (expect, parent_hint, admitted, text)
             }
         };
         let message = match admitted {
@@ -310,12 +344,31 @@ pub async fn begin_work(
             })
             .into_event(root),
         ));
-        if mark_running && let Some(parent) = actor.session.parent {
-            events.extend(running(host, session, parent).await?);
+        if mark_running {
+            if let (Some(parent), Some(member)) = (parent_hint, known_member) {
+                events.push((
+                    parent,
+                    Fact::MemberStatusChanged(MemberStatusChanged {
+                        member,
+                        status: MemberRunStatus::Running,
+                    })
+                    .into_event(parent),
+                ));
+            } else {
+                let parent = match parent_hint {
+                    Some(parent) => Some(parent),
+                    None => host
+                        .session_store()
+                        .session_metadata(session)
+                        .await?
+                        .and_then(|meta| meta.parent),
+                };
+                if let Some(parent) = parent {
+                    events.extend(running(host, session, parent).await?);
+                }
+            }
         }
         events.extend(heartbeat.map(|event| (root, event.clone())));
-        // The commit would copy a projection still held here.
-        drop(actor);
         commit(host, claim, expect, events).await?;
         Ok(Some(message))
     };
@@ -371,8 +424,10 @@ pub struct Directives {
 
 /// Commit a registration batch: the lead's roster row (once), then each
 /// member's session, member row, and roster row, then the `directives`
-/// mail, with the members' `fences` taken, all or nothing. Returns the
-/// leases of `fences`, in order.
+/// mail, with the members' `fences` taken. Large batches are chunked into
+/// groups of at most [`REGISTER_CHUNK_MEMBERS`] so every `append_batch`
+/// stays within the host's per-call operation limit. Returns the leases of
+/// `fences`, in order.
 pub async fn register(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
@@ -381,17 +436,83 @@ pub async fn register(
     directives: Option<Directives>,
     fences: Vec<BundleClaimRequest>,
 ) -> Result<Vec<BundleClaimLease>, HostError> {
-    retry_conflicts(|| {
-        register_once(
-            host,
-            parent_claim,
-            root,
-            members.clone(),
-            directives.as_ref(),
-            fences.clone(),
-        )
-    })
-    .await
+    if members.len() <= REGISTER_CHUNK_MEMBERS {
+        return retry_conflicts(|| {
+            register_once(
+                host,
+                parent_claim,
+                root,
+                members.clone(),
+                directives.as_ref(),
+                fences.clone(),
+            )
+        })
+        .await;
+    }
+
+    let aligned_fences = fences.len() == members.len();
+    let mut member_iter = members.into_iter();
+    let (mut fence_iter, mut remaining_fences) = if aligned_fences {
+        (Some(fences.into_iter()), None)
+    } else {
+        (None, Some(fences))
+    };
+    let mut acquired = Vec::new();
+    let mut all_mails = directives
+        .as_ref()
+        .map(|dir| (dir.from, dir.mails.as_slice()));
+
+    loop {
+        let chunk_members: Vec<Registration> =
+            member_iter.by_ref().take(REGISTER_CHUNK_MEMBERS).collect();
+        if chunk_members.is_empty() {
+            break;
+        }
+        let chunk_fences = match &mut fence_iter {
+            Some(iter) => iter.by_ref().take(chunk_members.len()).collect(),
+            None => remaining_fences.take().unwrap_or_default(),
+        };
+        let chunk_directives = all_mails.map(|(from, mails)| {
+            let handles: HashSet<String> = chunk_members
+                .iter()
+                .map(|member| scope::join_path(&member.parent_handle, &member.leaf))
+                .collect();
+            let chunk_mails: Vec<(String, String)> = mails
+                .iter()
+                .filter(|(to, _)| handles.contains(to))
+                .cloned()
+                .collect();
+            Directives {
+                from,
+                mails: chunk_mails,
+            }
+        });
+        match retry_conflicts(|| {
+            register_once(
+                host,
+                parent_claim,
+                root,
+                chunk_members.clone(),
+                chunk_directives.as_ref(),
+                chunk_fences.clone(),
+            )
+        })
+        .await
+        {
+            Ok(leases) => acquired.extend(leases),
+            Err(error) => {
+                for lease in &acquired {
+                    let _ = host.bundle_storage().release_claim(lease).await;
+                }
+                return Err(error);
+            }
+        }
+        if all_mails.is_some_and(|(_, mails)| mails.is_empty()) {
+            all_mails = None;
+        }
+    }
+
+    Ok(acquired)
 }
 
 async fn register_once(
@@ -402,7 +523,7 @@ async fn register_once(
     directives: Option<&Directives>,
     fences: Vec<BundleClaimRequest>,
 ) -> Result<Vec<BundleClaimLease>, HostError> {
-    let root_projection = projection(host, root).await?;
+    let (root_team, root_seq) = team_with_seq(host, root).await?;
     let pending: Vec<serde_json::Value> = members
         .iter()
         .map(|member| {
@@ -415,14 +536,12 @@ async fn register_once(
         })
         .collect();
     let mut events = Vec::new();
-    if !TeamState::of(&root_projection)?
-        .roster
-        .contains_key(scope::ROOT_HANDLE)
-    {
-        let agent = root_projection
-            .session
-            .agent
-            .clone()
+    if !root_team.roster.contains_key(scope::ROOT_HANDLE) {
+        let agent = host
+            .session_store()
+            .session_metadata(root)
+            .await?
+            .and_then(|meta| meta.agent)
             .ok_or_else(|| HostError::InvalidInput("registration root has no agent".into()))?;
         events.push((
             root,
@@ -462,18 +581,15 @@ async fn register_once(
             .collect();
         let prepared =
             crate::supervisor::mail::prepare(host, directives.from, pending, mails).await?;
-        let seq = last_seq(&root_projection);
-        if prepared.expect != (root, seq) {
+        if prepared.expect != (root, root_seq) {
             return Err(HostError::Conflict(format!(
                 "the root log of `{root}` moved while directives were decided"
             )));
         }
         events.extend(prepared.events.into_iter().map(|event| (root, event)));
         grants = prepared.grants;
-        expect.push((root, seq));
+        expect.push((root, root_seq));
     }
-    // The commit would copy a projection still held here.
-    drop(root_projection);
     host.session_store()
         .append_batch(AppendBatch {
             fence: parent_claim,

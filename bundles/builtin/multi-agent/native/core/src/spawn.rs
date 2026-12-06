@@ -2,19 +2,21 @@
 //! host, resolves the child model with `resolve_agent_model`, and creates
 //! the members through the supervisor.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::runtime_types::HostError;
+use crate::runtime_types::{AgentCallOptions, HostError};
 use crate::tool_context::obj_schema;
 use crate::tool_context::{Tool, ToolCtx};
 use async_trait::async_trait;
 use hya_bundle_sdk::ToolError;
+use hya_bundle_sdk::bundle::PreparedAgent;
 use hya_bundle_sdk::{AgentName, ToolSchema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::spawn_policy::{
-    SpawnModelRequest, TASK_AGENT_ID, resolve_authorized_spawn_model_for_host,
+    SpawnModelRequest, TASK_AGENT_ID, default_spawn_target, resolve_spawn_model,
 };
 use crate::supervisor::{MemberSpec, Supervisor};
 
@@ -372,8 +374,11 @@ impl Tool for TaskTool {
             .ok_or_else(|| ToolError::Other("task tool requires a session".to_string()))?;
         let parent_session = parent.to_string();
         let (batch, command, mut members) = parse_members(input)?;
+        let mut seen_task_auth: HashSet<&str> = HashSet::new();
         for member in &members {
-            ctx.authorize_task(&member.subagent_type).await?;
+            if seen_task_auth.insert(member.subagent_type.as_str()) {
+                ctx.authorize_task(&member.subagent_type).await?;
+            }
         }
         let host = self
             .supervisor
@@ -381,14 +386,19 @@ impl Tool for TaskTool {
             .map_err(|error| ToolError::Other(error.to_string()))?;
         let caller = host
             .session_store()
-            .read_projection(parent)
+            .session_metadata(parent)
             .await
             .map_err(|error| ToolError::Other(error.to_string()))?
-            .session
+            .ok_or_else(|| ToolError::Other(format!("session not found: {parent}")))?
             .agent
-            .clone()
             .ok_or_else(|| ToolError::Other("the calling session has no agent".to_string()))?;
-        let mut specs = Vec::with_capacity(members.len());
+        let roster_names: HashSet<&str> =
+            ctx.roster.iter().map(|entry| entry.name.as_str()).collect();
+        let catalog_reader = host.catalog_reader();
+        let mut resolved_agents: HashMap<
+            String,
+            (Option<PreparedAgent>, Option<AgentCallOptions>),
+        > = HashMap::new();
         for member in &members {
             if member
                 .inline_agent
@@ -399,9 +409,11 @@ impl Tool for TaskTool {
                     field: "description",
                 });
             }
+            if resolved_agents.contains_key(&member.subagent_type) {
+                continue;
+            }
             let agent = AgentName::new(&member.subagent_type);
-            let catalog = host.catalog_reader();
-            catalog
+            catalog_reader
                 .authorize_agent_run(parent, &caller, &agent)
                 .await
                 .map_err(|error| match error {
@@ -423,20 +435,45 @@ impl Tool for TaskTool {
             // queries: `ctx`'s bound spawnable roster (`binding.spawnable_agents`)
             // already excludes `private: true` agents for wildcard `can_spawn: ["*"]`
             // callers while keeping explicitly granted targets.
-            if !ctx
-                .roster
-                .iter()
-                .any(|entry| entry.name == member.subagent_type)
-            {
+            if !roster_names.contains(member.subagent_type.as_str()) {
                 return Err(ToolError::AgentSpawnNotAllowed {
                     caller: caller.as_str().to_owned(),
                     agent_id: member.subagent_type.clone(),
                 });
             }
+            let target_name = AgentName::new(default_spawn_target(&member.subagent_type));
+            let pair = match catalog_reader
+                .agent_call_options(parent, &target_name)
+                .await
+            {
+                Ok(options) => (None, options),
+                Err(HostError::Unavailable(_)) => (
+                    catalog_reader
+                        .get_agent(&target_name, Some(parent))
+                        .await
+                        .map_err(spawn_error)?,
+                    None,
+                ),
+                Err(error) => return Err(spawn_error(error)),
+            };
+            resolved_agents.insert(member.subagent_type.clone(), pair);
+        }
+        let model_catalog = host
+            .model_caller()
+            .model_catalog()
+            .await
+            .map_err(spawn_error)?;
+        let mut specs = Vec::with_capacity(members.len());
+        for member in &members {
+            let agent = AgentName::new(&member.subagent_type);
+            let (definition, call_options) = resolved_agents
+                .get(&member.subagent_type)
+                .map_or((None, None), |(def, opts)| (def.as_ref(), opts.as_ref()));
             let inline = member.inline_agent.as_ref();
-            let model = resolve_authorized_spawn_model_for_host(
-                host.as_ref(),
-                parent,
+            let model = resolve_spawn_model(
+                &model_catalog,
+                definition,
+                call_options,
                 SpawnModelRequest {
                     agent: agent.as_str().to_owned(),
                     model: non_empty(member.model.as_ref())
@@ -446,8 +483,7 @@ impl Tool for TaskTool {
                     effort: non_empty(member.effort.as_ref()),
                 },
             )
-            .await
-            .map_err(spawn_error)?;
+            .map_err(|error| spawn_error(HostError::InvalidInput(error.to_string())))?;
             specs.push(MemberSpec {
                 agent,
                 model,

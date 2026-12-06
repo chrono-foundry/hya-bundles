@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -10,7 +11,7 @@ use hya_bundle_sdk::conversion::{decode_body, decode_projection, encode_event, j
 use hya_bundle_sdk::dispatch::host::{bundle_storage, session_store};
 use hya_bundle_sdk::status::*;
 use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{ActorClaim, Envelope, OwnerRunId, Projection, SessionId};
+use hya_bundle_sdk::{ActorClaim, Envelope, EventSeq, OwnerRunId, Projection, SessionId};
 use hya_bundle_sdk::{
     AttachmentData, CallContext, CallError, Method, Packet, ServiceTask, WireMessage,
 };
@@ -23,8 +24,28 @@ type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 type Job = Box<dyn for<'a> FnOnce(&'a CallContext<'a>) -> JobFuture<'a> + Send>;
 
+const RPC_SHARDS: usize = 16;
+const EVENT_BUS_CAPACITY: usize = 16_384;
+
+pub(crate) struct ServiceTasks(Vec<ServiceTask>);
+
+impl ServiceTasks {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.iter().any(ServiceTask::is_finished)
+    }
+
+    pub(crate) async fn stop(self) -> Result<(), CallError> {
+        let results = futures::future::join_all(self.0.into_iter().map(ServiceTask::stop)).await;
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Runtime {
-    work: mpsc::UnboundedSender<Job>,
+    work: Vec<mpsc::UnboundedSender<Job>>,
+    next_shard: AtomicUsize,
     encoding: w::Encoding,
     admissions: Admissions,
     events: broadcast::Sender<Envelope>,
@@ -35,63 +56,102 @@ impl Runtime {
         context: &CallContext<'_>,
         end: u64,
         hooks: Arc<crate::MultiAgentHooks>,
-    ) -> Result<(Arc<Self>, ServiceTask), CallError> {
-        let (work, mut jobs) = mpsc::unbounded_channel::<Job>();
+    ) -> Result<(Arc<Self>, ServiceTasks), CallError> {
         let event_conduit = subscribe_events(context).await?;
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = broadcast::channel(EVENT_BUS_CAPACITY);
         let event_sender = events.clone();
-        let task = context.spawn_service(move |host| {
+        let mut tasks = Vec::with_capacity(RPC_SHARDS + 2);
+
+        let event_hooks = hooks.clone();
+        tasks.push(context.spawn_service(move |host| {
             Box::pin(async move {
-                let mut running = FuturesUnordered::<JobFuture<'_>>::new();
-                let event_hooks = hooks.clone();
-                running.push(Box::pin(async move {
-                    let mut id = event_conduit;
-                    loop {
-                        match pump_events(host, id, &event_sender, &event_hooks).await {
-                            Err(err) if matches!(err.code, STATUS_CLOSED | STATUS_DATA_LOSS) => {}
-                            Err(err) => {
-                                tracing::error!(%err, "supervisor event conduit stopped");
-                                return;
-                            }
-                            Ok(()) => return,
-                        }
-                        match subscribe_events(host).await {
-                            Ok(conduit) => {
-                                id = conduit;
-                                event_hooks.event_gap();
-                            }
-                            Err(err) => {
-                                tracing::error!(%err, "supervisor event conduit could not resume");
-                                return;
-                            }
-                        }
-                    }
-                }));
-                running.push(Box::pin(async move {
-                    if let Err(err) = pump_session_end(host, end, hooks).await {
-                        tracing::error!(%err, "session-end conduit stopped");
-                    }
-                }));
+                let mut id = event_conduit;
                 loop {
-                    tokio::select! {
+                    let result = tokio::select! {
                         biased;
-                        () = host.cancellation().cancelled() => break,
-                        _ = running.next(), if !running.is_empty() => {}
-                        Some(job) = jobs.recv() => running.push(job(host)),
-                        else => break,
+                        () = host.cancellation().cancelled() => return Ok(()),
+                        result = pump_events(host, id, &event_sender, &event_hooks) => result,
+                    };
+                    match result {
+                        Err(err) if matches!(err.code, STATUS_CLOSED | STATUS_DATA_LOSS) => {}
+                        Err(err) => {
+                            tracing::error!(%err, "supervisor event conduit stopped");
+                            return Ok(());
+                        }
+                        Ok(()) => return Ok(()),
+                    }
+                    let resumed = tokio::select! {
+                        biased;
+                        () = host.cancellation().cancelled() => return Ok(()),
+                        resumed = subscribe_events(host) => resumed,
+                    };
+                    match resumed {
+                        Ok(conduit) => {
+                            id = conduit;
+                            event_hooks.event_gap();
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "supervisor event conduit could not resume");
+                            return Ok(());
+                        }
+                    }
+                }
+            })
+        })?);
+
+        tasks.push(context.spawn_service(move |host| {
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = host.cancellation().cancelled() => {}
+                    result = pump_session_end(host, end, hooks) => {
+                        if let Err(err) = result {
+                            tracing::error!(%err, "session-end conduit stopped");
+                        }
                     }
                 }
                 Ok(())
             })
-        })?;
+        })?);
+
+        let mut work = Vec::with_capacity(RPC_SHARDS);
+        for _ in 0..RPC_SHARDS {
+            let (tx, mut jobs) = mpsc::unbounded_channel::<Job>();
+            work.push(tx);
+            tasks.push(context.spawn_service(move |host| {
+                Box::pin(async move {
+                    let mut running = FuturesUnordered::<JobFuture<'_>>::new();
+                    loop {
+                        while let Ok(job) = jobs.try_recv() {
+                            running.push(job(host));
+                        }
+                        tokio::select! {
+                            biased;
+                            () = host.cancellation().cancelled() => break,
+                            Some(job) = jobs.recv() => {
+                                running.push(job(host));
+                                while let Ok(job) = jobs.try_recv() {
+                                    running.push(job(host));
+                                }
+                            }
+                            _ = running.next(), if !running.is_empty() => {}
+                            else => break,
+                        }
+                    }
+                    Ok(())
+                })
+            })?);
+        }
+
         Ok((
             Arc::new(Self {
                 work,
+                next_shard: AtomicUsize::new(0),
                 encoding: context.encoding(),
                 admissions: Arc::default(),
                 events,
             }),
-            task,
+            ServiceTasks(tasks),
         ))
     }
 
@@ -101,7 +161,8 @@ impl Runtime {
         packet: Packet<I, AttachmentData>,
     ) -> Result<Packet<O, AttachmentData>, HostError> {
         let (mut reply, answer) = oneshot::channel::<Reply<O>>();
-        self.work
+        let shard = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.work.len();
+        self.work[shard]
             .send(Box::new(move |host| {
                 Box::pin(async move {
                     let client = host.host();
@@ -268,11 +329,38 @@ impl HostSessionStore for Runtime {
         }
     }
 
+    async fn read_session_header(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        let mut reply = self
+            .call(
+                session_store::READ_PROJECTION,
+                Packet::new(h::ReadProjectionRequest {
+                    session: session.to_string(),
+                    field_mask: Some(w::FieldMask {
+                        paths: ["session", "last_seq"].map(str::to_owned).into(),
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let view = required(reply.message.projection.take(), "projection")?;
+        Ok(Arc::new(decode_projection(&reply, view, self.encoding)?))
+    }
+
     async fn read_extension_state(
         &self,
         session: SessionId,
         bundle: &str,
     ) -> Result<Option<Value>, HostError> {
+        self.read_extension_state_with_seq(session, bundle)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn read_extension_state_with_seq(
+        &self,
+        session: SessionId,
+        bundle: &str,
+    ) -> Result<(Option<Value>, EventSeq), HostError> {
         let reply = self
             .call(
                 session_store::READ_EXTENSION_STATE,
@@ -283,7 +371,8 @@ impl HostSessionStore for Runtime {
                 }),
             )
             .await?;
-        Ok(decode_body(&reply, &reply.message.value)?)
+        let seq = EventSeq(reply.message.revision);
+        Ok((decode_body(&reply, &reply.message.value)?, seq))
     }
 
     async fn session_metadata(
@@ -1037,7 +1126,7 @@ impl HostExtensionRegistry for Runtime {
                 session,
                 required(row.event.clone(), "prepared event")?,
             )?;
-            let grant = required(row.capability.clone(), "prepared event capability")?;
+            let grant = required(row.capability, "prepared event capability")?;
             prepared.push((session, event, grant));
         }
         Ok(BundleApiResult {
@@ -1046,6 +1135,19 @@ impl HostExtensionRegistry for Runtime {
             body: decode_body(&reply, &result.body)?.unwrap_or(Value::Null),
             prepared,
         })
+    }
+
+    async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
+        let reply = self
+            .call(
+                extension_registry::HAS_HOOK,
+                Packet::new(h::HasHookRequest {
+                    session: session.map(|id| id.to_string()),
+                    point: point.into(),
+                }),
+            )
+            .await?;
+        Ok(reply.message.present)
     }
 
     async fn invoke_hook(
@@ -1121,7 +1223,7 @@ async fn subscribe_events(host: &CallContext<'_>) -> Result<u64, CallError> {
             event_bus::SUBSCRIBE,
             Packet::new(h::SubscribeRequest {
                 filter: Some(w::stream::EventFilter {
-                    event_kinds: ["extension", "message_finished", "tool_result", "error"]
+                    event_kinds: ["extension", "message_finished", "error"]
                         .map(str::to_owned)
                         .into(),
                     ..Default::default()

@@ -143,6 +143,7 @@ async fn stream_policy_configures_the_three_host_depth_pools() {
 
     let host = TestHost::new(BUNDLE_ID);
     configure_streams(&host.context()).await.unwrap();
+    let [root_cap, child_cap, grand_cap] = hya_multi_agent_core::governor::stream_tier_capacities();
     assert_eq!(
         host.governor().unwrap(),
         ConfigureRequest {
@@ -150,23 +151,23 @@ async fn stream_policy_configures_the_three_host_depth_pools() {
                 StreamTier {
                     min_depth: 0,
                     max_depth: Some(0),
-                    capacity: 28,
-                    reserved: 28
+                    capacity: root_cap,
+                    reserved: root_cap
                 },
                 StreamTier {
                     min_depth: 1,
                     max_depth: Some(1),
-                    capacity: 50,
-                    reserved: 50
+                    capacity: child_cap,
+                    reserved: child_cap
                 },
                 StreamTier {
                     min_depth: 2,
                     max_depth: None,
-                    capacity: 50,
-                    reserved: 50
+                    capacity: grand_cap,
+                    reserved: grand_cap
                 },
             ],
-            total_capacity: 128,
+            total_capacity: root_cap + child_cap + grand_cap,
         }
     );
 }

@@ -90,3 +90,57 @@ test("basic-tui-components registers jobs panel replacing built-in jobs and rend
     vm.dispose();
   }
 });
+
+function countNodes(node: RenderNode | null | undefined): number {
+  if (!node) return 0;
+  if (node.kind === "row" || node.kind === "column" || node.kind === "box") {
+    return 1 + node.children.reduce((sum, child) => sum + countNodes(child), 0);
+  }
+  return 1;
+}
+
+test("sessions and jobs panels window 250 subagents well below maxNodes", async () => {
+  const members = Array.from({ length: 250 }, (_, i) => ({
+    child: `c_${i}`,
+    handle: `main/hya-task-${i}`,
+  }));
+  const children = Array.from({ length: 250 }, (_, i) => ({
+    id: `c_${i}`,
+    agent: "hya-task",
+    parent: "root",
+    temporary: false,
+    archived: false,
+    busy: i < 200,
+    waiting: i === 249,
+  }));
+  const ctx: ExtensionContext = {
+    terminal: { columns: 100, rows: 30 },
+    session: { id: "root", title: "Root", agent: "hya-main", busy: true },
+    sessions: {
+      ready: true,
+      selected: "c_248",
+      items: [
+        { id: "root", title: "Root", agent: "hya-main", temporary: false, archived: false, busy: true, waiting: false, members },
+        ...children,
+      ],
+    },
+  };
+  const { vm, call } = await open(ctx);
+  try {
+    const sessionsView = await call("tui/render", { surface: { kind: "panel", id: "sessions" }, width: 80, height: 30, now: 0 });
+    expect(countNodes(sessionsView.root)).toBeLessThan(100);
+    const sessionLines = lines(sessionsView.root).join("\n");
+    expect(sessionLines).toContain("250 subagents");
+    expect(sessionLines).toContain("main/hya-task-248");
+    expect(sessionLines).toContain("main/hya-task-249");
+    expect(sessionLines).toContain("+230 more subagents");
+
+    const jobsView = await call("tui/render", { surface: { kind: "panel", id: "jobs" }, width: 80, height: 30, now: 0 });
+    expect(countNodes(jobsView.root)).toBeLessThan(100);
+    const jobLines = lines(jobsView.root).join("\n");
+    expect(jobLines).toContain("main/hya-task-249 · waiting for input");
+    expect(jobLines).toContain("+181 more active subagents");
+  } finally {
+    vm.dispose();
+  }
+});
