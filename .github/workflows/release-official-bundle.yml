@@ -71,6 +71,7 @@ jobs:
           if [[ "$MODE" == portable ]]; then
             cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
           else
+            cargo fetch --locked --manifest-path hya-host/Cargo.toml
             cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
           fi
       - name: Pack and inventory release assets
