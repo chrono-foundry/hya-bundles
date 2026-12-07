@@ -150,7 +150,7 @@ def test(hya, dist, count):
         row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 20, False: 12}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
 
     with tempfile.TemporaryDirectory(prefix="hya-native-v3-") as scratch:
         root = Path(scratch)
@@ -308,6 +308,8 @@ def test(hya, dist, count):
         with model_server(script) as (model, errors):
             (cfg / "config.toml").write_text(
                 'schema_version = 3\ndefault_model = "fake/model"\n[tools.code]\nmode = "with_tools"\n'
+                # Keep the batch in the fake model's full window so edits see every read.
+                '[context]\ncompact_max_context = 0\n'
             )
             (cfg / "models.toml").write_text(
                 'schema_version = 1\n[providers.fake]\nkind = "openai-compatible"\n'
@@ -398,7 +400,12 @@ def official_test_signature(hya, scratch, archive, env):
     # StreamGovernor is deliberately granted only after provenance verification.
     # The host's own test fixture generates an isolated trust root and proof.
     source = Path(hya).parents[2]
-    fixture = source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs"
+    fixture = next(
+        p for p in (
+            source / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
+            source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs",
+        ) if p.is_file()
+    )
     signer = scratch / "signer"
     (signer / "src").mkdir(parents=True)
     shutil.copyfile(fixture, signer / "src" / "sigstore_fixture.rs")
@@ -433,7 +440,7 @@ def test_stateful(hya, dist):
         row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 20, False: 12}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
     assert all(row["version"] == "0.2.0" for row in inventory if row["id"] in STATEFUL)
 
     with tempfile.TemporaryDirectory(prefix="hya-stateful-v3-") as scratch:

@@ -61,12 +61,18 @@ jobs:
           path: hya-host
           persist-credentials: false
       - name: Set up packaging tools
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           python3 -m venv "$RUNNER_TEMP/packaging"
           "$RUNNER_TEMP/packaging/bin/pip" install PyYAML==6.0.3
           echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
-          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
+          if [[ "$MODE" == portable ]]; then
+            cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
+          else
+            cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
+          fi
       - name: Pack and inventory release assets
         env:
           TARGET: ${{ matrix.target }}
@@ -79,7 +85,11 @@ jobs:
             python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
             cp sdk/hya-abi-v3-sdk-*.tar.gz dist/
           else
+            curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+            export PATH="$HOME/.bun/bin:$PATH"
+            export HYA_BIN="$PWD/hya-host/target/debug/hya"
             python3 scripts/package.py "$xtask" portable dist
+            "$HYA_BIN" bundle verify --strict --protocol-smoke dist/hya--provider-anthropic-any.hyabundle
           fi
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         id: attest
@@ -120,7 +130,7 @@ jobs:
           SDK_VERSION: ${{ needs.pin.outputs.sdk_version }}
         run: |
           notes="$(mktemp)"
-          printf "Includes 20 Native ABI v3 bundles and 12 portable bundles, built against Native ABI \`v%s\` with \`hya-bundle-sdk\` \`%s\` from \`%s@%s\`.\n" \
+          printf "Includes 19 Native ABI v3 bundles and 13 portable bundles, built against Native ABI \`v%s\` with \`hya-bundle-sdk\` \`%s\` from \`%s@%s\`.\n" \
             "$ABI_SEMVER" "$SDK_VERSION" "$HYA_REPO" "${HYA_REF:0:12}" > "$notes"
           cd dist
           sha256sum -- * > SHA256SUMS

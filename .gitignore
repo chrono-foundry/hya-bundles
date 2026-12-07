@@ -4,3 +4,5 @@
 /sdk/
 /target/
 /packages
+node_modules/
+bundles/builtin/provider-anthropic/dist/

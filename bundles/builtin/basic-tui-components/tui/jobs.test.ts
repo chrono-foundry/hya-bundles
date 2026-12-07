@@ -1,8 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import { ExtensionVm, bundleExtension } from "../../../../packages/hya-tui-sdk/src/host";
-import type { ExtensionContext, TuiMethod, TuiMethodMap } from "../../../../packages/hya-tui-sdk/src/protocol";
-import type { RenderNode } from "../../../../packages/hya-tui-sdk/src/render";
+import type { ExtensionContext, RenderNode, TuiMethod, TuiMethodMap } from "../../../../packages/hya-tui-sdk/src/wire";
 
 const entry = join(import.meta.dir, "main.ts");
 let script = "";
