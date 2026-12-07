@@ -14,6 +14,26 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
+def maybe_build_js_bundle(bundle_dir: Path):
+    package_json = bundle_dir / "package.json"
+    lockfile = bundle_dir / "bun.lock"
+    if not package_json.is_file() or not lockfile.is_file():
+        return
+    scripts = json.loads(package_json.read_text()).get("scripts", {})
+    if "build" not in scripts:
+        return
+    run(
+        "bun",
+        "install",
+        "--cwd",
+        str(bundle_dir),
+        "--frozen-lockfile",
+        "--ignore-scripts",
+        "--omit=optional",
+    )
+    run("bun", "run", "--cwd", str(bundle_dir), "build")
+
+
 def main():
     xtask, mode, dist, *sdk_args = sys.argv[1:]
     dist = Path(dist)
@@ -52,12 +72,22 @@ def main():
             ctypes.CDLL(str(library)).hya_v3_entry
             run(xtask, "package-native-tool-library", manifest.parent, library, artifact)
         else:
+            if kind == "js":
+                maybe_build_js_bundle(manifest.parent)
             if hya := os.environ.get("HYA_BIN"):
                 run(hya, "bundle", "pack", manifest.parent, artifact)
             else:
                 run(xtask, "package-bundle", manifest.parent, artifact)
         if native and (hya := os.environ.get("HYA_BIN")):
             run(hya, "bundle", "verify", artifact)
+        elif (
+            not native
+            and kind == "js"
+            and runtime.get("mode") == "process"
+            and "providers" in (runtime.get("capabilities") or [])
+            and (hya := os.environ.get("HYA_BIN"))
+        ):
+            run(hya, "bundle", "verify", "--strict", "--protocol-smoke", artifact)
         if not native and "abi_version" in runtime:
             raise ValueError(f"{bundle_id}: portable bundles cannot declare a native ABI")
         record = dict(
@@ -73,7 +103,7 @@ def main():
                            ("encoding", "required_interfaces", "optional_interfaces")
                            if key in runtime})
         records.append(record)
-    expected = 20 if native else 12
+    expected = 19 if native else 13
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")

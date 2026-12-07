@@ -17,7 +17,6 @@ members = [
     "bundles/builtin/network/native",
     "bundles/builtin/openai-oauth/native",
     "bundles/builtin/plan/native",
-    "bundles/builtin/provider-anthropic/native",
     "bundles/builtin/provider-google/native",
     "bundles/builtin/provider-grok/native",
     "bundles/builtin/provider-openai/native",

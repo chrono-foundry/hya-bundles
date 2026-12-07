@@ -370,7 +370,11 @@ def main():
             f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(project))}]\ntrust = "all"\n')
         (config / "config.toml").write_text('schema_version = 3\ndefault_model = "anthropic/claude-opus-4-6"\n')
         for name in ("anthropic", "google", "openai", "grok"):
-            path = archives / f"hya--provider-{name}-{target}.hyabundle"
+            candidates = (
+                archives / f"hya--provider-{name}-any.hyabundle",
+                archives / f"hya--provider-{name}-{target}.hyabundle",
+            )
+            path = next((p for p in candidates if p.is_file()), candidates[1])
             subprocess.run([hya, "bundle", "install", "-y", path], cwd=project, env=env,
                            check=True, capture_output=True, timeout=40)
         chatgpt_archive = archives / f"hya--openai-oauth-{target}.hyabundle"

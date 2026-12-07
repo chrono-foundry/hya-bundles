@@ -59,6 +59,8 @@ jobs:
             --target x86_64-unknown-linux-gnu --out sdk
           export HYA_BIN="$PWD/hya-host/target/debug/hya"
           export CARGO_TARGET_DIR="$PWD/target"
+          curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          export PATH="$HOME/.bun/bin:$PATH"
           cargo test --workspace
           python3 scripts/package.py "$xtask" portable dist
           python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
@@ -68,8 +70,6 @@ jobs:
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
           python3 scripts/test-providers-v3.py --hya "$HYA_BIN" --archives dist \
             --compaction-archive dist/hya--compaction-x86_64-unknown-linux-gnu.hyabundle
-          curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
-          export PATH="$HOME/.bun/bin:$PATH"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --multi-agent
   javascript:
     needs: pin
@@ -88,4 +88,6 @@ jobs:
           curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
           export PATH="$HOME/.bun/bin:$PATH"
           HYA_SRC=hya-host bash scripts/link-hya.sh
+          bun install --cwd bundles/builtin/provider-anthropic --frozen-lockfile --ignore-scripts --omit=optional
+          bun run --cwd bundles/builtin/provider-anthropic build
           bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/
