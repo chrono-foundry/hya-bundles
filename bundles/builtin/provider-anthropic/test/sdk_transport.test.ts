@@ -20,6 +20,7 @@ import {
   buildColdStartUserMessage,
   SdkSessionManager,
   type SdkQueryFn,
+  ToolResultMailbox,
 } from "../src/transport_sdk";
 import type { Message, ProviderEvent, ProviderStreamStartParams } from "../src/types";
 
@@ -726,23 +727,34 @@ test("host config file takes precedence and explicit config errors reach RPC cal
       writeFileSync(file, content);
       expect(() => loadBundleConfig(env)).toThrow("configuration");
     }
-    rmSync(file);
-    expect(() => loadBundleConfig({ HYA_BUNDLE_CONFIG_PATH: file })).toThrow("configuration");
+    // Malformed HYA_BUNDLE_CONFIG_FILE surfaces as RPC error -32603 on both RPCs.
+    writeFileSync(file, 'transport = "invalid_mode"');
     const frames: unknown[] = [];
     const server = new ProviderRpcServer({
-      loadConfig: () => loadBundleConfig(env), write: frame => { frames.push(frame); },
+      loadConfig: () => loadBundleConfig(env),
+      write: (frame) => {
+        frames.push(frame);
+      },
     });
     for (const method of ["provider/models", "provider/stream_start"]) {
       await server.handleMessage({ jsonrpc: "2.0", id: method, method, params: sdkParams() });
       expect(frames.at(-1)).toMatchObject({ id: method, error: { code: -32603 } });
     }
+    // Non-ENOENT read error (directory path) on HYA_BUNDLE_CONFIG_FILE also throws.
+    expect(() => loadBundleConfig({ HYA_BUNDLE_CONFIG_FILE: dir })).toThrow("configuration");
+    // Missing host-injected HYA_BUNDLE_CONFIG_FILE falls back to default (matching host bundle_config.rs)
+    // and does NOT silently read legacy HYA_BUNDLE_CONFIG_PATH.
+    rmSync(file);
+    expect(loadBundleConfig(env)).toEqual({ transport: "auto" });
+    // Explicit legacy HYA_BUNDLE_CONFIG_PATH pointing to a missing file still throws.
+    expect(() => loadBundleConfig({ HYA_BUNDLE_CONFIG_PATH: file })).toThrow("configuration");
   } finally {
     rmSync(dir, { recursive: true });
   }
 });
 
-test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on rotation", async () => {
-  const keys: (string | undefined)[] = [];
+test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on rotation and endpoint change", async () => {
+  const seenAuth: Array<{ key?: string; baseUrl?: string }> = [];
   let closed = 0;
   let ended = Promise.withResolvers<unknown>();
   const server = new ProviderRpcServer({
@@ -750,7 +762,7 @@ test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on 
     sdkDeps: {
       executableDeps: { which: () => "/fixture/claude" },
       queryFn: ({ options }) => {
-        keys.push(options?.env?.ANTHROPIC_API_KEY);
+        seenAuth.push({ key: options?.env?.ANTHROPIC_API_KEY });
         async function* run() {
           yield { type: "result", subtype: "success", result: "ok" } as SDKMessage;
         }
@@ -765,19 +777,488 @@ test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on 
   const params = sdkParams({ kind: "claude-sdk", credential: { token: "first", account_id: "a" } });
   try {
     await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "provider/models", params });
-    expect(keys).toEqual(["first"]);
-    for (const [token, account] of [["first", "a"], ["second", "a"], ["second", "b"]]) {
+    expect(seenAuth.map((s) => s.key)).toEqual(["first"]);
+    for (const [token, account, baseUrl, providerId] of [
+      ["first", "a", "https://api.anthropic.com/v1", "anthropic"],
+      ["second", "a", "https://api.anthropic.com/v1", "anthropic"],
+      ["second", "b", "https://api.anthropic.com/v1", "anthropic"],
+      ["second", "b", "https://proxy.example.com/v1", "anthropic"],
+      ["second", "b", "https://proxy.example.com/v1", "anthropic-alt"],
+    ]) {
       params.credential = { token, account_id: account };
+      params.base_url = baseUrl;
+      params.provider_id = providerId;
       ended = Promise.withResolvers<unknown>();
       await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "provider/stream_start", params });
       expect(await ended.promise).toBeNull();
-      params.messages.push({ role: "assistant", id: params.message, model: params.model, agent: "build", parts: [] },
-        ...sdkParams().messages);
+      params.messages.push(
+        { role: "assistant", id: params.message, model: params.model, agent: "build", parts: [] },
+        ...sdkParams().messages,
+      );
       params.message = randomUUID();
     }
-    expect(keys).toEqual(["first", "first", "second", "second"]);
-    expect(closed).toBe(3);
+    // Discovery + 5 distinct authority/credential/endpoint turns -> 6 queries total, 5 previous closed (1 discovery + 4 evicted).
+    expect(seenAuth.map((s) => s.key)).toEqual(["first", "first", "second", "second", "second", "second"]);
+    expect(closed).toBe(5);
   } finally {
     server.shutdownAll();
   }
+});
+
+test("ToolResultMailbox matches tool_use_ids strictly and never swaps concurrent same-name tool results", async () => {
+  const mailbox = new ToolResultMailbox();
+
+  // Call A arrives and waits; result B arrives BEFORE call B -> must be buffered, NOT delivered to A!
+  const callA = mailbox.waitForResult({ name: "read", args: { path: "a.txt" }, toolUseId: "toolu_a" });
+  let aResolved = false;
+  void callA.then(() => {
+    aResolved = true;
+  });
+
+  mailbox.deliverResult("read", "toolu_b", { content: [{ type: "text", text: "B-content" }] });
+  await Promise.resolve();
+  expect(aResolved).toBe(false);
+
+  // Result A arrives -> satisfies A; then call B arrives -> receives buffered B!
+  mailbox.deliverResult("read", "toolu_a", { content: [{ type: "text", text: "A-content" }] });
+  const callB = mailbox.waitForResult({ name: "read", args: { path: "b.txt" }, toolUseId: "toolu_b" });
+
+  expect(await callA).toEqual({ content: [{ type: "text", text: "A-content" }] });
+  expect(await callB).toEqual({ content: [{ type: "text", text: "B-content" }] });
+
+  // Name-only matching works ONLY when neither side carries an ID and there is a single candidate.
+  const idlessWait = mailbox.waitForResult({ name: "stat", args: {} });
+  mailbox.deliverResult("stat", "toolu_other", { content: [{ type: "text", text: "wrong-id" }] });
+  let idlessResolved = false;
+  void idlessWait.then(() => {
+    idlessResolved = true;
+  });
+  await Promise.resolve();
+  expect(idlessResolved).toBe(false);
+  mailbox.deliverResult("stat", undefined, { content: [{ type: "text", text: "right-idless" }] });
+  expect(await idlessWait).toEqual({ content: [{ type: "text", text: "right-idless" }] });
+
+  // Two ambiguous id-less waiters for the same name must NOT be matched by an id-less delivery.
+  const ambig1 = mailbox.waitForResult({ name: "dup", args: {} });
+  const ambig2 = mailbox.waitForResult({ name: "dup", args: {} });
+  let ambigHit = false;
+  void ambig1.then(() => { ambigHit = true; }, () => {});
+  void ambig2.then(() => { ambigHit = true; }, () => {});
+  mailbox.deliverResult("dup", undefined, { content: [{ type: "text", text: "ambiguous" }] });
+  await Promise.resolve();
+  expect(ambigHit).toBe(false);
+  mailbox.close("done");
+});
+
+test("SDK session bridges two concurrent same-name tool calls returning out of order without swapping", async () => {
+  let resultForCallA: Record<string, unknown> | undefined;
+  let resultForCallB: Record<string, unknown> | undefined;
+  let queryStarts = 0;
+
+  const mockQuery: SdkQueryFn = ({ prompt, options }) => {
+    queryStarts++;
+    const mcpConfig = options?.mcpServers?.hya as McpSdkServerConfigWithInstance;
+    const transport = createMockMcpTransport();
+
+    async function* run(): AsyncGenerator<SDKMessage, void> {
+      await mcpConfig.instance.connect(
+        transport as unknown as Parameters<typeof mcpConfig.instance.connect>[0],
+      );
+      const iter = (prompt as AsyncIterable<SDKUserMessage>)[Symbol.asyncIterator]();
+      await iter.next();
+
+      // Round 1: emit two concurrent mcp__hya__read tool calls with distinct upstream tool_use_ids.
+      yield {
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "tool_use", id: "toolu_read_1", name: "mcp__hya__read" },
+        },
+      } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' },
+        },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "content_block_stop", index: 0 } } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 1,
+          content_block: { type: "tool_use", id: "toolu_read_2", name: "mcp__hya__read" },
+        },
+      } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 1,
+          delta: { type: "input_json_delta", partial_json: '{"path":"b.txt"}' },
+        },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "content_block_stop", index: 1 } } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: { type: "message_delta", delta: { stop_reason: "tool_use" } },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "message_stop" } } as unknown as SDKMessage;
+
+      // Call 1 starts waiting first; Call 2 arrives only after a tick, while Hya delivers results in reverse order.
+      const callAPromise = transport.request("tools/call", {
+        name: "read",
+        arguments: { path: "a.txt" },
+        _meta: { "claudecode/toolUseId": "toolu_read_1" },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const callBPromise = transport.request("tools/call", {
+        name: "read",
+        arguments: { path: "b.txt" },
+        _meta: { "claudecode/toolUseId": "toolu_read_2" },
+      });
+
+      [resultForCallA, resultForCallB] = await Promise.all([callAPromise, callBPromise]);
+
+      yield {
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "text" } },
+      } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "both read" } },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "content_block_stop", index: 0 } } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: { type: "message_delta", delta: { stop_reason: "end_turn" } },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "message_stop" } } as unknown as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "both read" } as unknown as SDKMessage;
+    }
+
+    return createMockQueryHandle(run());
+  };
+
+  const manager = new SdkSessionManager({
+    queryFn: mockQuery,
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+
+  try {
+    const r1Params = sdkParams();
+    const r1Events: ProviderEvent[] = [];
+    await manager.stream(r1Params, { transport: "sdk" }, (evs) => { r1Events.push(...evs); }, new AbortController().signal);
+
+    const calls = r1Events.filter(
+      (e): e is Extract<ProviderEvent, { type: "tool_call_requested" }> => e.type === "tool_call_requested",
+    );
+    expect(calls).toHaveLength(2);
+
+    // Deliver results in REVERSE order (toolu_read_2 first, then toolu_read_1)!
+    const r2Messages: Message[] = [
+      ...r1Params.messages,
+      {
+        role: "assistant",
+        id: r1Params.message,
+        agent: "build",
+        model: r1Params.model,
+        last_step_start: 0,
+        parts: [
+          {
+            type: "tool",
+            id: calls[1].part,
+            call_id: calls[1].call,
+            name: "read",
+            provider_data: calls[1].provider_data,
+            state: { phase: "completed", input: { path: "b.txt" }, output: "content-of-b", time_ms: 1 },
+          },
+          {
+            type: "tool",
+            id: calls[0].part,
+            call_id: calls[0].call,
+            name: "read",
+            provider_data: calls[0].provider_data,
+            state: { phase: "completed", input: { path: "a.txt" }, output: "content-of-a", time_ms: 2 },
+          },
+        ],
+      },
+    ];
+
+    await manager.stream(
+      sdkParams({ message: randomUUID(), messages: r2Messages }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(queryStarts).toBe(1);
+    expect(resultForCallA?.result).toEqual({
+      content: [{ type: "text", text: "content-of-a" }],
+      isError: false,
+    });
+    expect(resultForCallB?.result).toEqual({
+      content: [{ type: "text", text: "content-of-b" }],
+      isError: false,
+    });
+  } finally {
+    manager.closeAll();
+  }
+});
+
+test("concurrent streams on the same SDK session serialize cleanly and close only by entry identity", async () => {
+  const closedIds: number[] = [];
+  const startedIds: number[] = [];
+  const gate1 = Promise.withResolvers<void>();
+  const gate2 = Promise.withResolvers<void>();
+  let nextId = 0;
+
+  const mockQuery: SdkQueryFn = () => {
+    const id = ++nextId;
+    startedIds.push(id);
+    async function* run(): AsyncGenerator<SDKMessage, void> {
+      if (id === 1) {
+        await gate1.promise;
+        throw new Error("stream 1 failed");
+      }
+      await gate2.promise;
+      yield { type: "result", subtype: "success", is_error: false, result: `reply-${id}` } as unknown as SDKMessage;
+    }
+    return createMockQueryHandle(run(), {
+      onClose: () => {
+        closedIds.push(id);
+      },
+    });
+  };
+
+  const manager = new SdkSessionManager({
+    queryFn: mockQuery,
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+
+  try {
+    // Launch Stream 1 and Stream 2 concurrently on the SAME session ID.
+    const p1 = manager.stream(sdkParams(), { transport: "sdk" }, () => {}, new AbortController().signal);
+    const p2Events: ProviderEvent[] = [];
+    const p2 = manager.stream(
+      sdkParams(),
+      { transport: "sdk" },
+      (evs) => {
+        p2Events.push(...evs);
+      },
+      new AbortController().signal,
+    );
+
+    // Wait a tick: only Query #1 should have started; Stream 2 must wait instead of killing Query #1!
+    await new Promise((r) => setTimeout(r, 15));
+    expect(startedIds).toEqual([1]);
+    expect(closedIds).toEqual([]);
+
+    // Now fail Stream 1: its cleanup closes Query #1 ONLY and releases the lock for Stream 2.
+    gate1.resolve();
+    await expect(p1).rejects.toThrow("stream 1 failed");
+
+    // Wait a tick for Stream 2 to acquire lock and start Query #2.
+    await new Promise((r) => setTimeout(r, 15));
+    expect(startedIds).toEqual([1, 2]);
+    expect(closedIds).toEqual([1]);
+
+    // Launch Stream 3 concurrently and cancel it while waiting -> must NOT close Query #2!
+    const ctrl3 = new AbortController();
+    const p3 = manager.stream(sdkParams(), { transport: "sdk" }, () => {}, ctrl3.signal);
+    await new Promise((r) => setTimeout(r, 10));
+    ctrl3.abort();
+    await expect(p3).rejects.toThrow(/cancelled/);
+    expect(closedIds).toEqual([1]);
+
+    // Now finish Stream 2 cleanly.
+    gate2.resolve();
+    await p2;
+    expect(closedIds).toEqual([1]);
+    expect(p2Events.some((e) => e.type === "text_delta" && e.delta === "reply-2")).toBe(true);
+    expect(manager.activeSessionCount).toBe(1);
+  } finally {
+    manager.closeAll();
+  }
+});
+
+test("ProviderRpcServer stream_cancel on a queued SDK stream does not close the active stream", async () => {
+  const closedIds: number[] = [];
+  const gate = Promise.withResolvers<void>();
+  let nextId = 0;
+  const ends = new Map<string, PromiseWithResolvers<unknown>>();
+  const server = new ProviderRpcServer({
+    loadConfig: () => ({ transport: "sdk" }),
+    sdkDeps: {
+      executableDeps: { which: () => "/fixture/claude", exists: () => true },
+      queryFn: () => {
+        const id = ++nextId;
+        async function* run(): AsyncGenerator<SDKMessage, void> {
+          await gate.promise;
+          yield { type: "result", subtype: "success", is_error: false, result: `ok-${id}` } as unknown as SDKMessage;
+        }
+        return createMockQueryHandle(run(), {
+          onClose: () => {
+            closedIds.push(id);
+          },
+        });
+      },
+    },
+    write(frame) {
+      const msg = frame as { method?: string; params?: { stream_id: string; error: unknown } };
+      if (msg.method === "provider/stream_end" && msg.params) {
+        ends.get(msg.params.stream_id)?.resolve(msg.params.error);
+      }
+    },
+  });
+
+  try {
+    const s1 = sdkParams();
+    const s2 = sdkParams();
+    ends.set(s1.stream_id, Promise.withResolvers<unknown>());
+    ends.set(s2.stream_id, Promise.withResolvers<unknown>());
+
+    await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "provider/stream_start", params: s1 });
+    await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "provider/stream_start", params: s2 });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Cancel queued Stream 2 via RPC notification.
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      method: "provider/stream_cancel",
+      params: { stream_id: s2.stream_id },
+    });
+    expect(await ends.get(s2.stream_id)!.promise).toMatchObject({ kind: "stream_interrupted" });
+    expect(closedIds).toEqual([]);
+
+    // Active Stream 1 completes unaffected.
+    gate.resolve();
+    expect(await ends.get(s1.stream_id)!.promise).toBeNull();
+    expect(closedIds).toEqual([]);
+  } finally {
+    server.shutdownAll();
+  }
+});
+
+test("cold SDK continuation preserves permitted tool-result images as native SDK image blocks", async () => {
+  const toolPartId = randomUUID();
+  const messages: Message[] = [
+    {
+      role: "user",
+      id: randomUUID(),
+      parts: [{ type: "text", id: randomUUID(), text: "Inspect screenshot.png" }],
+    },
+    {
+      role: "assistant",
+      id: randomUUID(),
+      agent: "build",
+      model: "claude-opus-4-6",
+      last_step_start: 0,
+      parts: [
+        {
+          type: "tool",
+          id: toolPartId,
+          call_id: randomUUID(),
+          name: "read",
+          state: {
+            phase: "completed",
+            input: { path: "screenshot.png" },
+            output: {
+              output: "",
+              attachments: [{ mime: "image/png", url: "data:image/png;base64,iVBORw0KGgo=" }],
+            },
+            time_ms: 3,
+          },
+        },
+      ],
+    },
+  ];
+
+  // With images enabled: native image block must be attached to the cold-start prompt.
+  const withImages = buildColdStartUserMessage(messages, SESSION, true);
+  const blocks = withImages.message.content as unknown as Array<Record<string, unknown>>;
+  expect(Array.isArray(blocks)).toBe(true);
+  expect(blocks.some((b) => b.type === "image")).toBe(true);
+  expect(blocks).toContainEqual({
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+  });
+
+  // With images disabled: no native image block and text carries Hya's standard notice.
+  const withoutImages = buildColdStartUserMessage(messages, SESSION, false);
+  const noImgBlocks = withoutImages.message.content as unknown as Array<Record<string, unknown>>;
+  expect(Array.isArray(noImgBlocks)).toBe(true);
+  expect(noImgBlocks.some((b) => b.type === "image")).toBe(false);
+  expect(String(noImgBlocks[0].text)).toContain("is not shown to you");
+
+  // End-to-end through SdkSessionManager cold continuation (fresh Query receives the image block).
+  const received: SDKUserMessage[] = [];
+  const manager = new SdkSessionManager({
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+    queryFn: ({ prompt }) => {
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        const iter = (prompt as AsyncIterable<SDKUserMessage>)[Symbol.asyncIterator]();
+        const first = await iter.next();
+        if (!first.done) received.push(first.value);
+        yield { type: "result", subtype: "success", is_error: false, result: "saw image" } as unknown as SDKMessage;
+      }
+      return createMockQueryHandle(run());
+    },
+  });
+  try {
+    await manager.stream(
+      sdkParams({ messages, images: true }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+    const sentBlocks = received[0].message.content as unknown as Array<Record<string, unknown>>;
+    expect(sentBlocks).toContainEqual({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+    });
+  } finally {
+    manager.closeAll();
+  }
+});
+
+test("SDK provider/models enforces explicit discovery deadline even if supportedModels hangs", async () => {
+  let closed = false;
+  const frames: Array<Record<string, unknown>> = [];
+  const server = new ProviderRpcServer({
+    loadConfig: () => ({ transport: "sdk" }),
+    discoveryTimeoutMs: 30,
+    sdkDeps: {
+      executableDeps: { which: () => "/fixture/claude", exists: () => true },
+      queryFn: () =>
+        ({
+          [Symbol.asyncIterator]: () => (async function* () {})(),
+          close: () => {
+            closed = true;
+          },
+          supportedModels: () => new Promise(() => {}),
+          accountInfo: () => new Promise(() => {}),
+        }) as unknown as Query,
+    },
+    write(frame) {
+      frames.push(frame as Record<string, unknown>);
+    },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 99,
+    method: "provider/models",
+    params: { kind: "claude-sdk", base_url: "https://api.anthropic.com/v1" },
+  });
+  expect(closed).toBe(true);
+  expect(frames[0]).toMatchObject({
+    id: 99,
+    result: {
+      models: [],
+      error: { kind: "timeout" },
+    },
+  });
 });

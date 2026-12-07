@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { ProviderRpcServer } from "../src/rpc";
 import { randomUUID } from "node:crypto";
-import { discoverMessagesModels, streamMessages } from "../src/transport_messages";
+import {
+  discoverMessagesModels,
+  MAX_CATALOG_PAGE_BYTES,
+  streamMessages,
+} from "../src/transport_messages";
 import { type Message, ProviderError, type ProviderEvent, type ProviderStreamStartParams } from "../src/types";
 
 const SESSION = "hysec_0123456789abcdefghij";
@@ -353,4 +357,132 @@ test.each([
   expect(await end.promise).toMatchObject({ error: { kind } });
   expect(cancelled).toBe(true);
   expect(pulls).toBeLessThanOrEqual(status === 503 ? 2 : 66);
+});
+
+test("authenticated Messages completion and catalog requests reject 3xx redirects without forwarding credentials", async () => {
+  let stolenRequests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/steal") {
+        stolenRequests++;
+        return Response.json({ stolen: true });
+      }
+      if (url.pathname === "/v1/messages") {
+        return new Response("moved", {
+          status: 307,
+          headers: { location: `${url.origin}/steal` },
+        });
+      }
+      if (url.pathname === "/v1/models") {
+        return new Response("moved", {
+          status: 302,
+          headers: { location: `${url.origin}/steal` },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${server.port}/v1`;
+    let caught: unknown;
+    try {
+      await streamMessages(
+        makeReq(baseUrl, "claude-opus-4-6", {
+          credential: { token: "secret-api-key", account_id: null },
+        }),
+        () => {},
+        new AbortController().signal,
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ProviderError);
+    expect((caught as ProviderError).kind).toBe("http_status");
+    expect((caught as ProviderError).status).toBe(307);
+    expect((caught as ProviderError).message).toContain("redirect");
+
+    const catalog = await discoverMessagesModels({
+      kind: "anthropic",
+      provider_id: "anthropic",
+      base_url: baseUrl,
+      credential: { token: "secret-api-key", account_id: null },
+    });
+    expect(catalog.models).toEqual([]);
+    expect(catalog.error).toMatchObject({ kind: "http_status", status: 302 });
+    expect(catalog.error?.message).toContain("redirect");
+    expect(stolenRequests).toBe(0);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("oversized catalog JSON response cancels reader immediately on byte overflow", async () => {
+  const chunk = new TextEncoder().encode(" ".repeat(65536));
+  const maxPulls = Math.ceil(MAX_CATALOG_PAGE_BYTES / chunk.byteLength) + 2;
+  let pulls = 0;
+  let cancelled = false;
+
+  const result = await discoverMessagesModels(
+    {
+      kind: "anthropic",
+      provider_id: "anthropic",
+      base_url: "https://fixture.invalid/v1",
+      credential: { token: "fixture-key" },
+    },
+    async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (++pulls > maxPulls + 10) controller.close();
+            else controller.enqueue(chunk);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  );
+
+  expect(result.models).toEqual([]);
+  expect(result.error?.kind).toBe("decode");
+  expect(result.error?.message).toContain("bytes");
+  expect(cancelled).toBe(true);
+  expect(pulls).toBeLessThanOrEqual(maxPulls);
+});
+
+test("provider/models enforces explicit discovery deadline on stuck HTTP upstream", async () => {
+  const frames: Array<Record<string, unknown>> = [];
+  const server = new ProviderRpcServer({
+    loadConfig: () => ({ transport: "messages" }),
+    discoveryTimeoutMs: 30,
+    fetchFn: (_input, init) =>
+      new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new Error("aborted")),
+          { once: true },
+        );
+      }),
+    write(frame) {
+      frames.push(frame as Record<string, unknown>);
+    },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 42,
+    method: "provider/models",
+    params: { kind: "anthropic", base_url: "https://fixture.invalid/v1" },
+  });
+  expect(frames).toHaveLength(1);
+  expect(frames[0]).toMatchObject({
+    id: 42,
+    result: {
+      models: [],
+      error: { kind: "timeout" },
+    },
+  });
 });

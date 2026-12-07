@@ -19,8 +19,10 @@ const SDK_ALIASES = new Set(["claude-sdk", "anthropic-sdk"]);
  * then `~/.config/hya/bundles/hya/provider-anthropic.toml`.
  */
 export function bundleConfigPath(env: Record<string, string | undefined> = process.env): string {
-  const explicit = env.HYA_BUNDLE_CONFIG_FILE ?? env.HYA_BUNDLE_CONFIG_PATH;
-  if (explicit !== undefined) return explicit;
+  const hostFile = env.HYA_BUNDLE_CONFIG_FILE?.trim();
+  if (hostFile) return hostFile;
+  const legacyPath = env.HYA_BUNDLE_CONFIG_PATH?.trim();
+  if (legacyPath) return legacyPath;
   const configHome = env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config");
   return join(configHome, "hya", "bundles", "hya", "provider-anthropic.toml");
 }
@@ -39,19 +41,36 @@ export function parseBundleConfigToml(raw: string): BundleConfig {
   if (executable !== undefined && (typeof executable !== "string" || !executable.trim())) {
     throw new Error("Invalid claude_executable");
   }
-  return { transport: transport ?? "auto", claude_executable: executable };
+  const trimmedExecutable = typeof executable === "string" ? executable.trim() : undefined;
+  return trimmedExecutable !== undefined
+    ? { transport: transport ?? "auto", claude_executable: trimmedExecutable }
+    : { transport: transport ?? "auto" };
 }
 
 export function loadBundleConfig(env: Record<string, string | undefined> = process.env): BundleConfig {
+  const hostFile = env.HYA_BUNDLE_CONFIG_FILE?.trim();
+  const legacyPath = env.HYA_BUNDLE_CONFIG_PATH?.trim();
   const path = bundleConfigPath(env);
+  let raw: string;
   try {
-    return parseBundleConfigToml(readFileSync(path, "utf8"));
+    raw = readFileSync(path, "utf8");
   } catch (err) {
-    const explicit = env.HYA_BUNDLE_CONFIG_FILE ?? env.HYA_BUNDLE_CONFIG_PATH;
-    if (explicit === undefined && (err as NodeJS.ErrnoException).code === "ENOENT") {
+    const code = (err as NodeJS.ErrnoException).code;
+    // Hya host always exports HYA_BUNDLE_CONFIG_FILE even when no config file has been created yet
+    // (mirroring host bundle_config.rs where NotFound falls back to defaults).
+    // Non-ENOENT read errors, parse errors, and missing explicit HYA_BUNDLE_CONFIG_PATH files
+    // always surface as errors instead of silently falling back.
+    if (code === "ENOENT" && (hostFile !== undefined || legacyPath === undefined)) {
       return { transport: "auto" };
     }
-    throw new Error(`Cannot read or parse Anthropic bundle configuration at ${path}`);
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Cannot read Anthropic bundle configuration at ${path}: ${detail}`);
+  }
+  try {
+    return parseBundleConfigToml(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Cannot parse Anthropic bundle configuration at ${path}: ${detail}`);
   }
 }
 

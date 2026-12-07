@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const BUNDLE_ROOT = join(import.meta.dir, "..");
@@ -15,12 +15,18 @@ class StdioRpcClient {
   private readonly queue: Record<string, unknown>[] = [];
   private readonly waiters: Array<(frame: Record<string, unknown>) => void> = [];
 
-  constructor(entrypoint: string) {
+  constructor(entrypoint: string, extraEnv: Record<string, string | undefined> = {}) {
     this.proc = Bun.spawn(["bun", "run", entrypoint], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, HYA_BUNDLE_CONFIG_FILE: undefined, HYA_BUNDLE_CONFIG_PATH: undefined, XDG_CONFIG_HOME: "/nonexistent" },
+      env: {
+        ...process.env,
+        HYA_BUNDLE_CONFIG_FILE: undefined,
+        HYA_BUNDLE_CONFIG_PATH: undefined,
+        XDG_CONFIG_HOME: "/nonexistent",
+        ...extraEnv,
+      },
     });
     this.reader = (this.proc.stdout as ReadableStream<Uint8Array>).getReader();
     void this.pump();
@@ -299,11 +305,57 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
     expect((cancelEnd.params as { stream_id: string }).stream_id).toBe(cancelStreamId);
     expect((cancelEnd.params as { error: { kind: string } }).error.kind).toBe("stream_interrupted");
 
-    // Shutdown must acknowledge and exit even with discovery still waiting for headers.
-    client.send({ jsonrpc: "2.0", id: 6, method: "provider/models",
+    // 5. While discovery is waiting for headers, other streams and cancellation must not be blocked,
+    // and shutdown must abort discovery and exit cleanly.
+    client.send({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "provider/models",
       params: { kind: "anthropic", base_url: `http://127.0.0.1:${mockServer.port}/slow` },
     });
     await discoveryStarted.promise;
+
+    const concurrentStreamId = randomUUID();
+    client.send({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "provider/stream_start",
+      params: {
+        stream_id: concurrentStreamId,
+        kind: "anthropic",
+        provider_id: "anthropic",
+        base_url: baseUrl,
+        credential: { token: "fixture-key", account_id: null },
+        session: SESSION,
+        message: randomUUID(),
+        model: "claude-opus-4-6",
+        messages: [
+          {
+            role: "user",
+            id: randomUUID(),
+            parts: [{ type: "text", id: randomUUID(), text: "hang during discovery" }],
+          },
+        ],
+        tools: [],
+        headers: { "x-test-hang": "1" },
+      },
+    });
+    expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 7, result: { ok: true } });
+    const concurrentEv = await client.nextFrame();
+    expect(concurrentEv.method).toBe("provider/stream_event");
+    client.send({
+      jsonrpc: "2.0",
+      method: "provider/stream_cancel",
+      params: { stream_id: concurrentStreamId },
+    });
+    let concurrentEnd: Record<string, unknown> | undefined;
+    while (!concurrentEnd) {
+      const frame = await client.nextFrame();
+      if (frame.method === "provider/stream_end") concurrentEnd = frame;
+    }
+    expect((concurrentEnd.params as { stream_id: string }).stream_id).toBe(concurrentStreamId);
+    expect((concurrentEnd.params as { error: { kind: string } }).error.kind).toBe("stream_interrupted");
+
     client.send({ jsonrpc: "2.0", id: 5, method: "shutdown", params: {} });
     expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
     expect(await client.waitForExit()).toBe(0);
@@ -326,5 +378,253 @@ describe("NDJSON JSON-RPC 2.0 stdio server round-trip", () => {
       return;
     }
     await runStdioRoundTrip(distPath);
+  });
+
+  test("real Claude Agent SDK over stdio bridges claude-sdk alias with two concurrent same-name tool calls returning out of order", async () => {
+    const distPath = join(BUNDLE_ROOT, "dist/main.mjs");
+    const entrypoint = existsSync(distPath) ? distPath : join(BUNDLE_ROOT, "src/main.ts");
+    const tmpDir = mkdtempSync(join(import.meta.dir, "sdk-cli-"));
+    const fakeCli = join(tmpDir, "fake-claude.mjs");
+    const configFile = join(tmpDir, "provider-anthropic.toml");
+    // Offline fake Claude CLI implementing the SDK's stream-json control + mcp_message protocol.
+    writeFileSync(
+      fakeCli,
+      `#!/usr/bin/env bun
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const mcpResults = new Map();
+let emittedFinal = false;
+
+function maybeFinish() {
+  if (emittedFinal || !mcpResults.has("mcp-call-1") || !mcpResults.has("mcp-call-2")) return;
+  emittedFinal = true;
+  const r1 = mcpResults.get("mcp-call-1");
+  const r2 = mcpResults.get("mcp-call-2");
+  const text = \`cli-verified:\${r1}|\${r2}\`;
+  send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text" } } });
+  send({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
+  send({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+  send({ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "end_turn" } } });
+  send({ type: "stream_event", event: { type: "message_stop" } });
+  send({ type: "result", subtype: "success", is_error: false, result: text });
+}
+
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    send({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {
+          commands: [],
+          output_style: "default",
+          models: [{ value: "opus", resolvedModel: "claude-opus-4-6", displayName: "Claude Opus 4.6" }],
+          account: { email: "fixture@example.com", subscriptionType: "max" },
+        },
+      },
+    });
+  } else if (msg.type === "user") {
+    send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_cli_a", name: "mcp__hya__read" } } });
+    send({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' } } });
+    send({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+    send({ type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_cli_b", name: "mcp__hya__read" } } });
+    send({ type: "stream_event", event: { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":"b.txt"}' } } });
+    send({ type: "stream_event", event: { type: "content_block_stop", index: 1 } });
+    send({ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "tool_use" } } });
+    send({ type: "stream_event", event: { type: "message_stop" } });
+    send({
+      type: "control_request",
+      request_id: "mcp-call-1",
+      request: {
+        subtype: "mcp_message",
+        server_name: "hya",
+        message: {
+          jsonrpc: "2.0",
+          id: 101,
+          method: "tools/call",
+          params: { name: "read", arguments: { path: "a.txt" }, _meta: { "claudecode/toolUseId": "toolu_cli_a" } },
+        },
+      },
+    });
+    setTimeout(() => {
+      send({
+        type: "control_request",
+        request_id: "mcp-call-2",
+        request: {
+          subtype: "mcp_message",
+          server_name: "hya",
+          message: {
+            jsonrpc: "2.0",
+            id: 102,
+            method: "tools/call",
+            params: { name: "read", arguments: { path: "b.txt" }, _meta: { "claudecode/toolUseId": "toolu_cli_b" } },
+          },
+        },
+      });
+    }, 10);
+  } else if (msg.type === "control_response" && msg.response?.subtype === "success") {
+    const reqId = msg.response.request_id;
+    const text = msg.response.response?.mcp_response?.result?.content?.[0]?.text;
+    if (typeof text === "string") {
+      mcpResults.set(reqId, text);
+      maybeFinish();
+    }
+  }
+}
+`,
+    );
+    chmodSync(fakeCli, 0o755);
+    writeFileSync(configFile, `claude_executable = ${JSON.stringify(fakeCli)}\n`);
+
+    const client = new StdioRpcClient(entrypoint, { HYA_BUNDLE_CONFIG_FILE: configFile });
+    try {
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocol_version: 1, host: { name: "hya-test", version: "0.0.0" } },
+      });
+      expect((await client.nextFrame()).id).toBe(1);
+
+      // Discovery via claude-sdk alias (even with credential!) uses SDK + fake CLI.
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "provider/models",
+        params: {
+          kind: "claude-sdk",
+          provider_id: "claude_sdk",
+          base_url: "https://api.anthropic.com/v1",
+          credential: { token: "fixture-key", account_id: null },
+        },
+      });
+      const modelsResp = await client.nextFrame();
+      expect(modelsResp).toMatchObject({
+        id: 2,
+        result: {
+          auth: "credentialed",
+          models: [{ id: "claude-opus-4-6", display_name: "Claude Opus 4.6" }],
+          error: null,
+        },
+      });
+
+      // Round 1: stream via claude-sdk alias; expect two same-name `read` tool calls.
+      const userMsgId = randomUUID();
+      const assistantMsgId = randomUUID();
+      const stream1 = randomUUID();
+      const baseTools = [
+        {
+          name: "read",
+          description: "Read a file",
+          input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        },
+      ];
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "provider/stream_start",
+        params: {
+          stream_id: stream1,
+          kind: "claude-sdk",
+          provider_id: "claude_sdk",
+          base_url: "https://api.anthropic.com/v1",
+          credential: { token: "fixture-key", account_id: null },
+          session: SESSION,
+          message: assistantMsgId,
+          model: "claude-opus-4-6",
+          messages: [
+            { role: "user", id: userMsgId, parts: [{ type: "text", id: randomUUID(), text: "Read a and b" }] },
+          ],
+          tools: baseTools,
+        },
+      });
+      expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 3, result: { ok: true } });
+
+      const r1Events: Array<Record<string, unknown>> = [];
+      while (true) {
+        const frame = await client.nextFrame();
+        if (frame.method === "provider/stream_event") {
+          r1Events.push(...((frame.params as { events: Array<Record<string, unknown>> }).events));
+        } else if (frame.method === "provider/stream_end") {
+          expect((frame.params as { error: unknown }).error).toBeNull();
+          break;
+        }
+      }
+      const calls = r1Events.filter((e) => e.type === "tool_call_requested");
+      expect(calls).toHaveLength(2);
+
+      // Round 2: deliver results in REVERSE order (b.txt first, then a.txt) and verify real SDK keeps them matched!
+      const stream2 = randomUUID();
+      client.send({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "provider/stream_start",
+        params: {
+          stream_id: stream2,
+          kind: "claude-sdk",
+          provider_id: "claude_sdk",
+          base_url: "https://api.anthropic.com/v1",
+          credential: { token: "fixture-key", account_id: null },
+          session: SESSION,
+          message: randomUUID(),
+          model: "claude-opus-4-6",
+          messages: [
+            { role: "user", id: userMsgId, parts: [{ type: "text", id: randomUUID(), text: "Read a and b" }] },
+            {
+              role: "assistant",
+              id: assistantMsgId,
+              agent: "build",
+              model: "claude-opus-4-6",
+              last_step_start: 0,
+              parts: [
+                {
+                  type: "tool",
+                  id: calls[1].part,
+                  call_id: calls[1].call,
+                  name: "read",
+                  provider_data: calls[1].provider_data,
+                  state: { phase: "completed", input: { path: "b.txt" }, output: "alpha-B", time_ms: 1 },
+                },
+                {
+                  type: "tool",
+                  id: calls[0].part,
+                  call_id: calls[0].call,
+                  name: "read",
+                  provider_data: calls[0].provider_data,
+                  state: { phase: "completed", input: { path: "a.txt" }, output: "alpha-A", time_ms: 2 },
+                },
+              ],
+            },
+          ],
+          tools: baseTools,
+        },
+      });
+      expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 4, result: { ok: true } });
+
+      let finalText = "";
+      while (true) {
+        const frame = await client.nextFrame();
+        if (frame.method === "provider/stream_event") {
+          for (const ev of (frame.params as { events: Array<Record<string, unknown>> }).events) {
+            if (ev.type === "text_delta") finalText += String(ev.delta);
+          }
+        } else if (frame.method === "provider/stream_end") {
+          expect((frame.params as { error: unknown }).error).toBeNull();
+          break;
+        }
+      }
+      expect(finalText).toBe("cli-verified:alpha-A|alpha-B");
+
+      client.send({ jsonrpc: "2.0", id: 5, method: "shutdown", params: {} });
+      expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
+      expect(await client.waitForExit()).toBe(0);
+    } finally {
+      client.kill();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

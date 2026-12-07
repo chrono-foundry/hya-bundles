@@ -344,6 +344,101 @@ def verify_oauth(hya, env, project, root, endpoint):
               flush=True)
 
 
+def write_fake_claude_cli(cli_path: Path, verify_path: Path):
+    """Create an offline Claude CLI fixture exercising SDK MCP two-call out-of-order rendezvous."""
+    cli_path.write_text(f"""#!/usr/bin/env bun
+import {{ writeFileSync }} from "node:fs";
+import {{ createInterface }} from "node:readline";
+
+const verifyPath = {json.dumps(str(verify_path))};
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const results = {{}};
+let done = false;
+
+function maybeFinish() {{
+  if (done || !results.toolu_sdk_a || !results.toolu_sdk_b) return;
+  done = true;
+  writeFileSync(verifyPath, JSON.stringify(results));
+  const text = "sdk-alias-e2e-ok";
+  send({{ type: "stream_event", event: {{ type: "content_block_start", index: 0, content_block: {{ type: "text" }} }} }});
+  send({{ type: "stream_event", event: {{ type: "content_block_delta", index: 0, delta: {{ type: "text_delta", text }} }} }});
+  send({{ type: "stream_event", event: {{ type: "content_block_stop", index: 0 }} }});
+  send({{ type: "stream_event", event: {{ type: "message_delta", delta: {{ stop_reason: "end_turn" }} }} }});
+  send({{ type: "stream_event", event: {{ type: "message_stop" }} }});
+  send({{ type: "result", subtype: "success", is_error: false, result: text }});
+}}
+
+for await (const line of rl) {{
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {{
+    send({{
+      type: "control_response",
+      response: {{
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {{
+          commands: [],
+          output_style: "default",
+          models: [{{ value: "opus", resolvedModel: "claude-opus-4-6", displayName: "Claude Opus 4.6" }}],
+          account: {{ email: "fixture@example.com", subscriptionType: "max" }},
+        }},
+      }},
+    }});
+  }} else if (msg.type === "user") {{
+    send({{ type: "stream_event", event: {{ type: "content_block_start", index: 0, content_block: {{ type: "tool_use", id: "toolu_sdk_a", name: "mcp__hya__read" }} }} }});
+    send({{ type: "stream_event", event: {{ type: "content_block_delta", index: 0, delta: {{ type: "input_json_delta", partial_json: '{{"path":"alpha.txt"}}' }} }} }});
+    send({{ type: "stream_event", event: {{ type: "content_block_stop", index: 0 }} }});
+    send({{ type: "stream_event", event: {{ type: "content_block_start", index: 1, content_block: {{ type: "tool_use", id: "toolu_sdk_b", name: "mcp__hya__read" }} }} }});
+    send({{ type: "stream_event", event: {{ type: "content_block_delta", index: 1, delta: {{ type: "input_json_delta", partial_json: '{{"path":"beta.txt"}}' }} }} }});
+    send({{ type: "stream_event", event: {{ type: "content_block_stop", index: 1 }} }});
+    send({{ type: "stream_event", event: {{ type: "message_delta", delta: {{ stop_reason: "tool_use" }} }} }});
+    send({{ type: "stream_event", event: {{ type: "message_stop" }} }});
+    // Send MCP calls in reverse order relative to tool_use declaration to exercise strict ID matching.
+    send({{
+      type: "control_request",
+      request_id: "toolu_sdk_b",
+      request: {{
+        subtype: "mcp_message",
+        server_name: "hya",
+        message: {{
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {{ name: "read", arguments: {{ path: "beta.txt" }}, _meta: {{ "claudecode/toolUseId": "toolu_sdk_b" }} }},
+        }},
+      }},
+    }});
+    setTimeout(() => {{
+      send({{
+        type: "control_request",
+        request_id: "toolu_sdk_a",
+        request: {{
+          subtype: "mcp_message",
+          server_name: "hya",
+          message: {{
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {{ name: "read", arguments: {{ path: "alpha.txt" }}, _meta: {{ "claudecode/toolUseId": "toolu_sdk_a" }} }},
+          }},
+        }},
+      }});
+    }}, 15);
+  }} else if (msg.type === "control_response" && msg.response?.subtype === "success") {{
+    const reqId = msg.response.request_id;
+    const text = msg.response.response?.mcp_response?.result?.content?.[0]?.text;
+    if (typeof text === "string" && (reqId === "toolu_sdk_a" || reqId === "toolu_sdk_b")) {{
+      results[reqId] = text;
+      maybeFinish();
+    }}
+  }}
+}}
+""")
+    cli_path.chmod(0o755)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hya", type=Path, required=True)
@@ -361,6 +456,16 @@ def main():
         for path in (project, config, data, root / "home"):
             path.mkdir(parents=True)
         (project / "proof.txt").write_text("proof of local tool execution")
+        (project / "alpha.txt").write_text("alpha-sdk-proof")
+        (project / "beta.txt").write_text("beta-sdk-proof")
+        fake_claude = root / "fake-claude.mjs"
+        sdk_verify = root / "sdk-verify.json"
+        write_fake_claude_cli(fake_claude, sdk_verify)
+        anthropic_bundle_cfg = config / "bundles" / "hya" / "provider-anthropic.toml"
+        anthropic_bundle_cfg.parent.mkdir(parents=True, exist_ok=True)
+        anthropic_bundle_cfg.write_text(
+            f'transport = "auto"\nclaude_executable = {json.dumps(str(fake_claude))}\n'
+        )
         env = {key: value for key, value in os.environ.items() if not key.startswith("HYA_")}
         env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(config.parent),
                    XDG_DATA_HOME=str(data.parent), XDG_STATE_HOME=str(root / "state"),
@@ -395,6 +500,10 @@ def main():
                     'limit = { context = 1000000, output = 4096 }',
                 ])
             models.extend([
+                "[providers.claude_sdk]", 'kind = "claude-sdk"',
+                'base_url = "https://api.anthropic.com/v1"',
+                '[[providers.claude_sdk.models]]', 'id = "claude-opus-4-6"',
+                'limit = { context = 1000000, output = 4096 }',
                 "[providers.chat]", 'kind = "openai-compatible"',
                 f'base_url = "{endpoint}/chat/v1"',
                 '[[providers.chat.models]]', 'id = "chat-model"',
@@ -440,6 +549,21 @@ def main():
                     assert "proof of local tool execution" not in json.dumps(requests[name][-1]), compact
                     print(f"PASS {name}: authenticated chunked SSE, tool execution, and post-compaction turn",
                           flush=True)
+                sdk_session = api(base, "/v2/sessions", {
+                    "agent": "", "model": "claude_sdk/claude-opus-4-6",
+                    "workdir": str(project), "projectId": project_id,
+                })["session"]["id"]
+                sdk_route = f"/v2/sessions/{sdk_session}/turns"
+                sdk_turn = api(base, sdk_route, {"prompt": {"text": "Read alpha.txt and beta.txt."}})["turn"]
+                sdk_result = api(base, f"{sdk_route}/{sdk_turn['id']}/wait", {"timeoutMs": "45000"})
+                assert sdk_result["state"] == "TURN_STATE_FINISHED", sdk_result
+                sdk_recorded = json.loads(sdk_verify.read_text())
+                assert "alpha-sdk-proof" in sdk_recorded["toolu_sdk_a"], sdk_recorded
+                assert "beta-sdk-proof" not in sdk_recorded["toolu_sdk_a"], sdk_recorded
+                assert "beta-sdk-proof" in sdk_recorded["toolu_sdk_b"], sdk_recorded
+                assert "alpha-sdk-proof" not in sdk_recorded["toolu_sdk_b"], sdk_recorded
+                print("PASS claude-sdk: packaged SDK alias with concurrent same-name out-of-order tool calls",
+                      flush=True)
                 for prompt, state in [
                     ("Chat done fixture", "TURN_STATE_FINISHED"),
                     ("Chat empty fixture", "TURN_STATE_FINISHED"),

@@ -89,5 +89,6 @@ jobs:
           export PATH="$HOME/.bun/bin:$PATH"
           HYA_SRC=hya-host bash scripts/link-hya.sh
           bun install --cwd bundles/builtin/provider-anthropic --frozen-lockfile --ignore-scripts --omit=optional
+          bun run --cwd bundles/builtin/provider-anthropic typecheck
           bun run --cwd bundles/builtin/provider-anthropic build
           bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/

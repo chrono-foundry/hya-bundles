@@ -17,7 +17,6 @@ import {
   renderToolResult,
   ToolImageReplay,
   toolInput,
-  wireToolCallId,
 } from "./media";
 import { anthropicBudget, anthropicEffort, usesAnthropicAdaptiveThinking } from "./transport_messages";
 import {
@@ -234,11 +233,21 @@ interface BufferedToolResult {
   result: McpToolCallResult;
 }
 
+function normalizeToolUseId(toolUseId?: string): string | undefined {
+  return typeof toolUseId === "string" && toolUseId.length > 0 ? toolUseId : undefined;
+}
+
 /**
  * Race-free rendezvous between Claude Code's in-process MCP `tools/call`
  * invocations and Hya's host-executed tool results delivered on round N+1.
+ *
+ * Matching rules:
+ * - Known `tool_use_id`s match strictly by exact ID (never falling back to name).
+ * - Unmatched results are buffered until the corresponding call arrives.
+ * - Name-only matching is permitted ONLY when neither side carries an ID and
+ *   there is a single unambiguous candidate.
  */
-class ToolResultMailbox {
+export class ToolResultMailbox {
   private readonly waiting: PendingMcpCall[] = [];
   private readonly buffered: BufferedToolResult[] = [];
   private closed = false;
@@ -247,7 +256,8 @@ class ToolResultMailbox {
     if (this.closed) {
       return Promise.reject(new Error("SDK session closed"));
     }
-    const idx = this.findBufferedIndex(call.name, call.toolUseId);
+    const id = normalizeToolUseId(call.toolUseId);
+    const idx = this.findBufferedIndex(call.name, id);
     if (idx !== -1) {
       const [item] = this.buffered.splice(idx, 1);
       return Promise.resolve(item.result);
@@ -255,7 +265,7 @@ class ToolResultMailbox {
     return new Promise<McpToolCallResult>((resolve, reject) => {
       this.waiting.push({
         name: call.name,
-        toolUseId: call.toolUseId,
+        toolUseId: id,
         resolve,
         reject,
       });
@@ -264,12 +274,13 @@ class ToolResultMailbox {
 
   deliverResult(name: string, toolUseId: string | undefined, result: McpToolCallResult): void {
     if (this.closed) return;
-    const idx = this.findWaitingIndex(name, toolUseId);
+    const id = normalizeToolUseId(toolUseId);
+    const idx = this.findWaitingIndex(name, id);
     if (idx !== -1) {
       const [waiter] = this.waiting.splice(idx, 1);
       waiter.resolve(result);
     } else {
-      this.buffered.push({ name, toolUseId, result });
+      this.buffered.push({ name, toolUseId: id, result });
     }
   }
 
@@ -284,19 +295,33 @@ class ToolResultMailbox {
   }
 
   private findBufferedIndex(name: string, toolUseId?: string): number {
-    if (toolUseId) {
-      const byId = this.buffered.findIndex((b) => b.toolUseId === toolUseId);
-      if (byId !== -1) return byId;
+    if (toolUseId !== undefined) {
+      return this.buffered.findIndex((b) => b.toolUseId === toolUseId);
     }
-    return this.buffered.findIndex((b) => b.name === name);
+    let matchIdx = -1;
+    for (let i = 0; i < this.buffered.length; i++) {
+      const item = this.buffered[i];
+      if (item.toolUseId === undefined && item.name === name) {
+        if (matchIdx !== -1) return -1;
+        matchIdx = i;
+      }
+    }
+    return matchIdx;
   }
 
   private findWaitingIndex(name: string, toolUseId?: string): number {
-    if (toolUseId) {
-      const byId = this.waiting.findIndex((w) => w.toolUseId === toolUseId);
-      if (byId !== -1) return byId;
+    if (toolUseId !== undefined) {
+      return this.waiting.findIndex((w) => w.toolUseId === toolUseId);
     }
-    return this.waiting.findIndex((w) => w.name === name);
+    let matchIdx = -1;
+    for (let i = 0; i < this.waiting.length; i++) {
+      const waiter = this.waiting[i];
+      if (waiter.toolUseId === undefined && waiter.name === name) {
+        if (matchIdx !== -1) return -1;
+        matchIdx = i;
+      }
+    }
+    return matchIdx;
   }
 }
 
@@ -323,20 +348,34 @@ interface ActiveSdkSession {
   close: () => void;
 }
 
-function hashSessionConfig(params: ProviderStreamStartParams): string {
+function canonicalHeaders(headers?: Record<string, string>): Array<[string, string]> {
+  if (!headers) return [];
+  return Object.entries(headers)
+    .map(([k, v]): [string, string] => [k.toLowerCase(), v])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+function hashSessionConfig(
+  params: ProviderStreamStartParams,
+  executable: string | undefined,
+): string {
   const hash = createHash("sha256");
   hash.update(
     JSON.stringify({
+      kind: params.kind,
       provider: params.provider_id,
       baseUrl: params.base_url,
-      credential: params.credential?.token,
-      account: params.credential?.account_id,
-      apiKey: process.env.ANTHROPIC_API_KEY,
-      authToken: process.env.ANTHROPIC_AUTH_TOKEN,
-      oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN,
-      bedrock: process.env.CLAUDE_CODE_USE_BEDROCK,
-      vertex: process.env.CLAUDE_CODE_USE_VERTEX,
-      foundry: process.env.CLAUDE_CODE_USE_FOUNDRY,
+      credential: params.credential?.token ?? null,
+      account: params.credential?.account_id ?? null,
+      headers: canonicalHeaders(params.headers),
+      executable: executable ?? null,
+      apiKey: process.env.ANTHROPIC_API_KEY ?? null,
+      authToken: process.env.ANTHROPIC_AUTH_TOKEN ?? null,
+      envBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
+      oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
+      bedrock: process.env.CLAUDE_CODE_USE_BEDROCK ?? null,
+      vertex: process.env.CLAUDE_CODE_USE_VERTEX ?? null,
+      foundry: process.env.CLAUDE_CODE_USE_FOUNDRY ?? null,
       model: bareModelId(params.model),
       system: params.system ?? "",
       tools: params.tools,
@@ -386,9 +425,17 @@ function userPartsToContentBlocks(parts: readonly Part[]): Array<Record<string, 
   return blocks;
 }
 
-function renderMessageForHistory(msg: Message, images: ToolImageReplay): string {
+interface RenderedHistoryMessage {
+  text: string;
+  images: Array<Record<string, unknown>>;
+}
+
+function renderMessageForHistory(msg: Message, images: ToolImageReplay): RenderedHistoryMessage {
   if (msg.role === "system") {
-    return msg.content.trim().length > 0 ? `[system]\n${msg.content}` : "";
+    return {
+      text: msg.content.trim().length > 0 ? `[system]\n${msg.content}` : "",
+      images: [],
+    };
   }
   if (msg.role === "user") {
     const lines: string[] = [];
@@ -399,28 +446,45 @@ function renderMessageForHistory(msg: Message, images: ToolImageReplay): string 
         lines.push(`[attached ${part.media_type}${part.filename ? ` (${part.filename})` : ""}]`);
       }
     }
-    return lines.length > 0 ? `[user]\n${lines.join("\n")}` : "";
+    return {
+      text: lines.length > 0 ? `[user]\n${lines.join("\n")}` : "",
+      images: [],
+    };
   }
   const lines: string[] = [];
+  const toolImages: Array<Record<string, unknown>> = [];
   for (const part of msg.parts) {
     if (part.type === "text" && part.text.length > 0) {
       lines.push(part.text);
     } else if (part.type === "tool") {
       const inp = JSON.stringify(toolInput(part.state) ?? {});
       const rendered = renderToolResult(part.id, part.state, images);
+      for (const img of rendered.images) {
+        try {
+          toolImages.push({
+            type: "image",
+            source: anthropicImageSource(img.mime, img.data),
+          });
+        } catch {
+          // ignore invalid image
+        }
+      }
       lines.push(
         `[tool_call name="${part.name}"] ${inp}\n[tool_result name="${part.name}" is_error=${rendered.isError}]\n${rendered.text}`,
       );
     }
   }
-  return lines.length > 0 ? `[assistant]\n${lines.join("\n")}` : "";
+  return {
+    text: lines.length > 0 ? `[assistant]\n${lines.join("\n")}` : "",
+    images: toolImages,
+  };
 }
 
 /**
  * Construct an `SDKUserMessage` for cold-start / resumed / compacted conversations.
- * Preserves native image blocks on the latest user message and serializes prior
- * history (including `HYA_COMPACTED_CONTEXT`, assistant text, and tool call/result
- * pairs) inside `<conversation_history>...</conversation_history>`.
+ * Preserves native image blocks on the latest user message and permitted tool-result
+ * images, and serializes prior history (including `HYA_COMPACTED_CONTEXT`, assistant
+ * text, and tool call/result pairs) inside `<conversation_history>...</conversation_history>`.
  */
 export function buildColdStartUserMessage(
   messages: readonly Message[],
@@ -448,9 +512,15 @@ export function buildColdStartUserMessage(
   const last = messages[messages.length - 1];
   const hasTrailingUser = last?.role === "user";
   const historySlice = hasTrailingUser ? messages.slice(0, -1) : messages;
-  const historySegments = historySlice
-    .map((m) => renderMessageForHistory(m, images))
-    .filter((s) => s.length > 0);
+  const historySegments: string[] = [];
+  const historyImages: Array<Record<string, unknown>> = [];
+  for (const m of historySlice) {
+    const rendered = renderMessageForHistory(m, images);
+    if (rendered.text.length > 0) {
+      historySegments.push(rendered.text);
+    }
+    historyImages.push(...rendered.images);
+  }
 
   const blocks: Array<Record<string, unknown>> = [];
   if (historySegments.length > 0) {
@@ -459,6 +529,7 @@ export function buildColdStartUserMessage(
       text: `<conversation_history>\n${historySegments.join("\n\n")}\n</conversation_history>`,
     });
   }
+  blocks.push(...historyImages);
 
   if (hasTrailingUser) {
     blocks.push(...userPartsToContentBlocks(last.parts));
@@ -563,6 +634,23 @@ function classifySdkErrorMessage(message: string): ProviderError {
   return new ProviderError("http", message);
 }
 
+function resolveUpstreamCallId(
+  expected: ExpectedToolCall,
+  part: Extract<Part, { type: "tool" }>,
+): string | undefined {
+  if (expected.upstreamCallId && expected.upstreamCallId.length > 0) {
+    return expected.upstreamCallId;
+  }
+  if (
+    isRecord(part.provider_data) &&
+    typeof part.provider_data.call_id === "string" &&
+    part.provider_data.call_id.length > 0
+  ) {
+    return part.provider_data.call_id;
+  }
+  return undefined;
+}
+
 /**
  * Manages active `@anthropic-ai/claude-agent-sdk` `Query` sessions with
  * two-tier continuity (deferred MCP tool-call bridge + cold-resume fallback),
@@ -570,6 +658,7 @@ function classifySdkErrorMessage(message: string): ProviderError {
  */
 export class SdkSessionManager {
   private readonly sessions = new Map<string, ActiveSdkSession>();
+  private readonly sessionLocks = new Map<string, Promise<void>>();
   private readonly queryFn: SdkQueryFn;
   private readonly executableDeps?: ExecutableResolverDeps;
   private readonly idleTtlMs: number;
@@ -587,14 +676,69 @@ export class SdkSessionManager {
   closeSession(sessionId: string): void {
     const existing = this.sessions.get(sessionId);
     if (!existing) return;
-    this.sessions.delete(sessionId);
-    existing.close();
+    this.closeEntry(sessionId, existing);
+  }
+
+  /**
+   * Close a specific session entry by identity so stale stream cleanup or
+   * error handlers can never evict or close a newer `Query` occupying the slot.
+   */
+  private closeEntry(sessionId: string, entry: ActiveSdkSession): void {
+    if (this.sessions.get(sessionId) === entry) {
+      this.sessions.delete(sessionId);
+    }
+    entry.close();
   }
 
   closeAll(): void {
-    for (const [id, session] of this.sessions.entries()) {
-      this.sessions.delete(id);
-      session.close();
+    for (const [id, session] of [...this.sessions.entries()]) {
+      this.closeEntry(id, session);
+    }
+  }
+
+  /**
+   * Serialize concurrent streams targeting the same session ID.
+   * Waiting callers abort cleanly via `signal` without affecting the active stream.
+   */
+  private async acquireSessionLock(
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<() => void> {
+    if (signal.aborted) {
+      throw new ProviderError("stream_interrupted", "stream cancelled");
+    }
+    while (true) {
+      const current = this.sessionLocks.get(sessionId);
+      if (!current) {
+        let release!: () => void;
+        const mine = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        this.sessionLocks.set(sessionId, mine);
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          if (this.sessionLocks.get(sessionId) === mine) {
+            this.sessionLocks.delete(sessionId);
+          }
+          release();
+        };
+      }
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new ProviderError("stream_interrupted", "stream cancelled"));
+          return;
+        }
+        const onAbort = () => {
+          reject(new ProviderError("stream_interrupted", "stream cancelled"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        current.then(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
     }
   }
 
@@ -604,7 +748,7 @@ export class SdkSessionManager {
     }
     entry.idleTimer = setTimeout(() => {
       if (this.sessions.get(sessionId) === entry) {
-        this.closeSession(sessionId);
+        this.closeEntry(sessionId, entry);
       }
     }, this.idleTtlMs);
     entry.idleTimer.unref?.();
@@ -642,18 +786,26 @@ export class SdkSessionManager {
       const matched: Array<{
         expected: ExpectedToolCall;
         part: Extract<Part, { type: "tool" }>;
+        upstreamId?: string;
       }> = [];
+      const idlessNameCounts = new Map<string, number>();
       for (const expected of entry.expectedToolCalls) {
         const part = toolPartsByCallId.get(expected.callId);
         if (!part || (part.state.phase !== "completed" && part.state.phase !== "error")) {
           return undefined;
         }
-        matched.push({ expected, part });
+        const upstreamId = resolveUpstreamCallId(expected, part);
+        if (upstreamId === undefined) {
+          const count = (idlessNameCounts.get(expected.name) ?? 0) + 1;
+          if (count > 1) {
+            return undefined;
+          }
+          idlessNameCounts.set(expected.name, count);
+        }
+        matched.push({ expected, part, upstreamId });
       }
       const images = new ToolImageReplay(params.messages, Boolean(params.images));
-      for (const { expected, part } of matched) {
-        const upstreamId =
-          expected.upstreamCallId ?? wireToolCallId(part.call_id, part.provider_data, true);
+      for (const { expected, part, upstreamId } of matched) {
         entry.mailbox.deliverResult(expected.name, upstreamId, toMcpToolResult(part, images));
       }
       entry.expectedToolCalls = [];
@@ -694,11 +846,13 @@ export class SdkSessionManager {
   private openFreshSession(
     params: ProviderStreamStartParams,
     configHash: string,
-    config: BundleConfig,
+    executable: string | undefined,
   ): ActiveSdkSession {
-    this.closeSession(params.session);
+    const prev = this.sessions.get(params.session);
+    if (prev) {
+      this.closeEntry(params.session, prev);
+    }
 
-    const executable = resolveClaudeExecutable(config, this.executableDeps);
     if (!executable) {
       throw new ProviderError(
         "transport",
@@ -797,129 +951,143 @@ export class SdkSessionManager {
     emit: (events: ProviderEvent[]) => Promise<void> | void,
     signal: AbortSignal,
   ): Promise<void> {
-    const configHash = hashSessionConfig(params);
-    let entry = this.tryResumeActive(params, configHash);
-    if (!entry) {
-      entry = this.openFreshSession(params, configHash, config);
-    }
-
-    const decoder = new AnthropicStreamDecoder({
-      session: params.session,
-      message: params.message,
-      reasoningEffort: params.reasoning_effort,
-      stripMcpPrefix: true,
-    });
-
-    const roundToolCalls: ExpectedToolCall[] = [];
-    const onAbort = () => {
-      this.closeSession(params.session);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-
+    const releaseLock = await this.acquireSessionLock(params.session, signal);
     try {
-      while (true) {
-        const step = await nextWithAbort(entry.iterator, signal);
-        if (step.done) {
-          if (!decoder.isFinished) {
-            const tail = decoder.finish();
-            if (tail.length > 0) await emit(tail);
-          }
-          this.closeSession(params.session);
-          return;
-        }
+      if (signal.aborted) {
+        throw new ProviderError("stream_interrupted", "stream cancelled");
+      }
+      const executable = resolveClaudeExecutable(config, this.executableDeps);
+      const configHash = hashSessionConfig(params, executable);
+      let entry = this.tryResumeActive(params, configHash);
+      if (!entry) {
+        entry = this.openFreshSession(params, configHash, executable);
+      }
 
-        const msg = step.value;
-        if (msg.type === "stream_event") {
-          const events = decoder.pushObject(msg.event);
-          for (const ev of events) {
-            if (ev.type === "tool_call_requested") {
-              const upstreamCallId =
-                isRecord(ev.provider_data) && typeof ev.provider_data.call_id === "string"
-                  ? ev.provider_data.call_id
-                  : undefined;
-              roundToolCalls.push({
-                callId: ev.call,
-                upstreamCallId,
-                name: ev.name,
-              });
-            }
-          }
-          if (events.length > 0) {
-            await emit(events);
-          }
-          if (decoder.isFinished) {
-            if (decoder.lastStopReason === "tool_use" || roundToolCalls.length > 0) {
-              entry.state = "awaiting_tool_results";
-              entry.expectedToolCalls = roundToolCalls;
-              entry.lastAssistantMessageId = params.message;
-              entry.prefixMessageIds = params.messages.map((m) => m.id);
-              this.scheduleIdleEviction(params.session, entry);
-              return;
-            }
-            // Normal end_turn / max_tokens: drain trailing SDK `assistant` + `result`
-            // messages for this turn so the next turn starts cleanly.
-            await this.drainTurnResult(entry, signal);
-            entry.state = "idle_after_turn";
-            entry.lastAssistantMessageId = params.message;
-            entry.prefixMessageIds = [...params.messages.map((m) => m.id), params.message];
-            this.scheduleIdleEviction(params.session, entry);
-            return;
-          }
-        } else if (msg.type === "auth_status" && msg.error) {
-          this.closeSession(params.session);
-          throw new ProviderError(
-            "http_status",
-            `Claude subscription authentication required: ${msg.error}`,
-            { status: 401 },
-          );
-        } else if (msg.type === "result") {
-          if (msg.is_error || msg.subtype !== "success") {
-            const errors =
-              "errors" in msg && Array.isArray(msg.errors) && msg.errors.length > 0
-                ? msg.errors.join("; ")
-                : `Claude Agent SDK error: ${msg.subtype}`;
-            this.closeSession(params.session);
-            throw classifySdkErrorMessage(errors);
-          }
-          if (!decoder.isFinished) {
-            // Fallback when SDK emits a final result without partial stream events.
-            if (typeof msg.result === "string" && msg.result.length > 0) {
-              const fallbackEvents = [
-                ...decoder.pushObject({
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: { type: "text" },
-                }),
-                ...decoder.pushObject({
-                  type: "content_block_delta",
-                  index: 0,
-                  delta: { type: "text_delta", text: msg.result },
-                }),
-                ...decoder.pushObject({ type: "content_block_stop", index: 0 }),
-                ...decoder.pushObject({
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                }),
-                ...decoder.pushObject({ type: "message_stop" }),
-              ];
-              if (fallbackEvents.length > 0) await emit(fallbackEvents);
-            } else {
+      const ownedEntry = entry;
+      const decoder = new AnthropicStreamDecoder({
+        session: params.session,
+        message: params.message,
+        reasoningEffort: params.reasoning_effort,
+        stripMcpPrefix: true,
+      });
+
+      const roundToolCalls: ExpectedToolCall[] = [];
+      const onAbort = () => {
+        this.closeEntry(params.session, ownedEntry);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        if (signal.aborted) {
+          this.closeEntry(params.session, ownedEntry);
+          throw new ProviderError("stream_interrupted", "stream cancelled");
+        }
+        while (true) {
+          const step = await nextWithAbort(ownedEntry.iterator, signal);
+          if (step.done) {
+            if (!decoder.isFinished) {
               const tail = decoder.finish();
               if (tail.length > 0) await emit(tail);
             }
+            this.closeEntry(params.session, ownedEntry);
+            return;
           }
-          entry.state = "idle_after_turn";
-          entry.lastAssistantMessageId = params.message;
-          entry.prefixMessageIds = [...params.messages.map((m) => m.id), params.message];
-          this.scheduleIdleEviction(params.session, entry);
-          return;
+
+          const msg = step.value;
+          if (msg.type === "stream_event") {
+            const events = decoder.pushObject(msg.event);
+            for (const ev of events) {
+              if (ev.type === "tool_call_requested") {
+                const upstreamCallId =
+                  isRecord(ev.provider_data) && typeof ev.provider_data.call_id === "string"
+                    ? ev.provider_data.call_id
+                    : undefined;
+                roundToolCalls.push({
+                  callId: ev.call,
+                  upstreamCallId,
+                  name: ev.name,
+                });
+              }
+            }
+            if (events.length > 0) {
+              await emit(events);
+            }
+            if (decoder.isFinished) {
+              if (decoder.lastStopReason === "tool_use" || roundToolCalls.length > 0) {
+                ownedEntry.state = "awaiting_tool_results";
+                ownedEntry.expectedToolCalls = roundToolCalls;
+                ownedEntry.lastAssistantMessageId = params.message;
+                ownedEntry.prefixMessageIds = params.messages.map((m) => m.id);
+                this.scheduleIdleEviction(params.session, ownedEntry);
+                return;
+              }
+              // Normal end_turn / max_tokens: drain trailing SDK `assistant` + `result`
+              // messages for this turn so the next turn starts cleanly.
+              await this.drainTurnResult(ownedEntry, signal);
+              ownedEntry.state = "idle_after_turn";
+              ownedEntry.lastAssistantMessageId = params.message;
+              ownedEntry.prefixMessageIds = [...params.messages.map((m) => m.id), params.message];
+              this.scheduleIdleEviction(params.session, ownedEntry);
+              return;
+            }
+          } else if (msg.type === "auth_status" && msg.error) {
+            this.closeEntry(params.session, ownedEntry);
+            throw new ProviderError(
+              "http_status",
+              `Claude subscription authentication required: ${msg.error}`,
+              { status: 401 },
+            );
+          } else if (msg.type === "result") {
+            if (msg.is_error || msg.subtype !== "success") {
+              const errors =
+                "errors" in msg && Array.isArray(msg.errors) && msg.errors.length > 0
+                  ? msg.errors.join("; ")
+                  : `Claude Agent SDK error: ${msg.subtype}`;
+              this.closeEntry(params.session, ownedEntry);
+              throw classifySdkErrorMessage(errors);
+            }
+            if (!decoder.isFinished) {
+              // Fallback when SDK emits a final result without partial stream events.
+              if (typeof msg.result === "string" && msg.result.length > 0) {
+                const fallbackEvents = [
+                  ...decoder.pushObject({
+                    type: "content_block_start",
+                    index: 0,
+                    content_block: { type: "text" },
+                  }),
+                  ...decoder.pushObject({
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: { type: "text_delta", text: msg.result },
+                  }),
+                  ...decoder.pushObject({ type: "content_block_stop", index: 0 }),
+                  ...decoder.pushObject({
+                    type: "message_delta",
+                    delta: { stop_reason: "end_turn" },
+                  }),
+                  ...decoder.pushObject({ type: "message_stop" }),
+                ];
+                if (fallbackEvents.length > 0) await emit(fallbackEvents);
+              } else {
+                const tail = decoder.finish();
+                if (tail.length > 0) await emit(tail);
+              }
+            }
+            ownedEntry.state = "idle_after_turn";
+            ownedEntry.lastAssistantMessageId = params.message;
+            ownedEntry.prefixMessageIds = [...params.messages.map((m) => m.id), params.message];
+            this.scheduleIdleEviction(params.session, ownedEntry);
+            return;
+          }
         }
+      } catch (err) {
+        this.closeEntry(params.session, ownedEntry);
+        throw err;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
       }
-    } catch (err) {
-      this.closeSession(params.session);
-      throw err;
     } finally {
-      signal.removeEventListener("abort", onAbort);
+      releaseLock();
     }
   }
 
@@ -956,6 +1124,14 @@ export class SdkSessionManager {
     config: BundleConfig,
     signal?: AbortSignal,
   ): Promise<ProviderModelsResult> {
+    if (signal?.aborted) {
+      return {
+        auth: params.credential?.token ? "credentialed" : "auth_required",
+        models: [],
+        error: { kind: "timeout", message: "Model discovery aborted" },
+      };
+    }
+
     const executable = resolveClaudeExecutable(config, this.executableDeps);
     if (!executable) {
       return {
@@ -987,13 +1163,36 @@ export class SdkSessionManager {
       },
     });
 
-    const cancel = () => queryHandle.close();
-    signal?.addEventListener("abort", cancel, { once: true });
+    let onAbort: (() => void) | undefined;
     try {
-      const [rawModels, account] = await Promise.all([
+      const work = Promise.all([
         queryHandle.supportedModels(),
         queryHandle.accountInfo().catch(() => undefined as AccountInfo | undefined),
       ]);
+      const [rawModels, account] = signal
+        ? await Promise.race([
+            work,
+            new Promise<never>((_, reject) => {
+              onAbort = () => {
+                try {
+                  queryHandle.close();
+                } catch {
+                  // ignore
+                }
+                reject(
+                  signal.reason instanceof Error
+                    ? signal.reason
+                    : new Error("Model discovery aborted"),
+                );
+              };
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ])
+        : await work;
 
       const signedIn = isAccountSignedIn(account) || Boolean(params.credential?.token);
       const models = mapSdkModels(rawModels);
@@ -1004,6 +1203,13 @@ export class SdkSessionManager {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (signal?.aborted) {
+        return {
+          auth: params.credential?.token ? "credentialed" : "auth_required",
+          models: [],
+          error: { kind: "timeout", message: msg },
+        };
+      }
       const lower = msg.toLowerCase();
       if (
         lower.includes("not logged in") ||
@@ -1023,7 +1229,9 @@ export class SdkSessionManager {
         error: { kind: "transport", message: msg },
       };
     } finally {
-      signal?.removeEventListener("abort", cancel);
+      if (onAbort) {
+        signal?.removeEventListener("abort", onAbort);
+      }
       inputQueue.close();
       try {
         queryHandle.close();

@@ -46,7 +46,10 @@ export interface RpcServerOptions {
   fetchFn?: FetchLike;
   sdkManager?: SdkSessionManager;
   sdkDeps?: SdkTransportDeps;
+  discoveryTimeoutMs?: number;
 }
+
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
 
 interface ActiveStream {
   controller: AbortController;
@@ -58,6 +61,7 @@ export class ProviderRpcServer {
   private readonly writeFrame: (frame: unknown) => Promise<void>;
   private readonly loadConfigFn: () => BundleConfig;
   private readonly fetchFn: FetchLike;
+  private readonly discoveryTimeoutMs: number;
   readonly sdkManager: SdkSessionManager;
   private readonly activeStreams = new Map<string, ActiveStream>();
   private writeChain: Promise<void> = Promise.resolve();
@@ -72,6 +76,7 @@ export class ProviderRpcServer {
     };
     this.loadConfigFn = opts.loadConfig ?? (() => loadBundleConfig());
     this.fetchFn = opts.fetchFn ?? fetch;
+    this.discoveryTimeoutMs = opts.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
     this.sdkManager = opts.sdkManager ?? new SdkSessionManager(opts.sdkDeps);
   }
 
@@ -163,8 +168,16 @@ export class ProviderRpcServer {
           hasCredential: Boolean(params.credential?.token),
           config,
         });
+        if (this.closed) return false;
+        const timeoutController = new AbortController();
+        const timer = setTimeout(() => {
+          timeoutController.abort(
+            new Error(`Model discovery timed out after ${this.discoveryTimeoutMs}ms`),
+          );
+        }, this.discoveryTimeoutMs);
+        timer.unref?.();
         try {
-          const signal = AbortSignal.any([this.discovery.signal, AbortSignal.timeout(30_000)]);
+          const signal = AbortSignal.any([this.discovery.signal, timeoutController.signal]);
           const result =
             transport === "sdk"
               ? await this.sdkManager.discoverModels(params, config, signal)
@@ -172,14 +185,21 @@ export class ProviderRpcServer {
           if (!this.closed) await replyResult(result);
         } catch (err) {
           if (this.closed) return false;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTimeout =
+            timeoutController.signal.aborted ||
+            msg.toLowerCase().includes("timeout") ||
+            msg.toLowerCase().includes("abort");
           await replyResult({
             auth: params.credential?.token ? "credentialed" : "unauthenticated",
             models: [],
             error: {
-              kind: "transport",
-              message: err instanceof Error ? err.message : String(err),
+              kind: isTimeout ? "timeout" : "transport",
+              message: msg,
             },
           });
+        } finally {
+          clearTimeout(timer);
         }
         return false;
       }
@@ -245,10 +265,10 @@ export class ProviderRpcServer {
   cancelStream(streamId: string): void {
     const active = this.activeStreams.get(streamId);
     if (!active) return;
+    // Aborting the stream's AbortController closes only the specific SDK session
+    // entry owned by this stream (or cancels its lock wait) without disturbing
+    // any newer Query that may occupy the same session slot.
     active.controller.abort();
-    if (active.transport === "sdk") {
-      this.sdkManager.closeSession(active.session);
-    }
   }
 
   shutdownAll(): void {

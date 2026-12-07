@@ -30,6 +30,9 @@ const ADAPTIVE_DEFAULT_MAX_TOKENS = 16_384;
 const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
 const MAX_CATALOG_PAGES = 20;
 const MAX_RETRY_AFTER_MS = 30_000;
+const MAX_ERROR_BODY_BYTES = 8 * 1024;
+const MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024;
+export const MAX_CATALOG_PAGE_BYTES = 4 * 1024 * 1024;
 
 export function anthropicBudget(effort: ReasoningEffort): number | undefined {
   switch (effort) {
@@ -538,6 +541,65 @@ function extractHttpErrorMessage(status: number, bodyText: string): string {
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // ignore
+  }
+}
+
+function isRedirectResponse(response: Response): boolean {
+  return response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400);
+}
+
+async function readBoundedUtf8(
+  response: Response,
+  maxBytes: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const utf8 = new TextDecoder("utf-8");
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal?.aborted) {
+    onAbort();
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+    throw new ProviderError("stream_interrupted", "request cancelled");
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let totalBytes = 0;
+  let out = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new ProviderError("decode", `${label} exceeds ${maxBytes} bytes`);
+      }
+      out += utf8.decode(value, { stream: true });
+    }
+    out += utf8.decode();
+    return out;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Execute an Anthropic Messages streaming request over HTTP/SSE.
  */
@@ -554,6 +616,7 @@ export async function streamMessages(
       method: "POST",
       headers: encoded.headers,
       body: JSON.stringify(encoded.body),
+      redirect: "manual",
       signal,
     });
   } catch (err) {
@@ -566,14 +629,30 @@ export async function streamMessages(
     );
   }
 
+  if (isRedirectResponse(response)) {
+    await cancelResponseBody(response);
+    if (response.status >= 300 && response.status < 400) {
+      throw new ProviderError(
+        "http_status",
+        `Anthropic request rejected redirect (HTTP ${response.status})`,
+        { status: response.status },
+      );
+    }
+    throw new ProviderError("transport", "Anthropic request rejected redirect");
+  }
+
   if (!response.ok) {
     let bodyText = "";
     const reader = response.body?.getReader();
     if (reader) {
       const decoder = new TextDecoder();
-      let remaining = 8192;
+      let remaining = MAX_ERROR_BODY_BYTES;
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
       try {
-        while (remaining > 0) {
+        while (remaining > 0 && !signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
           const prefix = value.subarray(0, remaining);
@@ -585,7 +664,12 @@ export async function streamMessages(
       } catch {
         // Preserve the upstream HTTP status even if the body is interrupted.
       } finally {
-        reader.releaseLock();
+        signal.removeEventListener("abort", onAbort);
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
       }
     }
     const retryAfterMs = parseRetryAfterHeader(response.headers.get("retry-after"));
@@ -608,10 +692,23 @@ export async function streamMessages(
 
   const reader = response.body.getReader();
   const utf8 = new TextDecoder("utf-8");
-  const maxEventBytes = 4 * 1024 * 1024;
+  const maxEventBytes = MAX_SSE_EVENT_BYTES;
   let eventBytes = 0;
   let buffer = "";
   let dataLines: string[] = [];
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) {
+    onAbort();
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+    throw new ProviderError("stream_interrupted", "stream cancelled");
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
 
   const flushData = async (): Promise<void> => {
     if (dataLines.length === 0) return;
@@ -652,6 +749,10 @@ export async function streamMessages(
       }
     }
 
+    if (signal.aborted) {
+      throw new ProviderError("stream_interrupted", "stream cancelled");
+    }
+
     buffer += utf8.decode();
     if (buffer.length > 0) {
       const trailing = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
@@ -676,6 +777,7 @@ export async function streamMessages(
       err instanceof Error ? err.message : String(err),
     );
   } finally {
+    signal.removeEventListener("abort", onAbort);
     try {
       reader.releaseLock();
     } catch {
@@ -823,10 +925,13 @@ export async function discoverMessagesModels(
 
     let response: Response;
     try {
-      response = await fetchFn(url, { method: "GET", headers, signal });
+      response = await fetchFn(url, { method: "GET", headers, redirect: "manual", signal });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const isTimeout = msg.toLowerCase().includes("timeout") || msg.toLowerCase().includes("abort");
+      const isTimeout =
+        Boolean(signal?.aborted) ||
+        msg.toLowerCase().includes("timeout") ||
+        msg.toLowerCase().includes("abort");
       return {
         auth: hasCredential ? "credentialed" : "unauthenticated",
         models: [],
@@ -834,7 +939,27 @@ export async function discoverMessagesModels(
       };
     }
 
+    if (isRedirectResponse(response)) {
+      await cancelResponseBody(response);
+      return {
+        auth: hasCredential ? "credentialed" : "unauthenticated",
+        models: [],
+        error:
+          response.status >= 300 && response.status < 400
+            ? {
+                kind: "http_status",
+                status: response.status,
+                message: `provider catalog rejected redirect (HTTP ${response.status})`,
+              }
+            : {
+                kind: "transport",
+                message: "provider catalog rejected redirect",
+              },
+      };
+    }
+
     if (response.status === 401 || response.status === 403) {
+      await cancelResponseBody(response);
       return {
         auth: hasCredential ? "auth_rejected" : "auth_required",
         models: [],
@@ -843,6 +968,7 @@ export async function discoverMessagesModels(
     }
 
     if (!response.ok) {
+      await cancelResponseBody(response);
       return {
         auth: hasCredential ? "credentialed" : "unauthenticated",
         models: [],
@@ -856,14 +982,22 @@ export async function discoverMessagesModels(
 
     let payload: unknown;
     try {
-      payload = await response.json();
+      const rawText = await readBoundedUtf8(
+        response,
+        MAX_CATALOG_PAGE_BYTES,
+        "Anthropic catalog response",
+        signal,
+      );
+      payload = JSON.parse(rawText);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout = Boolean(signal?.aborted);
       return {
         auth: hasCredential ? "credentialed" : "unauthenticated",
         models: [],
         error: {
-          kind: "decode",
-          message: err instanceof Error ? err.message : String(err),
+          kind: isTimeout ? "timeout" : "decode",
+          message: msg,
         },
       };
     }
