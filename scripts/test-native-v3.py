@@ -398,7 +398,12 @@ def official_test_signature(hya, scratch, archive, env):
     # StreamGovernor is deliberately granted only after provenance verification.
     # The host's own test fixture generates an isolated trust root and proof.
     source = Path(hya).parents[2]
-    fixture = source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs"
+    fixture = next(
+        p for p in (
+            source / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
+            source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs",
+        ) if p.is_file()
+    )
     signer = scratch / "signer"
     (signer / "src").mkdir(parents=True)
     shutil.copyfile(fixture, signer / "src" / "sigstore_fixture.rs")
