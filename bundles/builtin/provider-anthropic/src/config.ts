@@ -105,10 +105,28 @@ export function isDefaultAnthropicUrl(baseUrl: string): boolean {
   }
 }
 
+export interface CredentialLike {
+  token?: string | null;
+  oauth_type?: string | null;
+}
+
+/**
+ * Determine whether a wire credential represents a Claude subscription OAuth token
+ * (explicitly tagged with `oauth_type`, or an Anthropic OAuth access token `sk-ant-oat*`).
+ */
+export function isOAuthCredential(credential: CredentialLike | null | undefined): boolean {
+  if (!credential?.token) return false;
+  if (typeof credential.oauth_type === "string" && credential.oauth_type.trim().length > 0) {
+    return true;
+  }
+  return credential.token.startsWith("sk-ant-oat");
+}
+
 export interface TransportSelectionInput {
   kind: string;
   baseUrl: string;
   hasCredential: boolean;
+  isOAuth?: boolean;
   config?: BundleConfig;
 }
 
@@ -120,8 +138,9 @@ export interface TransportSelectionInput {
  * - `sdk` when bundle config explicitly sets `transport = "sdk"`.
  * - `messages` when bundle config explicitly sets `transport = "messages"`.
  * - Otherwise (`transport = "auto"`):
- *   - `sdk` when there is NO API key credential AND `baseUrl` is the default Anthropic URL
- *     (`https://api.anthropic.com` or `https://api.anthropic.com/v1` or empty).
+ *   - `sdk` when there is NO API key credential (or the credential is an OAuth token) AND
+ *     `baseUrl` is the default Anthropic URL (`https://api.anthropic.com` or
+ *     `https://api.anthropic.com/v1` or empty).
  *   - `messages` when an API key is provided OR a custom non-default `base_url` is configured.
  */
 export function selectTransport(input: TransportSelectionInput): ResolvedTransport {
@@ -132,7 +151,7 @@ export function selectTransport(input: TransportSelectionInput): ResolvedTranspo
   const mode = input.config?.transport ?? "auto";
   if (mode === "sdk") return "sdk";
   if (mode === "messages") return "messages";
-  if (!input.hasCredential && isDefaultAnthropicUrl(input.baseUrl)) {
+  if ((!input.hasCredential || input.isOAuth) && isDefaultAnthropicUrl(input.baseUrl)) {
     return "sdk";
   }
   return "messages";

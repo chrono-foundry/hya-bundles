@@ -177,6 +177,16 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
           reasoning_replay: "signed_current_turn",
           reasoning_variant_labels: ["low", "medium", "high", "xhigh", "max"],
           supports_subscription_auth: true,
+          oauth: {
+            oauth_type: "claude-plan",
+            default_base_url: "https://api.anthropic.com/v1",
+            default_model: "claude-sonnet-4-6",
+            supports_loopback: true,
+            supports_manual_code: true,
+            supports_revoke: false,
+            loopback_path: "/callback",
+            authorize_origins: ["https://claude.ai"],
+          },
         },
       ],
     });

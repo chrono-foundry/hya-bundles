@@ -1,10 +1,19 @@
-import { type BundleConfig, loadBundleConfig, selectTransport } from "./config";
+import {
+  type BundleConfig,
+  isOAuthCredential,
+  loadBundleConfig,
+  selectTransport,
+} from "./config";
+import { CLAUDE_OAUTH_INFO, ClaudeOAuthManager, type ClaudeOAuthOptions } from "./oauth";
 import { discoverMessagesModels, type FetchLike, streamMessages } from "./transport_messages";
 import { SdkSessionManager, type SdkTransportDeps } from "./transport_sdk";
 import {
   type ProviderEvent,
   type ProviderKindInfo,
   type ProviderModelsParams,
+  type ProviderOAuthExchangeParams,
+  type ProviderOAuthRefreshParams,
+  type ProviderOAuthStartParams,
   type ProviderStreamStartParams,
   toProviderWireError,
 } from "./types";
@@ -22,6 +31,7 @@ export const ANTHROPIC_PROVIDER_INFO: ProviderKindInfo = {
   reasoning_replay: "signed_current_turn",
   reasoning_variant_labels: ["low", "medium", "high", "xhigh", "max"],
   supports_subscription_auth: true,
+  oauth: CLAUDE_OAUTH_INFO,
 };
 
 export const INITIALIZE_RESULT = {
@@ -46,6 +56,8 @@ export interface RpcServerOptions {
   fetchFn?: FetchLike;
   sdkManager?: SdkSessionManager;
   sdkDeps?: SdkTransportDeps;
+  oauthManager?: ClaudeOAuthManager;
+  oauthOpts?: ClaudeOAuthOptions;
   discoveryTimeoutMs?: number;
 }
 
@@ -63,6 +75,7 @@ export class ProviderRpcServer {
   private readonly fetchFn: FetchLike;
   private readonly discoveryTimeoutMs: number;
   readonly sdkManager: SdkSessionManager;
+  readonly oauthManager: ClaudeOAuthManager;
   private readonly activeStreams = new Map<string, ActiveStream>();
   private writeChain: Promise<void> = Promise.resolve();
   private readonly discovery = new AbortController();
@@ -78,6 +91,12 @@ export class ProviderRpcServer {
     this.fetchFn = opts.fetchFn ?? fetch;
     this.discoveryTimeoutMs = opts.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
     this.sdkManager = opts.sdkManager ?? new SdkSessionManager(opts.sdkDeps);
+    this.oauthManager =
+      opts.oauthManager ??
+      new ClaudeOAuthManager({
+        fetchFn: this.fetchFn,
+        ...opts.oauthOpts,
+      });
   }
 
   get activeStreamCount(): number {
@@ -166,6 +185,7 @@ export class ProviderRpcServer {
           kind: params.kind ?? "anthropic",
           baseUrl: params.base_url ?? "",
           hasCredential: Boolean(params.credential?.token),
+          isOAuth: isOAuthCredential(params.credential),
           config,
         });
         if (this.closed) return false;
@@ -204,6 +224,61 @@ export class ProviderRpcServer {
         return false;
       }
 
+      case "provider/oauth_start": {
+        if (!isRecord(message.params) || typeof message.params.oauth_type !== "string") {
+          await replyError(-32602, "Expected provider/oauth_start params with oauth_type");
+          return false;
+        }
+        try {
+          const result = this.oauthManager.start(
+            message.params as unknown as ProviderOAuthStartParams,
+          );
+          await replyResult(result);
+        } catch (err) {
+          await replyError(-32602, err instanceof Error ? err.message : String(err));
+        }
+        return false;
+      }
+
+      case "provider/oauth_exchange": {
+        if (
+          !isRecord(message.params) ||
+          typeof message.params.oauth_type !== "string" ||
+          typeof message.params.flow_id !== "string" ||
+          typeof message.params.code !== "string"
+        ) {
+          await replyError(
+            -32602,
+            "Expected provider/oauth_exchange params with oauth_type, flow_id, and code",
+          );
+          return false;
+        }
+        const result = await this.oauthManager.exchange(
+          message.params as unknown as ProviderOAuthExchangeParams,
+        );
+        if (!this.closed) await replyResult(result);
+        return false;
+      }
+
+      case "provider/oauth_refresh": {
+        if (
+          !isRecord(message.params) ||
+          typeof message.params.oauth_type !== "string" ||
+          typeof message.params.refresh_token !== "string"
+        ) {
+          await replyError(
+            -32602,
+            "Expected provider/oauth_refresh params with oauth_type and refresh_token",
+          );
+          return false;
+        }
+        const result = await this.oauthManager.refresh(
+          message.params as unknown as ProviderOAuthRefreshParams,
+        );
+        if (!this.closed) await replyResult(result);
+        return false;
+      }
+
       case "provider/stream_start": {
         const validated = validateStreamStartParams(message.params);
         if (!validated.ok) {
@@ -227,6 +302,7 @@ export class ProviderRpcServer {
           kind: params.kind,
           baseUrl: params.base_url,
           hasCredential: Boolean(params.credential?.token),
+          isOAuth: isOAuthCredential(params.credential),
           config,
         });
 

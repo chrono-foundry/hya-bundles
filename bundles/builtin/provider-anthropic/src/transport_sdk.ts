@@ -13,6 +13,7 @@ import {
   type BundleConfig,
   type ExecutableResolverDeps,
   isDefaultAnthropicUrl,
+  isOAuthCredential,
   resolveClaudeExecutable,
 } from "./config";
 import { AnthropicStreamDecoder } from "./decoder";
@@ -436,8 +437,15 @@ export function buildSdkChildEnv(
     ...extra,
   };
   if (params.credential?.token) {
-    env.ANTHROPIC_API_KEY = params.credential.token;
-    delete env.ANTHROPIC_AUTH_TOKEN;
+    if (isOAuthCredential(params.credential)) {
+      env.CLAUDE_CODE_OAUTH_TOKEN = params.credential.token;
+      delete env.ANTHROPIC_API_KEY;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+    } else {
+      env.ANTHROPIC_API_KEY = params.credential.token;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      delete env.CLAUDE_CODE_OAUTH_TOKEN;
+    }
   }
 
   const baseUrl = typeof params.base_url === "string" ? params.base_url.trim() : "";
@@ -469,6 +477,7 @@ function hashSessionConfig(
       baseUrl: params.base_url,
       credential: params.credential?.token ?? null,
       account: params.credential?.account_id ?? null,
+      oauthType: params.credential?.oauth_type ?? null,
       headers: canonicalHeaders(params.headers),
       executable: executable ?? null,
       apiKey: process.env.ANTHROPIC_API_KEY ?? null,
