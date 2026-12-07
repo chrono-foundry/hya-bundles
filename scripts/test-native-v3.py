@@ -150,7 +150,7 @@ def test(hya, dist, count):
         row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 20, False: 12}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
 
     with tempfile.TemporaryDirectory(prefix="hya-native-v3-") as scratch:
         root = Path(scratch)
@@ -433,7 +433,7 @@ def test_stateful(hya, dist):
         row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 20, False: 12}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
     assert all(row["version"] == "0.2.0" for row in inventory if row["id"] in STATEFUL)
 
     with tempfile.TemporaryDirectory(prefix="hya-stateful-v3-") as scratch:
