@@ -308,6 +308,8 @@ def test(hya, dist, count):
         with model_server(script) as (model, errors):
             (cfg / "config.toml").write_text(
                 'schema_version = 3\ndefault_model = "fake/model"\n[tools.code]\nmode = "with_tools"\n'
+                # Keep the batch in the fake model's full window so edits see every read.
+                '[context]\ncompact_max_context = 0\n'
             )
             (cfg / "models.toml").write_text(
                 'schema_version = 1\n[providers.fake]\nkind = "openai-compatible"\n'
