@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ProviderRpcServer } from "../src/rpc";
 import { randomUUID } from "node:crypto";
 import type {
   McpSdkServerConfigWithInstance,
@@ -8,6 +11,7 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  loadBundleConfig,
   parseBundleConfigToml,
   resolveClaudeExecutable,
   selectTransport,
@@ -706,4 +710,74 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
     expect(missing.error?.kind).toBe("transport");
     expect(missing.error?.message).toContain("claude auth login");
   });
+});
+
+test("host config file takes precedence and explicit config errors reach RPC callers", async () => {
+  const dir = mkdtempSync(join(import.meta.dir, "config-"));
+  const file = join(dir, "inline.toml");
+  const legacy = join(dir, "project.toml");
+  const env = { HYA_BUNDLE_CONFIG_FILE: file, HYA_BUNDLE_CONFIG_PATH: legacy };
+  try {
+    writeFileSync(legacy, 'transport = "messages"');
+    writeFileSync(file, 'transport = "sdk"');
+    expect(loadBundleConfig(env).transport).toBe("sdk");
+    expect(loadBundleConfig({ HYA_BUNDLE_CONFIG_PATH: legacy }).transport).toBe("messages");
+    for (const content of ['transport = "unknown"', 'transport = "sdk', 'claude_executable = 3']) {
+      writeFileSync(file, content);
+      expect(() => loadBundleConfig(env)).toThrow("configuration");
+    }
+    rmSync(file);
+    expect(() => loadBundleConfig({ HYA_BUNDLE_CONFIG_PATH: file })).toThrow("configuration");
+    const frames: unknown[] = [];
+    const server = new ProviderRpcServer({
+      loadConfig: () => loadBundleConfig(env), write: frame => { frames.push(frame); },
+    });
+    for (const method of ["provider/models", "provider/stream_start"]) {
+      await server.handleMessage({ jsonrpc: "2.0", id: method, method, params: sdkParams() });
+      expect(frames.at(-1)).toMatchObject({ id: method, error: { code: -32603 } });
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on rotation", async () => {
+  const keys: (string | undefined)[] = [];
+  let closed = 0;
+  let ended = Promise.withResolvers<unknown>();
+  const server = new ProviderRpcServer({
+    loadConfig: () => ({ transport: "auto" }),
+    sdkDeps: {
+      executableDeps: { which: () => "/fixture/claude" },
+      queryFn: ({ options }) => {
+        keys.push(options?.env?.ANTHROPIC_API_KEY);
+        async function* run() {
+          yield { type: "result", subtype: "success", result: "ok" } as SDKMessage;
+        }
+        return createMockQueryHandle(run(), { onClose: () => closed++ });
+      },
+    },
+    write(frame) {
+      const msg = frame as { method?: string; params?: { error: unknown } };
+      if (msg.method === "provider/stream_end") ended.resolve(msg.params?.error);
+    },
+  });
+  const params = sdkParams({ kind: "claude-sdk", credential: { token: "first", account_id: "a" } });
+  try {
+    await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "provider/models", params });
+    expect(keys).toEqual(["first"]);
+    for (const [token, account] of [["first", "a"], ["second", "a"], ["second", "b"]]) {
+      params.credential = { token, account_id: account };
+      ended = Promise.withResolvers<unknown>();
+      await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "provider/stream_start", params });
+      expect(await ended.promise).toBeNull();
+      params.messages.push({ role: "assistant", id: params.message, model: params.model, agent: "build", parts: [] },
+        ...sdkParams().messages);
+      params.message = randomUUID();
+    }
+    expect(keys).toEqual(["first", "first", "second", "second"]);
+    expect(closed).toBe(3);
+  } finally {
+    server.shutdownAll();
+  }
 });

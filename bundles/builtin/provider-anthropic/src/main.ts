@@ -12,7 +12,10 @@ export async function serve(): Promise<void> {
   const server = new ProviderRpcServer({ write: writeStdout });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
+  const discoveries = new Set<Promise<void>>();
+  let stopping = false;
   const onSignal = () => {
+    stopping = true;
     server.shutdownAll();
     input.close();
   };
@@ -33,9 +36,27 @@ export async function serve(): Promise<void> {
         });
         continue;
       }
+      if (typeof parsed === "object" && parsed !== null && "method" in parsed &&
+          parsed.method === "provider/models") {
+        const task = server.handleMessage(parsed)
+          .then(() => {})
+          .catch((err: unknown) => {
+            console.error("Model discovery RPC failed", err);
+            process.exitCode = 1;
+            onSignal();
+          })
+          .finally(() => discoveries.delete(task));
+        discoveries.add(task);
+        continue;
+      }
       const shouldShutdown = await server.handleMessage(parsed);
-      if (shouldShutdown) break;
+      if (shouldShutdown) {
+        stopping = true;
+        break;
+      }
     }
+    // A piped client can close stdin while still waiting for its responses.
+    if (!stopping) await Promise.all(discoveries);
   } finally {
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);

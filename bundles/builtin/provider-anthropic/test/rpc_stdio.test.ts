@@ -20,7 +20,7 @@ class StdioRpcClient {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, HYA_BUNDLE_CONFIG_PATH: "/nonexistent/provider-anthropic.toml" },
+      env: { ...process.env, HYA_BUNDLE_CONFIG_FILE: undefined, HYA_BUNDLE_CONFIG_PATH: undefined, XDG_CONFIG_HOME: "/nonexistent" },
     });
     this.reader = (this.proc.stdout as ReadableStream<Uint8Array>).getReader();
     void this.pump();
@@ -83,10 +83,16 @@ class StdioRpcClient {
 
 async function runStdioRoundTrip(entrypoint: string): Promise<void> {
   let releaseHangingStream: (() => void) | undefined;
+  const discoveryStarted = Promise.withResolvers<void>();
+  const releaseDiscovery = Promise.withResolvers<Response>();
   const mockServer = Bun.serve({
     port: 0,
     fetch(req) {
       const url = new URL(req.url);
+      if (url.pathname === "/slow/models") {
+        discoveryStarted.resolve();
+        return releaseDiscovery.promise;
+      }
       if (url.pathname === "/v1/models") {
         return Response.json({
           data: [{ id: "claude-opus-4-6", display_name: "Claude Opus 4.6" }],
@@ -293,11 +299,16 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
     expect((cancelEnd.params as { stream_id: string }).stream_id).toBe(cancelStreamId);
     expect((cancelEnd.params as { error: { kind: string } }).error.kind).toBe("stream_interrupted");
 
-    // 5. shutdown exits cleanly with code 0.
+    // Shutdown must acknowledge and exit even with discovery still waiting for headers.
+    client.send({ jsonrpc: "2.0", id: 6, method: "provider/models",
+      params: { kind: "anthropic", base_url: `http://127.0.0.1:${mockServer.port}/slow` },
+    });
+    await discoveryStarted.promise;
     client.send({ jsonrpc: "2.0", id: 5, method: "shutdown", params: {} });
     expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
     expect(await client.waitForExit()).toBe(0);
   } finally {
+    releaseDiscovery.resolve(Response.json({ data: [] }));
     releaseHangingStream?.();
     client.kill();
     mockServer.stop(true);

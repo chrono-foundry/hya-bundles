@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ProviderRpcServer } from "../src/rpc";
 import { randomUUID } from "node:crypto";
 import { discoverMessagesModels, streamMessages } from "../src/transport_messages";
 import { type Message, ProviderError, type ProviderEvent, type ProviderStreamStartParams } from "../src/types";
@@ -321,4 +322,35 @@ describe("Anthropic Messages HTTP transport (ported from Rust http.rs)", () => {
     expect((err as ProviderError).retryAfterMs).toBe(5000);
     expect((err as ProviderError).message).toContain("slow down");
   });
+});
+
+test.each([
+  ["HTTP error body", 503, "x".repeat(8192), "http_status"],
+  ["unterminated SSE line", 200, "x".repeat(65536), "decode"],
+  ["unterminated SSE event", 200, "data:" + "x".repeat(65530) + "\n", "decode"],
+] as const)("%s is cancelled and reported by stream_end", async (_, status, chunk, kind) => {
+  const bytes = new TextEncoder().encode(chunk);
+  let pulls = 0;
+  let cancelled = false;
+  const end = Promise.withResolvers<unknown>();
+  const server = new ProviderRpcServer({
+    loadConfig: () => ({ transport: "messages" }),
+    fetchFn: async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (++pulls > 70) controller.close();
+        else controller.enqueue(bytes);
+      },
+      cancel() { cancelled = true; },
+    }), { status }),
+    write(frame) {
+      const msg = frame as { method?: string; params?: unknown };
+      if (msg.method === "provider/stream_end") end.resolve(msg.params);
+    },
+  });
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "provider/stream_start",
+    params: makeReq("https://fixture.invalid", "claude"),
+  });
+  expect(await end.promise).toMatchObject({ error: { kind } });
+  expect(cancelled).toBe(true);
+  expect(pulls).toBeLessThanOrEqual(status === 503 ? 2 : 66);
 });

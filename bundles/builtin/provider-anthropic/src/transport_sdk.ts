@@ -327,6 +327,16 @@ function hashSessionConfig(params: ProviderStreamStartParams): string {
   const hash = createHash("sha256");
   hash.update(
     JSON.stringify({
+      provider: params.provider_id,
+      baseUrl: params.base_url,
+      credential: params.credential?.token,
+      account: params.credential?.account_id,
+      apiKey: process.env.ANTHROPIC_API_KEY,
+      authToken: process.env.ANTHROPIC_AUTH_TOKEN,
+      oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN,
+      bedrock: process.env.CLAUDE_CODE_USE_BEDROCK,
+      vertex: process.env.CLAUDE_CODE_USE_VERTEX,
+      foundry: process.env.CLAUDE_CODE_USE_FOUNDRY,
       model: bareModelId(params.model),
       system: params.system ?? "",
       tools: params.tools,
@@ -944,6 +954,7 @@ export class SdkSessionManager {
   async discoverModels(
     params: ProviderModelsParams,
     config: BundleConfig,
+    signal?: AbortSignal,
   ): Promise<ProviderModelsResult> {
     const executable = resolveClaudeExecutable(config, this.executableDeps);
     if (!executable) {
@@ -976,6 +987,8 @@ export class SdkSessionManager {
       },
     });
 
+    const cancel = () => queryHandle.close();
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
       const [rawModels, account] = await Promise.all([
         queryHandle.supportedModels(),
@@ -1010,6 +1023,7 @@ export class SdkSessionManager {
         error: { kind: "transport", message: msg },
       };
     } finally {
+      signal?.removeEventListener("abort", cancel);
       inputQueue.close();
       try {
         queryHandle.close();

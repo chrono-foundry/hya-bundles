@@ -61,6 +61,7 @@ export class ProviderRpcServer {
   readonly sdkManager: SdkSessionManager;
   private readonly activeStreams = new Map<string, ActiveStream>();
   private writeChain: Promise<void> = Promise.resolve();
+  private readonly discovery = new AbortController();
   private closed = false;
 
   constructor(opts: RpcServerOptions) {
@@ -144,7 +145,18 @@ export class ProviderRpcServer {
           return false;
         }
         const params = message.params as unknown as ProviderModelsParams;
-        const config = this.loadConfigFn();
+        let config: BundleConfig;
+        try {
+          config = this.loadConfigFn();
+        } catch (err) {
+          await replyError(-32603, err instanceof Error ? err.message : String(err));
+          return false;
+        }
+        if ((params.kind != null && typeof params.kind !== "string") ||
+            (params.base_url != null && typeof params.base_url !== "string")) {
+          await replyError(-32602, "Expected string kind and base_url");
+          return false;
+        }
         const transport = selectTransport({
           kind: params.kind ?? "anthropic",
           baseUrl: params.base_url ?? "",
@@ -152,12 +164,14 @@ export class ProviderRpcServer {
           config,
         });
         try {
+          const signal = AbortSignal.any([this.discovery.signal, AbortSignal.timeout(30_000)]);
           const result =
             transport === "sdk"
-              ? await this.sdkManager.discoverModels(params, config)
-              : await discoverMessagesModels(params, this.fetchFn);
-          await replyResult(result);
+              ? await this.sdkManager.discoverModels(params, config, signal)
+              : await discoverMessagesModels(params, this.fetchFn, signal);
+          if (!this.closed) await replyResult(result);
         } catch (err) {
+          if (this.closed) return false;
           await replyResult({
             auth: params.credential?.token ? "credentialed" : "unauthenticated",
             models: [],
@@ -182,7 +196,13 @@ export class ProviderRpcServer {
           return false;
         }
 
-        const config = this.loadConfigFn();
+        let config: BundleConfig;
+        try {
+          config = this.loadConfigFn();
+        } catch (err) {
+          await replyError(-32603, err instanceof Error ? err.message : String(err));
+          return false;
+        }
         const transport = selectTransport({
           kind: params.kind,
           baseUrl: params.base_url,
@@ -233,6 +253,7 @@ export class ProviderRpcServer {
 
   shutdownAll(): void {
     this.closed = true;
+    this.discovery.abort();
     for (const active of this.activeStreams.values()) {
       active.controller.abort();
     }

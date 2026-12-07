@@ -568,10 +568,25 @@ export async function streamMessages(
 
   if (!response.ok) {
     let bodyText = "";
-    try {
-      bodyText = await response.text();
-    } catch {
-      // ignore body read errors
+    const reader = response.body?.getReader();
+    if (reader) {
+      const decoder = new TextDecoder();
+      let remaining = 8192;
+      try {
+        while (remaining > 0) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const prefix = value.subarray(0, remaining);
+          bodyText += decoder.decode(prefix, { stream: true });
+          remaining -= prefix.length;
+        }
+        bodyText += decoder.decode();
+        if (remaining === 0) await reader.cancel();
+      } catch {
+        // Preserve the upstream HTTP status even if the body is interrupted.
+      } finally {
+        reader.releaseLock();
+      }
     }
     const retryAfterMs = parseRetryAfterHeader(response.headers.get("retry-after"));
     throw new ProviderError("http_status", extractHttpErrorMessage(response.status, bodyText), {
@@ -593,6 +608,8 @@ export async function streamMessages(
 
   const reader = response.body.getReader();
   const utf8 = new TextDecoder("utf-8");
+  const maxEventBytes = 4 * 1024 * 1024;
+  let eventBytes = 0;
   let buffer = "";
   let dataLines: string[] = [];
 
@@ -610,22 +627,28 @@ export async function streamMessages(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += utf8.decode(value, { stream: true });
-
-      let newlineIdx = buffer.indexOf("\n");
-      while (newlineIdx !== -1) {
-        let line = buffer.slice(0, newlineIdx);
-        buffer = buffer.slice(newlineIdx + 1);
-        if (line.endsWith("\r")) {
-          line = line.slice(0, -1);
+      for (let start = 0; start < value.length;) {
+        const newline = value.indexOf(10, start);
+        const end = newline === -1 ? value.length : newline + 1;
+        eventBytes += end - start;
+        if (eventBytes > maxEventBytes) {
+          await reader.cancel();
+          throw new ProviderError("decode", "Anthropic SSE event exceeds 4 MiB");
         }
-        if (line.length === 0) {
+        buffer += utf8.decode(value.subarray(start, newline === -1 ? end : newline), {
+          stream: newline === -1,
+        });
+        start = end;
+        if (newline === -1) break;
+        const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+        buffer = "";
+        if (!line) {
+          eventBytes = 0;
           await flushData();
         } else if (line.startsWith("data:")) {
           const rest = line.slice(5);
           dataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
         }
-        newlineIdx = buffer.indexOf("\n");
       }
     }
 
@@ -763,6 +786,7 @@ export function parseCatalogPage(payload: unknown): {
 export async function discoverMessagesModels(
   params: ProviderModelsParams,
   fetchFn: FetchLike = fetch,
+  signal?: AbortSignal,
 ): Promise<ProviderModelsResult> {
   const base = (params.base_url || "https://api.anthropic.com/v1").trim();
   const hasCredential = Boolean(params.credential?.token);
@@ -799,7 +823,7 @@ export async function discoverMessagesModels(
 
     let response: Response;
     try {
-      response = await fetchFn(url, { method: "GET", headers });
+      response = await fetchFn(url, { method: "GET", headers, signal });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isTimeout = msg.toLowerCase().includes("timeout") || msg.toLowerCase().includes("abort");
