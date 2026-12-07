@@ -11,6 +11,7 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  defaultBundleConfigPath,
   loadBundleConfig,
   parseBundleConfigToml,
   resolveClaudeExecutable,
@@ -18,6 +19,9 @@ import {
 } from "../src/config";
 import {
   buildColdStartUserMessage,
+  buildSdkChildEnv,
+  formatAnthropicCustomHeaders,
+  normalizeAnthropicBaseUrl,
   SdkSessionManager,
   type SdkQueryFn,
   ToolResultMailbox,
@@ -645,7 +649,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
     expect(manager.activeSessionCount).toBe(0);
   });
 
-  test("discoverModels maps supportedModels + accountInfo and surfaces auth_required when missing CLI or unsigned in", async () => {
+  test("discoverModels maps supportedModels + accountInfo, reports unauthenticated on missing CLI / spawn errors, and reserves auth_required/auth_rejected for auth failures", async () => {
     const signedInManager = new SdkSessionManager({
       queryFn: () =>
         createMockQueryHandle((async function* () {})(), {
@@ -699,6 +703,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
     expect(unsigned.auth).toBe("auth_required");
     expect(unsigned.error).toBeNull();
 
+    // Missing Claude CLI executable: transport error, NOT auth_required.
     const missingCliManager = new SdkSessionManager({
       queryFn: () => createMockQueryHandle((async function* () {})()),
       executableDeps: { env: {}, which: () => null, exists: () => false },
@@ -707,17 +712,77 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
       { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
       { transport: "sdk" },
     );
-    expect(missing.auth).toBe("auth_required");
+    expect(missing.auth).toBe("unauthenticated");
     expect(missing.error?.kind).toBe("transport");
     expect(missing.error?.message).toContain("claude auth login");
+
+    // Spawn/transport failure during CLI start: transport error, NOT auth_required.
+    const spawnFailManager = new SdkSessionManager({
+      queryFn: () => {
+        throw new Error("spawn /usr/bin/claude ENOENT");
+      },
+      executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+    });
+    const spawnFail = await spawnFailManager.discoverModels(
+      { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
+      { transport: "sdk" },
+    );
+    expect(spawnFail.auth).toBe("unauthenticated");
+    expect(spawnFail.error?.kind).toBe("transport");
+    expect(spawnFail.error?.message).toContain("ENOENT");
+
+    // Async transport failure from supportedModels(): transport error, NOT auth_required.
+    const asyncFailManager = new SdkSessionManager({
+      queryFn: () =>
+        ({
+          [Symbol.asyncIterator]: () => (async function* () {})(),
+          close: () => {},
+          supportedModels: async () => {
+            throw new Error("ECONNRESET: socket hang up");
+          },
+          accountInfo: async () => ({}),
+        }) as unknown as Query,
+      executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+    });
+    const asyncFail = await asyncFailManager.discoverModels(
+      { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
+      { transport: "sdk" },
+    );
+    expect(asyncFail.auth).toBe("unauthenticated");
+    expect(asyncFail.error?.kind).toBe("transport");
+
+    // Actual auth error with a supplied credential reports auth_rejected (no transport error).
+    const authRejectedManager = new SdkSessionManager({
+      queryFn: () =>
+        ({
+          [Symbol.asyncIterator]: () => (async function* () {})(),
+          close: () => {},
+          supportedModels: async () => {
+            throw new Error("401 Unauthorized: invalid api key");
+          },
+          accountInfo: async () => ({}),
+        }) as unknown as Query,
+      executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+    });
+    const rejected = await authRejectedManager.discoverModels(
+      {
+        kind: "claude-sdk",
+        provider_id: "claude_sdk",
+        base_url: "https://api.anthropic.com/v1",
+        credential: { token: "sk-bad", account_id: "acct-1" },
+      },
+      { transport: "sdk" },
+    );
+    expect(rejected.auth).toBe("auth_rejected");
+    expect(rejected.error).toBeNull();
   });
 });
 
-test("host config file takes precedence and explicit config errors reach RPC callers", async () => {
+test("host config file takes precedence, default-path ENOENT falls back to auto, and custom missing config throws", async () => {
   const dir = mkdtempSync(join(import.meta.dir, "config-"));
   const file = join(dir, "inline.toml");
   const legacy = join(dir, "project.toml");
-  const env = { HYA_BUNDLE_CONFIG_FILE: file, HYA_BUNDLE_CONFIG_PATH: legacy };
+  const env = { HYA_BUNDLE_CONFIG_FILE: file, HYA_BUNDLE_CONFIG_PATH: legacy, XDG_CONFIG_HOME: dir };
   try {
     writeFileSync(legacy, 'transport = "messages"');
     writeFileSync(file, 'transport = "sdk"');
@@ -742,10 +807,32 @@ test("host config file takes precedence and explicit config errors reach RPC cal
     }
     // Non-ENOENT read error (directory path) on HYA_BUNDLE_CONFIG_FILE also throws.
     expect(() => loadBundleConfig({ HYA_BUNDLE_CONFIG_FILE: dir })).toThrow("configuration");
-    // Missing host-injected HYA_BUNDLE_CONFIG_FILE falls back to default (matching host bundle_config.rs)
-    // and does NOT silently read legacy HYA_BUNDLE_CONFIG_PATH.
+
+    // Default-path ENOENT (both unset and when Hya unconditionally exports HYA_BUNDLE_CONFIG_FILE
+    // equal to defaultBundleConfigPath(env)) falls back to { transport: "auto" }.
+    const defaultEnv = { XDG_CONFIG_HOME: dir };
+    const defaultPath = defaultBundleConfigPath(defaultEnv);
+    expect(loadBundleConfig(defaultEnv)).toEqual({ transport: "auto" });
+    expect(loadBundleConfig({ ...defaultEnv, HYA_BUNDLE_CONFIG_FILE: defaultPath })).toEqual({
+      transport: "auto",
+    });
+
+    // Missing CUSTOM HYA_BUNDLE_CONFIG_FILE (non-default path) MUST throw, never fall back to auto!
     rmSync(file);
-    expect(loadBundleConfig(env)).toEqual({ transport: "auto" });
+    expect(() => loadBundleConfig({ ...defaultEnv, HYA_BUNDLE_CONFIG_FILE: file })).toThrow(
+      "configuration",
+    );
+    expect(() => loadBundleConfig(env)).toThrow("configuration");
+
+    // Missing default HYA_BUNDLE_CONFIG_FILE when HYA_BUNDLE_CONFIG_PATH is also set throws.
+    expect(() =>
+      loadBundleConfig({
+        ...defaultEnv,
+        HYA_BUNDLE_CONFIG_FILE: defaultPath,
+        HYA_BUNDLE_CONFIG_PATH: legacy,
+      }),
+    ).toThrow("configuration");
+
     // Explicit legacy HYA_BUNDLE_CONFIG_PATH pointing to a missing file still throws.
     expect(() => loadBundleConfig({ HYA_BUNDLE_CONFIG_PATH: file })).toThrow("configuration");
   } finally {
@@ -762,7 +849,10 @@ test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on 
     sdkDeps: {
       executableDeps: { which: () => "/fixture/claude" },
       queryFn: ({ options }) => {
-        seenAuth.push({ key: options?.env?.ANTHROPIC_API_KEY });
+        seenAuth.push({
+          key: options?.env?.ANTHROPIC_API_KEY,
+          baseUrl: options?.env?.ANTHROPIC_BASE_URL,
+        });
         async function* run() {
           yield { type: "result", subtype: "success", result: "ok" } as SDKMessage;
         }
@@ -799,6 +889,14 @@ test("credentialed SDK alias selects SDK for discovery and streaming, rekeys on 
     }
     // Discovery + 5 distinct authority/credential/endpoint turns -> 6 queries total, 5 previous closed (1 discovery + 4 evicted).
     expect(seenAuth.map((s) => s.key)).toEqual(["first", "first", "second", "second", "second", "second"]);
+    expect(seenAuth.map((s) => s.baseUrl)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "https://proxy.example.com",
+      "https://proxy.example.com",
+    ]);
     expect(closed).toBe(5);
   } finally {
     server.shutdownAll();
@@ -1260,5 +1358,187 @@ test("SDK provider/models enforces explicit discovery deadline even if supported
       models: [],
       error: { kind: "timeout" },
     },
+  });
+});
+
+describe("SDK child env binding for base_url and headers", () => {
+  test("normalizeAnthropicBaseUrl and formatAnthropicCustomHeaders validate and format cleanly", () => {
+    expect(normalizeAnthropicBaseUrl("https://proxy.example.com/v1")).toBe("https://proxy.example.com");
+    expect(normalizeAnthropicBaseUrl("https://proxy.example.com/v1/")).toBe("https://proxy.example.com");
+    expect(normalizeAnthropicBaseUrl("http://127.0.0.1:8080/anthropic/v1")).toBe(
+      "http://127.0.0.1:8080/anthropic",
+    );
+    expect(normalizeAnthropicBaseUrl("http://127.0.0.1:8080/anthropic/v1/")).toBe(
+      "http://127.0.0.1:8080/anthropic",
+    );
+    expect(normalizeAnthropicBaseUrl("http://127.0.0.1:8080/v10")).toBe(
+      "http://127.0.0.1:8080/v10",
+    );
+    expect(() => normalizeAnthropicBaseUrl("not a url")).toThrow(/invalid provider URL/i);
+    expect(() => normalizeAnthropicBaseUrl("ftp://proxy.example.com/v1")).toThrow(
+      /invalid provider URL/i,
+    );
+
+    expect(formatAnthropicCustomHeaders(undefined)).toBeUndefined();
+    expect(formatAnthropicCustomHeaders({})).toBeUndefined();
+    expect(
+      formatAnthropicCustomHeaders({ "X-Tenant": "acme", "X-Route": "pool-2" }),
+    ).toBe("X-Tenant: acme\nX-Route: pool-2");
+    expect(() => formatAnthropicCustomHeaders({ "X-Bad\nInjected": "1" })).toThrow(/newline/i);
+    expect(() => formatAnthropicCustomHeaders({ "X-Good": "val\r\nEvil: 1" })).toThrow(/newline/i);
+    expect(() => formatAnthropicCustomHeaders({ "X-Bad:Name": "1" })).toThrow(/header name/i);
+
+    const envFromAmbient = buildSdkChildEnv(
+      {
+        base_url: "https://api.anthropic.com/v1",
+        credential: { token: "sk-bound" },
+        headers: undefined,
+      },
+      {},
+      {
+        ANTHROPIC_BASE_URL: "https://ambient-leak.example.com",
+        ANTHROPIC_CUSTOM_HEADERS: "X-Ambient: leak",
+        ANTHROPIC_AUTH_TOKEN: "ambient-bearer",
+      },
+    );
+    expect(envFromAmbient.ANTHROPIC_API_KEY).toBe("sk-bound");
+    expect("ANTHROPIC_BASE_URL" in envFromAmbient).toBe(false);
+    expect("ANTHROPIC_CUSTOM_HEADERS" in envFromAmbient).toBe(false);
+    expect("ANTHROPIC_AUTH_TOKEN" in envFromAmbient).toBe(false);
+  });
+
+  test("stream() and discoverModels() forward bound base_url + headers and scrub ambient overrides on default endpoint", async () => {
+    const capturedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+    const manager = new SdkSessionManager({
+      executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+      queryFn: ({ options }) => {
+        capturedEnvs.push(options?.env);
+        async function* run(): AsyncGenerator<SDKMessage, void> {
+          yield { type: "result", subtype: "success", is_error: false, result: "ok" } as SDKMessage;
+        }
+        return createMockQueryHandle(run(), {
+          models: [
+            {
+              value: "opus",
+              resolvedModel: "claude-opus-4-6",
+              displayName: "Claude Opus 4.6",
+              description: "Flagship",
+            },
+          ],
+          account: { email: "dev@example.com" },
+        });
+      },
+    });
+
+    const prevBaseUrl = process.env.ANTHROPIC_BASE_URL;
+    const prevHeaders = process.env.ANTHROPIC_CUSTOM_HEADERS;
+    process.env.ANTHROPIC_BASE_URL = "https://ambient-override.invalid";
+    process.env.ANTHROPIC_CUSTOM_HEADERS = "X-Ambient: should-be-scrubbed";
+
+    try {
+      // 1. discoverModels() with custom base_url + headers forwards normalized URL and formatted headers.
+      const customDiscovery = await manager.discoverModels(
+        {
+          kind: "claude-sdk",
+          provider_id: "anthropic-gateway",
+          base_url: "https://gateway.example.com/anthropic/v1",
+          credential: { token: "sk-gw-1", account_id: "acct-gw" },
+          headers: { "X-Tenant-Id": "acme", "X-Region": "us-east" },
+        },
+        { transport: "sdk" },
+      );
+      expect(customDiscovery.error).toBeNull();
+      expect(customDiscovery.auth).toBe("credentialed");
+      expect(capturedEnvs[0]?.ANTHROPIC_API_KEY).toBe("sk-gw-1");
+      expect(capturedEnvs[0]?.ANTHROPIC_BASE_URL).toBe("https://gateway.example.com/anthropic");
+      expect(capturedEnvs[0]?.ANTHROPIC_CUSTOM_HEADERS).toBe(
+        "X-Tenant-Id: acme\nX-Region: us-east",
+      );
+
+      // 2. stream() with custom base_url + headers forwards normalized URL and formatted headers.
+      await manager.stream(
+        sdkParams({
+          kind: "claude-sdk",
+          provider_id: "anthropic-gateway",
+          base_url: "https://gateway.example.com/v1/",
+          credential: { token: "sk-gw-2", account_id: "acct-gw" },
+          headers: { "X-Tenant-Id": "beta" },
+        }),
+        { transport: "sdk" },
+        () => {},
+        new AbortController().signal,
+      );
+      expect(capturedEnvs[1]?.ANTHROPIC_API_KEY).toBe("sk-gw-2");
+      expect(capturedEnvs[1]?.ANTHROPIC_BASE_URL).toBe("https://gateway.example.com");
+      expect(capturedEnvs[1]?.ANTHROPIC_CUSTOM_HEADERS).toBe("X-Tenant-Id: beta");
+
+      // 3. discoverModels() on default Anthropic URL with no headers SCRUBS ambient ANTHROPIC_BASE_URL and ANTHROPIC_CUSTOM_HEADERS!
+      const defaultDiscovery = await manager.discoverModels(
+        {
+          kind: "claude-sdk",
+          provider_id: "anthropic",
+          base_url: "https://api.anthropic.com/v1",
+          credential: { token: "sk-direct-1", account_id: "acct-direct" },
+        },
+        { transport: "sdk" },
+      );
+      expect(defaultDiscovery.error).toBeNull();
+      expect(capturedEnvs[2]?.ANTHROPIC_API_KEY).toBe("sk-direct-1");
+      expect(capturedEnvs[2]?.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect("ANTHROPIC_BASE_URL" in (capturedEnvs[2] ?? {})).toBe(false);
+      expect(capturedEnvs[2]?.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect("ANTHROPIC_CUSTOM_HEADERS" in (capturedEnvs[2] ?? {})).toBe(false);
+
+      // 4. stream() on default Anthropic URL with no headers SCRUBS ambient ANTHROPIC_BASE_URL and ANTHROPIC_CUSTOM_HEADERS!
+      await manager.stream(
+        sdkParams({
+          kind: "claude-sdk",
+          provider_id: "anthropic",
+          base_url: "https://api.anthropic.com/v1",
+          credential: { token: "sk-direct-2", account_id: "acct-direct" },
+          headers: undefined,
+        }),
+        { transport: "sdk" },
+        () => {},
+        new AbortController().signal,
+      );
+      expect(capturedEnvs[3]?.ANTHROPIC_API_KEY).toBe("sk-direct-2");
+      expect(capturedEnvs[3]?.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect("ANTHROPIC_BASE_URL" in (capturedEnvs[3] ?? {})).toBe(false);
+      expect(capturedEnvs[3]?.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect("ANTHROPIC_CUSTOM_HEADERS" in (capturedEnvs[3] ?? {})).toBe(false);
+
+      // 5. Malformed headers containing CR/LF are rejected cleanly in both stream() and discoverModels().
+      await expect(
+        manager.stream(
+          sdkParams({
+            kind: "claude-sdk",
+            headers: { "X-Bad": "ok\nX-Injected: bad" },
+          }),
+          { transport: "sdk" },
+          () => {},
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow(/newline/i);
+
+      const badHeaderDiscovery = await manager.discoverModels(
+        {
+          kind: "claude-sdk",
+          provider_id: "anthropic",
+          base_url: "https://api.anthropic.com/v1",
+          headers: { "X-Bad": "ok\r\nX-Injected: bad" },
+        },
+        { transport: "sdk" },
+      );
+      expect(badHeaderDiscovery.auth).toBe("unauthenticated");
+      expect(badHeaderDiscovery.error?.kind).toBe("transport");
+      expect(badHeaderDiscovery.error?.message).toMatch(/newline/i);
+    } finally {
+      manager.closeAll();
+      if (prevBaseUrl === undefined) delete process.env.ANTHROPIC_BASE_URL;
+      else process.env.ANTHROPIC_BASE_URL = prevBaseUrl;
+      if (prevHeaders === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
+      else process.env.ANTHROPIC_CUSTOM_HEADERS = prevHeaders;
+    }
   });
 });

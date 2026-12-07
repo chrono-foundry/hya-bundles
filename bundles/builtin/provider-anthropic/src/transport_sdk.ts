@@ -9,7 +9,12 @@ import {
   type SDKMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { type BundleConfig, type ExecutableResolverDeps, resolveClaudeExecutable } from "./config";
+import {
+  type BundleConfig,
+  type ExecutableResolverDeps,
+  isDefaultAnthropicUrl,
+  resolveClaudeExecutable,
+} from "./config";
 import { AnthropicStreamDecoder } from "./decoder";
 import {
   anthropicImageSource,
@@ -353,6 +358,103 @@ function canonicalHeaders(headers?: Record<string, string>): Array<[string, stri
   return Object.entries(headers)
     .map(([k, v]): [string, string] => [k.toLowerCase(), v])
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+/**
+ * Normalize a non-default provider `base_url` into the base URL format expected by
+ * `@anthropic-ai/sdk` / Claude Code (`ANTHROPIC_BASE_URL`), stripping any trailing
+ * `/v1` segment since the SDK appends `/v1/messages` itself.
+ */
+export function normalizeAnthropicBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new ProviderError("incompatible", `invalid provider URL: ${baseUrl}`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ProviderError("incompatible", `invalid provider URL scheme: ${baseUrl}`);
+  }
+  let pathname = url.pathname.replace(/\/+$/, "");
+  if (pathname === "/v1") {
+    pathname = "";
+  } else if (pathname.endsWith("/v1")) {
+    pathname = pathname.slice(0, -3);
+  }
+  url.pathname = pathname || "/";
+  const serialized = url.toString();
+  return pathname === "" && url.search === "" && url.hash === ""
+    ? serialized.replace(/\/+$/, "")
+    : serialized;
+}
+
+/**
+ * Serialize bound provider headers into `ANTHROPIC_CUSTOM_HEADERS` (`Name: Value` lines).
+ * Rejects CR/LF/NUL characters and invalid header names to prevent header/env injection.
+ */
+export function formatAnthropicCustomHeaders(
+  headers?: Record<string, string>,
+): string | undefined {
+  if (!headers) return undefined;
+  const lines: string[] = [];
+  for (const [rawName, rawValue] of Object.entries(headers)) {
+    if (typeof rawName !== "string" || typeof rawValue !== "string") {
+      throw new ProviderError("incompatible", "provider headers must be string key/value pairs");
+    }
+    if (/[\r\n\0]/.test(rawName) || /[\r\n\0]/.test(rawValue)) {
+      throw new ProviderError(
+        "incompatible",
+        `invalid provider header containing newline or NUL character: ${rawName.replace(/[\r\n\0]/g, "?")}`,
+      );
+    }
+    const name = rawName.trim();
+    if (!name || name.includes(":") || /\s/.test(name)) {
+      throw new ProviderError("incompatible", `invalid provider header name: ${rawName}`);
+    }
+    lines.push(`${name}: ${rawValue.trim()}`);
+  }
+  return lines.length > 0 ? lines.join("\n") : undefined;
+}
+
+/**
+ * Construct the child-process environment for a Claude Agent SDK `Query` bound to the
+ * request's credential, endpoint `base_url`, and custom `headers`.
+ *
+ * - Non-default `base_url` sets `ANTHROPIC_BASE_URL` (normalized without trailing `/v1`).
+ * - Default/empty `base_url` deletes any inherited `ANTHROPIC_BASE_URL` so a bound key
+ *   can never leak to an ambient override.
+ * - Bound `headers` set `ANTHROPIC_CUSTOM_HEADERS`; absence deletes any inherited value.
+ */
+export function buildSdkChildEnv(
+  params: Pick<ProviderModelsParams, "base_url" | "credential" | "headers">,
+  extra: Record<string, string | undefined> = {},
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {
+    ...baseEnv,
+    ...extra,
+  };
+  if (params.credential?.token) {
+    env.ANTHROPIC_API_KEY = params.credential.token;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+  }
+
+  const baseUrl = typeof params.base_url === "string" ? params.base_url.trim() : "";
+  if (!baseUrl || isDefaultAnthropicUrl(baseUrl)) {
+    delete env.ANTHROPIC_BASE_URL;
+  } else {
+    env.ANTHROPIC_BASE_URL = normalizeAnthropicBaseUrl(baseUrl);
+  }
+
+  const customHeaders = formatAnthropicCustomHeaders(params.headers);
+  if (customHeaders !== undefined) {
+    env.ANTHROPIC_CUSTOM_HEADERS = customHeaders;
+  } else {
+    delete env.ANTHROPIC_CUSTOM_HEADERS;
+  }
+
+  return env;
 }
 
 function hashSessionConfig(
@@ -868,13 +970,9 @@ export class SdkSessionManager {
       () => mailbox.close("MCP transport closed"),
     );
 
-    const env: Record<string, string | undefined> = {
-      ...process.env,
+    const env = buildSdkChildEnv(params, {
       MCP_TOOL_TIMEOUT: String(MCP_TOOL_TIMEOUT_MS),
-    };
-    if (params.credential?.token) {
-      env.ANTHROPIC_API_KEY = params.credential.token;
-    }
+    });
 
     const thinkingOpts = buildSdkThinkingOptions(params.model, params.reasoning_effort);
     const options: SdkOptions = {
@@ -1124,9 +1222,14 @@ export class SdkSessionManager {
     config: BundleConfig,
     signal?: AbortSignal,
   ): Promise<ProviderModelsResult> {
+    const hasCredential = Boolean(params.credential?.token);
+    const nonAuthErrorAuth: ProviderModelsResult["auth"] = hasCredential
+      ? "credentialed"
+      : "unauthenticated";
+
     if (signal?.aborted) {
       return {
-        auth: params.credential?.token ? "credentialed" : "auth_required",
+        auth: nonAuthErrorAuth,
         models: [],
         error: { kind: "timeout", message: "Model discovery aborted" },
       };
@@ -1135,7 +1238,7 @@ export class SdkSessionManager {
     const executable = resolveClaudeExecutable(config, this.executableDeps);
     if (!executable) {
       return {
-        auth: "auth_required",
+        auth: nonAuthErrorAuth,
         models: [],
         error: {
           kind: "transport",
@@ -1145,29 +1248,38 @@ export class SdkSessionManager {
       };
     }
 
-    const inputQueue = new AsyncInputQueue();
-    const env: Record<string, string | undefined> = { ...process.env };
-    if (params.credential?.token) {
-      env.ANTHROPIC_API_KEY = params.credential.token;
+    let env: Record<string, string | undefined>;
+    try {
+      env = buildSdkChildEnv(params);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isUrlErr = msg.toLowerCase().includes("invalid provider url");
+      return {
+        auth: nonAuthErrorAuth,
+        models: [],
+        error: { kind: isUrlErr ? "invalid_url" : "transport", message: msg },
+      };
     }
 
-    const queryHandle = this.queryFn({
-      prompt: inputQueue,
-      options: {
-        pathToClaudeCodeExecutable: executable,
-        tools: [],
-        settingSources: [],
-        strictMcpConfig: true,
-        persistSession: false,
-        env,
-      },
-    });
-
+    const inputQueue = new AsyncInputQueue();
+    let queryHandle: Query | undefined;
     let onAbort: (() => void) | undefined;
     try {
+      queryHandle = this.queryFn({
+        prompt: inputQueue,
+        options: {
+          pathToClaudeCodeExecutable: executable,
+          tools: [],
+          settingSources: [],
+          strictMcpConfig: true,
+          persistSession: false,
+          env,
+        },
+      });
+      const handle = queryHandle;
       const work = Promise.all([
-        queryHandle.supportedModels(),
-        queryHandle.accountInfo().catch(() => undefined as AccountInfo | undefined),
+        handle.supportedModels(),
+        handle.accountInfo().catch(() => undefined as AccountInfo | undefined),
       ]);
       const [rawModels, account] = signal
         ? await Promise.race([
@@ -1175,7 +1287,7 @@ export class SdkSessionManager {
             new Promise<never>((_, reject) => {
               onAbort = () => {
                 try {
-                  queryHandle.close();
+                  handle.close();
                 } catch {
                   // ignore
                 }
@@ -1194,7 +1306,7 @@ export class SdkSessionManager {
           ])
         : await work;
 
-      const signedIn = isAccountSignedIn(account) || Boolean(params.credential?.token);
+      const signedIn = isAccountSignedIn(account) || hasCredential;
       const models = mapSdkModels(rawModels);
       return {
         auth: signedIn ? "credentialed" : "auth_required",
@@ -1205,7 +1317,7 @@ export class SdkSessionManager {
       const msg = err instanceof Error ? err.message : String(err);
       if (signal?.aborted) {
         return {
-          auth: params.credential?.token ? "credentialed" : "auth_required",
+          auth: nonAuthErrorAuth,
           models: [],
           error: { kind: "timeout", message: msg },
         };
@@ -1215,16 +1327,17 @@ export class SdkSessionManager {
         lower.includes("not logged in") ||
         lower.includes("authentication") ||
         lower.includes("unauthorized") ||
-        lower.includes("login")
+        lower.includes("login") ||
+        lower.includes("invalid api key")
       ) {
         return {
-          auth: "auth_required",
+          auth: hasCredential ? "auth_rejected" : "auth_required",
           models: [],
           error: null,
         };
       }
       return {
-        auth: "auth_required",
+        auth: nonAuthErrorAuth,
         models: [],
         error: { kind: "transport", message: msg },
       };
@@ -1234,7 +1347,7 @@ export class SdkSessionManager {
       }
       inputQueue.close();
       try {
-        queryHandle.close();
+        queryHandle?.close();
       } catch {
         // ignore
       }

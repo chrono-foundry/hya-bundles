@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export type TransportMode = "auto" | "sdk" | "messages";
 export type ResolvedTransport = "sdk" | "messages";
@@ -14,17 +14,28 @@ const DEFAULT_ANTHROPIC_HOSTS = new Set(["api.anthropic.com"]);
 const SDK_ALIASES = new Set(["claude-sdk", "anthropic-sdk"]);
 
 /**
+ * Resolve the host's default user bundle config path for `hya/provider-anthropic`:
+ * `$XDG_CONFIG_HOME/hya/bundles/hya/provider-anthropic.toml`, or
+ * `~/.config/hya/bundles/hya/provider-anthropic.toml`.
+ */
+export function defaultBundleConfigPath(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const configHome = env.XDG_CONFIG_HOME?.trim() || join(env.HOME?.trim() || homedir(), ".config");
+  return join(configHome, "hya", "bundles", "hya", "provider-anthropic.toml");
+}
+
+/**
  * Resolve the config file path for `hya/provider-anthropic`.
- * Checks `HYA_BUNDLE_CONFIG_FILE`, then `HYA_BUNDLE_CONFIG_PATH`, then `$XDG_CONFIG_HOME/hya/bundles/hya/provider-anthropic.toml`,
- * then `~/.config/hya/bundles/hya/provider-anthropic.toml`.
+ * Checks `HYA_BUNDLE_CONFIG_FILE`, then `HYA_BUNDLE_CONFIG_PATH`, then
+ * {@link defaultBundleConfigPath}.
  */
 export function bundleConfigPath(env: Record<string, string | undefined> = process.env): string {
   const hostFile = env.HYA_BUNDLE_CONFIG_FILE?.trim();
   if (hostFile) return hostFile;
   const legacyPath = env.HYA_BUNDLE_CONFIG_PATH?.trim();
   if (legacyPath) return legacyPath;
-  const configHome = env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config");
-  return join(configHome, "hya", "bundles", "hya", "provider-anthropic.toml");
+  return defaultBundleConfigPath(env);
 }
 
 /**
@@ -48,19 +59,23 @@ export function parseBundleConfigToml(raw: string): BundleConfig {
 }
 
 export function loadBundleConfig(env: Record<string, string | undefined> = process.env): BundleConfig {
-  const hostFile = env.HYA_BUNDLE_CONFIG_FILE?.trim();
-  const legacyPath = env.HYA_BUNDLE_CONFIG_PATH?.trim();
-  const path = bundleConfigPath(env);
+  const hostFile = env.HYA_BUNDLE_CONFIG_FILE?.trim() || undefined;
+  const legacyPath = env.HYA_BUNDLE_CONFIG_PATH?.trim() || undefined;
+  const defaultPath = defaultBundleConfigPath(env);
+  const path = hostFile ?? legacyPath ?? defaultPath;
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    // Hya host always exports HYA_BUNDLE_CONFIG_FILE even when no config file has been created yet
-    // (mirroring host bundle_config.rs where NotFound falls back to defaults).
-    // Non-ENOENT read errors, parse errors, and missing explicit HYA_BUNDLE_CONFIG_PATH files
-    // always surface as errors instead of silently falling back.
-    if (code === "ENOENT" && (hostFile !== undefined || legacyPath === undefined)) {
+    // Hya host unconditionally exports HYA_BUNDLE_CONFIG_FILE pointing at the default user
+    // bundle config path even before the user creates that file. Only ENOENT at that default
+    // path (with no explicit HYA_BUNDLE_CONFIG_PATH override) falls back to defaults.
+    // Missing custom HYA_BUNDLE_CONFIG_FILE paths, missing HYA_BUNDLE_CONFIG_PATH files,
+    // non-ENOENT read errors, and parse errors always throw so a missing custom SDK config
+    // never silently falls back to Messages.
+    const isDefaultPath = resolve(path) === resolve(defaultPath);
+    if (code === "ENOENT" && isDefaultPath && legacyPath === undefined) {
       return { transport: "auto" };
     }
     const detail = err instanceof Error ? err.message : String(err);
@@ -82,6 +97,7 @@ export function isDefaultAnthropicUrl(baseUrl: string): boolean {
     if (url.protocol !== "https:") return false;
     if (!DEFAULT_ANTHROPIC_HOSTS.has(url.hostname.toLowerCase())) return false;
     if (url.port && url.port !== "443") return false;
+    if (url.username || url.password || url.search || url.hash) return false;
     const normalizedPath = url.pathname.replace(/\/+$/, "");
     return normalizedPath === "" || normalizedPath === "/v1";
   } catch {
