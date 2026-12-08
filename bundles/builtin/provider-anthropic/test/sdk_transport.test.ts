@@ -263,7 +263,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
         const initResp = await transport.request("initialize", { protocolVersion: "2025-11-25" });
         expect((initResp.result as Record<string, unknown>).serverInfo).toEqual({
           name: "hya",
-          version: "0.3.0",
+          version: "0.4.0",
         });
         mcpToolsListResult = await transport.request("tools/list");
 
