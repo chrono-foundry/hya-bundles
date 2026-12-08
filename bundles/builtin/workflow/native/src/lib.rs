@@ -2,4 +2,4 @@
 
 pub use hya_workflow_core::*;
 
-hya_bundle_sdk::export_native_bundle_v3!(Workflow, id = "hya/workflow", version = "0.2.0");
+hya_bundle_sdk::export_native_bundle_v3!(Workflow, id = "hya/workflow", version = "0.2.1");

@@ -119,7 +119,7 @@ impl BundleAuthor for Loop {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.0");
+hya_bundle_sdk::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.1");
 
 #[cfg(test)]
 mod tests;
