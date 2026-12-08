@@ -124,12 +124,20 @@ function parseAuthorizationInput(
     if (url.searchParams.has("error")) {
       throw new Error("OAuth authorization failed");
     }
-    const urlCode = url.searchParams.get("code")?.trim();
+    const codes = url.searchParams.getAll("code");
+    if (codes.length !== 1) {
+      throw new Error("Callback URL must contain exactly one code parameter");
+    }
+    const states = url.searchParams.getAll("state");
+    if (states.length !== 1) {
+      throw new Error("Callback URL must contain exactly one state parameter");
+    }
+    const urlCode = codes[0]?.trim();
     if (!urlCode) {
-      throw new Error("Callback URL missing code parameter");
+      throw new Error("Callback URL code parameter must not be empty");
     }
     code = urlCode;
-    embeddedState = url.searchParams.get("state");
+    embeddedState = states[0]!;
   } else if (trimmed.includes("#")) {
     const idx = trimmed.indexOf("#");
     code = trimmed.slice(0, idx).trim();

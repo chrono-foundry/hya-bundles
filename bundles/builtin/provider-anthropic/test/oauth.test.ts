@@ -185,6 +185,35 @@ describe("Claude OAuth (claude-plan)", () => {
     expect(requests).toBe(0);
   });
 
+  test.each([
+    ["code=abc&code=bogus&state=VALID", "code"],
+    ["code=bogus&code=abc&state=VALID", "code"],
+    ["code=abc&state=VALID&state=bogus", "state"],
+    ["code=abc&state=bogus&state=VALID", "state"],
+    ["state=VALID", "code"],
+    ["code=abc", "state"],
+  ])("rejects ambiguous or missing callback parameters in %s", async (query, parameter) => {
+    let requests = 0;
+    const manager = new ClaudeOAuthManager({
+      fetchFn: mockJsonFetch(() => {
+        requests += 1;
+        return Response.json(TOKEN_RESPONSE);
+      }),
+    });
+    const flow = manager.start({ oauth_type: CLAUDE_OAUTH_TYPE });
+    const result = await manager.exchange({
+      oauth_type: CLAUDE_OAUTH_TYPE,
+      flow_id: flow.flow_id,
+      code: `http://localhost/callback?${query.replace("VALID", flow.state)}`,
+      state: flow.state,
+    });
+    expect(result.error).toEqual({
+      kind: "protocol",
+      message: `Callback URL must contain exactly one ${parameter} parameter`,
+    });
+    expect(requests).toBe(0);
+  });
+
   test("accepts matching explicit and embedded state and retains the oldest of 32 flows", async () => {
     const manager = new ClaudeOAuthManager({
       fetchFn: mockJsonFetch(() => Response.json(TOKEN_RESPONSE)),

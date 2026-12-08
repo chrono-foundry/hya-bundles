@@ -11,7 +11,9 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import {
   type BundleConfig,
+  CLAUDE_OAUTH_ENDPOINT_ERROR,
   type ExecutableResolverDeps,
+  hasAmbientClaudeOAuth,
   isDefaultAnthropicUrl,
   isOAuthCredential,
   resolveClaudeExecutable,
@@ -422,7 +424,8 @@ export function formatAnthropicCustomHeaders(
  * Construct the child-process environment for a Claude Agent SDK `Query` bound to the
  * request's credential, endpoint `base_url`, and custom `headers`.
  *
- * - Non-default `base_url` sets `ANTHROPIC_BASE_URL` (normalized without trailing `/v1`).
+ * - Non-default `base_url` sets `ANTHROPIC_BASE_URL` (normalized without trailing `/v1`)
+ *   only when the child environment has no Claude OAuth credentials.
  * - Default/empty `base_url` deletes any inherited `ANTHROPIC_BASE_URL` so a bound key
  *   can never leak to an ambient override.
  * - Bound `headers` set `ANTHROPIC_CUSTOM_HEADERS`; absence deletes any inherited value.
@@ -452,6 +455,9 @@ export function buildSdkChildEnv(
   if (!baseUrl || isDefaultAnthropicUrl(baseUrl)) {
     delete env.ANTHROPIC_BASE_URL;
   } else {
+    if (hasAmbientClaudeOAuth(env)) {
+      throw new ProviderError("incompatible", CLAUDE_OAUTH_ENDPOINT_ERROR);
+    }
     env.ANTHROPIC_BASE_URL = normalizeAnthropicBaseUrl(baseUrl);
   }
 

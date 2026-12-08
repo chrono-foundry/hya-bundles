@@ -13,6 +13,7 @@ export interface BundleConfig {
 
 const DEFAULT_ANTHROPIC_HOSTS = new Set(["api.anthropic.com"]);
 const SDK_ALIASES = new Set(["claude-sdk", "anthropic-sdk"]);
+export const CLAUDE_OAUTH_ENDPOINT_ERROR = "Claude OAuth credentials require the default Anthropic base_url";
 
 /**
  * Resolve the host's default user bundle config path for `hya/provider-anthropic`:
@@ -123,6 +124,12 @@ export function isOAuthCredential(credential: CredentialLike | null | undefined)
   return type === CLAUDE_OAUTH_TYPE || Boolean(credential?.token?.startsWith("sk-ant-oat"));
 }
 
+export function hasAmbientClaudeOAuth(env: Record<string, string | undefined>): boolean {
+  return Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) ||
+    isOAuthCredential({ token: env.ANTHROPIC_API_KEY?.trim() }) ||
+    isOAuthCredential({ token: env.ANTHROPIC_AUTH_TOKEN?.trim() });
+}
+
 export interface TransportSelectionInput {
   kind: string;
   baseUrl: string;
@@ -152,16 +159,18 @@ export function selectTransport(input: TransportSelectionInput): ResolvedTranspo
       throw new Error('Claude OAuth credentials require the SDK and cannot use transport = "messages"');
     }
     if (!isDefaultAnthropicUrl(input.baseUrl)) {
-      throw new Error("Claude OAuth credentials require the default Anthropic base_url");
+      throw new Error(CLAUDE_OAUTH_ENDPOINT_ERROR);
     }
     return "sdk";
   }
 
   const kind = input.kind.trim().toLowerCase();
-  if (SDK_ALIASES.has(kind)) {
+  if (SDK_ALIASES.has(kind) || mode === "sdk") {
+    if (!input.hasCredential && !isDefaultAnthropicUrl(input.baseUrl) && hasAmbientClaudeOAuth(process.env)) {
+      throw new Error(CLAUDE_OAUTH_ENDPOINT_ERROR);
+    }
     return "sdk";
   }
-  if (mode === "sdk") return "sdk";
   if (mode === "messages") return "messages";
   if (!input.hasCredential && isDefaultAnthropicUrl(input.baseUrl)) {
     return "sdk";
