@@ -1,5 +1,6 @@
 import {
   type BundleConfig,
+  type ResolvedTransport,
   isOAuthCredential,
   loadBundleConfig,
   selectTransport,
@@ -78,7 +79,7 @@ export class ProviderRpcServer {
   readonly oauthManager: ClaudeOAuthManager;
   private readonly activeStreams = new Map<string, ActiveStream>();
   private writeChain: Promise<void> = Promise.resolve();
-  private readonly discovery = new AbortController();
+  private readonly shutdown = new AbortController();
   private closed = false;
 
   constructor(opts: RpcServerOptions) {
@@ -169,25 +170,26 @@ export class ProviderRpcServer {
           return false;
         }
         const params = message.params as unknown as ProviderModelsParams;
-        let config: BundleConfig;
-        try {
-          config = this.loadConfigFn();
-        } catch (err) {
-          await replyError(-32603, err instanceof Error ? err.message : String(err));
-          return false;
-        }
         if ((params.kind != null && typeof params.kind !== "string") ||
             (params.base_url != null && typeof params.base_url !== "string")) {
           await replyError(-32602, "Expected string kind and base_url");
           return false;
         }
-        const transport = selectTransport({
-          kind: params.kind ?? "anthropic",
-          baseUrl: params.base_url ?? "",
-          hasCredential: Boolean(params.credential?.token),
-          isOAuth: isOAuthCredential(params.credential),
-          config,
-        });
+        let config: BundleConfig;
+        let transport: ResolvedTransport;
+        try {
+          config = this.loadConfigFn();
+          transport = selectTransport({
+            kind: params.kind ?? "anthropic",
+            baseUrl: params.base_url ?? "",
+            hasCredential: Boolean(params.credential?.token),
+            isOAuth: isOAuthCredential(params.credential),
+            config,
+          });
+        } catch (err) {
+          await replyError(-32603, err instanceof Error ? err.message : String(err));
+          return false;
+        }
         if (this.closed) return false;
         const timeoutController = new AbortController();
         const timer = setTimeout(() => {
@@ -197,7 +199,7 @@ export class ProviderRpcServer {
         }, this.discoveryTimeoutMs);
         timer.unref?.();
         try {
-          const signal = AbortSignal.any([this.discovery.signal, timeoutController.signal]);
+          const signal = AbortSignal.any([this.shutdown.signal, timeoutController.signal]);
           const result =
             transport === "sdk"
               ? await this.sdkManager.discoverModels(params, config, signal)
@@ -245,7 +247,8 @@ export class ProviderRpcServer {
           !isRecord(message.params) ||
           typeof message.params.oauth_type !== "string" ||
           typeof message.params.flow_id !== "string" ||
-          typeof message.params.code !== "string"
+          typeof message.params.code !== "string" ||
+          (message.params.state != null && typeof message.params.state !== "string")
         ) {
           await replyError(
             -32602,
@@ -255,8 +258,12 @@ export class ProviderRpcServer {
         }
         const result = await this.oauthManager.exchange(
           message.params as unknown as ProviderOAuthExchangeParams,
-        );
-        if (!this.closed) await replyResult(result);
+          this.shutdown.signal,
+        ).catch(() => null);
+        if (!this.closed) {
+          if (result === null) await replyError(-32603, "OAuth token exchange failed");
+          else await replyResult(result);
+        }
         return false;
       }
 
@@ -264,7 +271,8 @@ export class ProviderRpcServer {
         if (
           !isRecord(message.params) ||
           typeof message.params.oauth_type !== "string" ||
-          typeof message.params.refresh_token !== "string"
+          typeof message.params.refresh_token !== "string" ||
+          (message.params.client_id != null && typeof message.params.client_id !== "string")
         ) {
           await replyError(
             -32602,
@@ -274,8 +282,12 @@ export class ProviderRpcServer {
         }
         const result = await this.oauthManager.refresh(
           message.params as unknown as ProviderOAuthRefreshParams,
-        );
-        if (!this.closed) await replyResult(result);
+          this.shutdown.signal,
+        ).catch(() => null);
+        if (!this.closed) {
+          if (result === null) await replyError(-32603, "OAuth token refresh failed");
+          else await replyResult(result);
+        }
         return false;
       }
 
@@ -292,20 +304,20 @@ export class ProviderRpcServer {
         }
 
         let config: BundleConfig;
+        let transport: ResolvedTransport;
         try {
           config = this.loadConfigFn();
+          transport = selectTransport({
+            kind: params.kind,
+            baseUrl: params.base_url,
+            hasCredential: Boolean(params.credential?.token),
+            isOAuth: isOAuthCredential(params.credential),
+            config,
+          });
         } catch (err) {
           await replyError(-32603, err instanceof Error ? err.message : String(err));
           return false;
         }
-        const transport = selectTransport({
-          kind: params.kind,
-          baseUrl: params.base_url,
-          hasCredential: Boolean(params.credential?.token),
-          isOAuth: isOAuthCredential(params.credential),
-          config,
-        });
-
         const controller = new AbortController();
         this.activeStreams.set(params.stream_id, {
           controller,
@@ -349,7 +361,7 @@ export class ProviderRpcServer {
 
   shutdownAll(): void {
     this.closed = true;
-    this.discovery.abort();
+    this.shutdown.abort();
     for (const active of this.activeStreams.values()) {
       active.controller.abort();
     }

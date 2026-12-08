@@ -36,7 +36,19 @@ export const CLAUDE_OAUTH_INFO: ProviderOAuthInfo = {
 const PENDING_FLOW_TTL_MS = 15 * 60 * 1000;
 const MAX_PENDING_FLOWS = 32;
 const DEFAULT_TOKEN_TIMEOUT_MS = 60_000;
-const DEFAULT_EXPIRES_IN_SECS = 28_800; // 8 hours
+const MAX_EXPIRES_IN_SECS = 10 * 365 * 24 * 3600;
+const OAUTH_ERROR_CODES = new Set([
+  "invalid_grant",
+  "invalid_token",
+  "invalid_client",
+  "invalid_request",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "invalid_scope",
+  "access_denied",
+  "server_error",
+  "temporarily_unavailable",
+]);
 
 interface PendingFlow {
   codeVerifier: string;
@@ -100,7 +112,7 @@ function parseAuthorizationInput(
     throw new Error("Authorization code must not be empty");
   }
   let code = trimmed;
-  let state = explicitState?.trim() || "";
+  let embeddedState: string | null = null;
 
   if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
     let url: URL;
@@ -109,32 +121,39 @@ function parseAuthorizationInput(
     } catch {
       throw new Error("Invalid callback URL");
     }
-    const err = url.searchParams.get("error");
-    if (err) {
-      const desc = url.searchParams.get("error_description");
-      throw new Error(desc ? `OAuth authorization failed: ${err}: ${desc}` : `OAuth authorization failed: ${err}`);
+    if (url.searchParams.has("error")) {
+      throw new Error("OAuth authorization failed");
     }
     const urlCode = url.searchParams.get("code")?.trim();
     if (!urlCode) {
       throw new Error("Callback URL missing code parameter");
     }
     code = urlCode;
-    const urlState = url.searchParams.get("state")?.trim();
-    if (urlState) state = urlState;
+    embeddedState = url.searchParams.get("state");
   } else if (trimmed.includes("#")) {
     const idx = trimmed.indexOf("#");
     code = trimmed.slice(0, idx).trim();
-    const fragState = trimmed.slice(idx + 1).trim();
-    if (fragState) state = fragState;
+    embeddedState = trimmed.slice(idx + 1);
   }
 
   if (!code) {
     throw new Error("Authorization code must not be empty");
   }
-  if (state && state !== expectedState) {
+  if ((embeddedState !== null && !embeddedState.trim()) ||
+      (explicitState != null && !explicitState.trim())) {
+    throw new Error("OAuth state must not be empty");
+  }
+  if (embeddedState !== null && explicitState != null && embeddedState !== explicitState) {
+    throw new Error("Conflicting OAuth state");
+  }
+  const state = embeddedState ?? explicitState;
+  if (state == null) {
+    throw new Error("Missing OAuth state");
+  }
+  if (state !== expectedState) {
     throw new Error("OAuth state mismatch");
   }
-  return { code, state: expectedState };
+  return { code, state };
 }
 
 interface TokenResponseBody {
@@ -145,7 +164,6 @@ interface TokenResponseBody {
   account?: { uuid?: unknown; email_address?: unknown } | null;
   organization?: { uuid?: unknown } | null;
   error?: unknown;
-  error_description?: unknown;
 }
 
 export class ClaudeOAuthManager {
@@ -166,17 +184,19 @@ export class ClaudeOAuthManager {
     this.tokenTimeoutMs = opts.tokenTimeoutMs ?? DEFAULT_TOKEN_TIMEOUT_MS;
   }
 
-  private prunePending(): void {
+  private pruneExpired(): void {
     const now = this.nowFn();
     for (const [id, entry] of this.pending) {
       if (now - entry.createdAt > PENDING_FLOW_TTL_MS) {
         this.pending.delete(id);
       }
     }
-    while (this.pending.size >= MAX_PENDING_FLOWS) {
+  }
+
+  private evictForCapacity(): void {
+    if (this.pending.size >= MAX_PENDING_FLOWS) {
       const oldest = this.pending.keys().next().value;
-      if (oldest === undefined) break;
-      this.pending.delete(oldest);
+      this.pending.delete(oldest!);
     }
   }
 
@@ -184,8 +204,6 @@ export class ClaudeOAuthManager {
     if (params.oauth_type !== CLAUDE_OAUTH_TYPE) {
       throw new Error(`Unsupported OAuth type: ${params.oauth_type}`);
     }
-    this.prunePending();
-
     const useLoopback = Boolean(params.loopback);
     const redirectUri = useLoopback
       ? validateLoopbackRedirectUri(params.redirect_uri ?? "")
@@ -205,6 +223,8 @@ export class ClaudeOAuthManager {
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", state);
 
+    this.pruneExpired();
+    this.evictForCapacity();
     this.pending.set(flowId, {
       codeVerifier: verifier,
       state,
@@ -225,13 +245,16 @@ export class ClaudeOAuthManager {
     return result;
   }
 
-  async exchange(params: ProviderOAuthExchangeParams): Promise<ProviderOAuthResult> {
+  async exchange(
+    params: ProviderOAuthExchangeParams,
+    shutdownSignal?: AbortSignal,
+  ): Promise<ProviderOAuthResult> {
     if (params.oauth_type !== CLAUDE_OAUTH_TYPE) {
       return {
         error: { kind: "protocol", message: `Unsupported OAuth type: ${params.oauth_type}` },
       };
     }
-    this.prunePending();
+    this.pruneExpired();
     const flow = this.pending.get(params.flow_id);
     if (!flow) {
       return {
@@ -266,10 +289,14 @@ export class ClaudeOAuthManager {
       },
       flow.clientId,
       false,
+      shutdownSignal,
     );
   }
 
-  async refresh(params: ProviderOAuthRefreshParams): Promise<ProviderOAuthResult> {
+  async refresh(
+    params: ProviderOAuthRefreshParams,
+    shutdownSignal?: AbortSignal,
+  ): Promise<ProviderOAuthResult> {
     if (params.oauth_type !== CLAUDE_OAUTH_TYPE) {
       return {
         error: { kind: "protocol", message: `Unsupported OAuth type: ${params.oauth_type}` },
@@ -290,6 +317,7 @@ export class ClaudeOAuthManager {
       },
       clientId,
       true,
+      shutdownSignal,
     );
   }
 
@@ -297,38 +325,42 @@ export class ClaudeOAuthManager {
     payload: Record<string, string>,
     clientId: string,
     isRefresh: boolean,
+    shutdownSignal?: AbortSignal,
   ): Promise<ProviderOAuthResult> {
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`OAuth token request timed out after ${this.tokenTimeoutMs}ms`));
-    }, this.tokenTimeoutMs);
+    const signal = shutdownSignal
+      ? AbortSignal.any([shutdownSignal, controller.signal])
+      : controller.signal;
+    const timer = setTimeout(() => controller.abort(), this.tokenTimeoutMs);
     timer.unref?.();
 
     let response: Response;
+    let rawText: string;
     try {
       response = await this.fetchFn(this.tokenUrl, {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           accept: "application/json",
         },
         body: JSON.stringify(payload),
-        signal: controller.signal,
+        signal,
       });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTimeout = controller.signal.aborted || msg.toLowerCase().includes("timeout");
+      rawText = await response.text();
+    } catch {
+      if (signal.aborted && !controller.signal.aborted) {
+        return { error: { kind: "network", message: "OAuth token request cancelled" } };
+      }
       return {
-        error: {
-          kind: isTimeout ? "timeout" : "network",
-          message: `OAuth token request failed: ${msg}`,
-        },
+        error: controller.signal.aborted
+          ? { kind: "timeout", message: `OAuth token request timed out after ${this.tokenTimeoutMs}ms` }
+          : { kind: "network", message: "OAuth token request failed" },
       };
     } finally {
       clearTimeout(timer);
     }
 
-    const rawText = await response.text().catch(() => "");
     let body: TokenResponseBody = {};
     if (rawText.trim()) {
       try {
@@ -346,31 +378,22 @@ export class ClaudeOAuthManager {
     }
 
     if (!response.ok) {
-      const errCode = typeof body.error === "string" ? body.error : "";
-      const errDesc =
-        typeof body.error_description === "string" && body.error_description.trim()
-          ? body.error_description.trim()
-          : rawText.trim().slice(0, 200);
-      const detail = errCode
-        ? errDesc && errDesc !== errCode
-          ? `${errCode}: ${errDesc}`
-          : errCode
-        : errDesc || `HTTP ${response.status}`;
-
-      if (
-        errCode === "invalid_grant" ||
-        errCode === "invalid_token" ||
-        (isRefresh && (response.status === 400 || response.status === 401))
-      ) {
-        return { error: { kind: "needs_login", message: detail } };
+      const errCode =
+        typeof body.error === "string" && OAUTH_ERROR_CODES.has(body.error) ? body.error : null;
+      const message = `OAuth token endpoint returned HTTP ${response.status}${errCode ? `: ${errCode}` : ""}`;
+      if (errCode === "invalid_grant" || errCode === "invalid_token" ||
+          (isRefresh && response.status === 401 && errCode === null)) {
+        return { error: { kind: "needs_login", message } };
       }
-      if (response.status === 403 && errDesc.toLowerCase().includes("subscription")) {
-        return { error: { kind: "entitlement", message: detail } };
+      if (response.status === 403 && errCode === "access_denied") {
+        return { error: { kind: "entitlement", message } };
       }
       return {
         error: {
-          kind: response.status >= 500 || response.status === 429 ? "network" : "protocol",
-          message: `OAuth token endpoint returned HTTP ${response.status}: ${detail}`,
+          kind: errCode === "server_error" || errCode === "temporarily_unavailable" ||
+            (errCode === null && (response.status >= 500 || response.status === 429))
+            ? "network" : "protocol",
+          message,
         },
       };
     }
@@ -382,10 +405,18 @@ export class ClaudeOAuthManager {
       };
     }
     const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
-    const expiresInSecs =
-      typeof body.expires_in === "number" && Number.isFinite(body.expires_in) && body.expires_in > 0
-        ? body.expires_in
-        : DEFAULT_EXPIRES_IN_SECS;
+    if (!refreshToken && (!isRefresh || body.refresh_token != null)) {
+      return {
+        error: { kind: "protocol", message: "OAuth token response requires a non-empty refresh_token" },
+      };
+    }
+    const expiresInSecs = body.expires_in;
+    if (typeof expiresInSecs !== "number" || !Number.isFinite(expiresInSecs) ||
+        expiresInSecs <= 0 || expiresInSecs > MAX_EXPIRES_IN_SECS) {
+      return {
+        error: { kind: "protocol", message: "OAuth token response has invalid expires_in" },
+      };
+    }
     const expiresAt = new Date(this.nowFn() + Math.floor(expiresInSecs * 1000)).toISOString();
     const accountId =
       (typeof body.account?.uuid === "string" && body.account.uuid.trim()) ||
@@ -397,7 +428,7 @@ export class ClaudeOAuthManager {
       oauth_type: CLAUDE_OAUTH_TYPE,
       client_id: clientId,
       access_token: accessToken,
-      refresh_token: refreshToken,
+      refresh_token: refreshToken, // The host keeps its current token for an empty replacement.
       expires_at: expiresAt,
       ...(accountId ? { account_id: accountId } : {}),
       ...(idToken ? { id_token: idToken } : {}),

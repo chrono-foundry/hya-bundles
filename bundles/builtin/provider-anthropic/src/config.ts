@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { CLAUDE_OAUTH_TYPE } from "./oauth";
 
 export type TransportMode = "auto" | "sdk" | "messages";
 export type ResolvedTransport = "sdk" | "messages";
@@ -112,14 +113,14 @@ export interface CredentialLike {
 
 /**
  * Determine whether a wire credential represents a Claude subscription OAuth token
- * (explicitly tagged with `oauth_type`, or an Anthropic OAuth access token `sk-ant-oat*`).
+ * (tagged with `oauth_type = "claude-plan"`, or an Anthropic OAuth access token `sk-ant-oat*`).
  */
 export function isOAuthCredential(credential: CredentialLike | null | undefined): boolean {
-  if (!credential?.token) return false;
-  if (typeof credential.oauth_type === "string" && credential.oauth_type.trim().length > 0) {
-    return true;
+  const type = credential?.oauth_type;
+  if (type != null && type !== CLAUDE_OAUTH_TYPE) {
+    throw new Error("Unsupported Anthropic credential oauth_type; expected claude-plan");
   }
-  return credential.token.startsWith("sk-ant-oat");
+  return type === CLAUDE_OAUTH_TYPE || Boolean(credential?.token?.startsWith("sk-ant-oat"));
 }
 
 export interface TransportSelectionInput {
@@ -134,24 +135,35 @@ export interface TransportSelectionInput {
  * Select between `sdk` (`@anthropic-ai/claude-agent-sdk`) and `messages` (direct HTTP/SSE).
  *
  * Rules:
+ * - Claude OAuth requires `sdk` and the default Anthropic URL.
  * - `sdk` when `kind` is `"claude-sdk"` or `"anthropic-sdk"`.
  * - `sdk` when bundle config explicitly sets `transport = "sdk"`.
  * - `messages` when bundle config explicitly sets `transport = "messages"`.
  * - Otherwise (`transport = "auto"`):
- *   - `sdk` when there is NO API key credential (or the credential is an OAuth token) AND
+ *   - `sdk` when there is NO API key credential AND
  *     `baseUrl` is the default Anthropic URL (`https://api.anthropic.com` or
  *     `https://api.anthropic.com/v1` or empty).
  *   - `messages` when an API key is provided OR a custom non-default `base_url` is configured.
  */
 export function selectTransport(input: TransportSelectionInput): ResolvedTransport {
+  const mode = input.config?.transport ?? "auto";
+  if (input.isOAuth) {
+    if (mode === "messages") {
+      throw new Error('Claude OAuth credentials require the SDK and cannot use transport = "messages"');
+    }
+    if (!isDefaultAnthropicUrl(input.baseUrl)) {
+      throw new Error("Claude OAuth credentials require the default Anthropic base_url");
+    }
+    return "sdk";
+  }
+
   const kind = input.kind.trim().toLowerCase();
   if (SDK_ALIASES.has(kind)) {
     return "sdk";
   }
-  const mode = input.config?.transport ?? "auto";
   if (mode === "sdk") return "sdk";
   if (mode === "messages") return "messages";
-  if ((!input.hasCredential || input.isOAuth) && isDefaultAnthropicUrl(input.baseUrl)) {
+  if (!input.hasCredential && isDefaultAnthropicUrl(input.baseUrl)) {
     return "sdk";
   }
   return "messages";

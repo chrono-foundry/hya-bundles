@@ -1,3 +1,4 @@
+import { isOAuthCredential } from "./config";
 import { AnthropicStreamDecoder } from "./decoder";
 import {
   anthropicImageSource,
@@ -378,6 +379,9 @@ export interface EncodedAnthropicRequest {
  * Encode a Hya `provider/stream_start` request into an Anthropic Messages HTTP request.
  */
 export function encodeAnthropicRequest(params: ProviderStreamStartParams): EncodedAnthropicRequest {
+  if (isOAuthCredential(params.credential)) {
+    throw new ProviderError("incompatible", "Claude OAuth credentials require the SDK transport");
+  }
   const bareModel = bareModelId(params.model);
   const turnStart = currentTurnStart(params.messages);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
@@ -890,6 +894,9 @@ export async function discoverMessagesModels(
   fetchFn: FetchLike = fetch,
   signal?: AbortSignal,
 ): Promise<ProviderModelsResult> {
+  if (isOAuthCredential(params.credential)) {
+    throw new ProviderError("incompatible", "Claude OAuth credentials require the SDK transport");
+  }
   const base = (params.base_url || "https://api.anthropic.com/v1").trim();
   const hasCredential = Boolean(params.credential?.token);
 
