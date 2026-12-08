@@ -274,6 +274,86 @@ fn non_empty(value: Option<&String>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The `task` tool schema; `tools/task.json` mirrors its item schema.
+fn task_schema() -> ToolSchema {
+    obj_schema(
+        "task",
+        include_str!("task.txt"),
+        json!({
+            "context": {
+                "type": "string",
+                "description": "Shared goal, interfaces and constraints prepended to every task prompt. Put member-specific scope and acceptance in each item prompt."
+            },
+            "description": {
+                "type": "string",
+                "description": "A short (3-5 words) description of the task"
+            },
+            "prompt": {
+                "type": "string",
+                "description": "The task for the agent to perform"
+            },
+            "subagent_type": {
+                "type": "string",
+                "description": "The agent id to spawn (chooses the agent; it also names the member `<subagent_type>-<operator>`). Omitted or empty spawns `hya-task`."
+            },
+            "category": {
+                "type": "string",
+                "description": "Override the agent's logical model category (e.g. quick, deep) for this spawn; resolves to a concrete provider/model with failover"
+            },
+            "model": {
+                "type": "string",
+                "description": "Optional model request for this spawn; resolved automatically against the current catalog"
+            },
+            "effort": {
+                "type": "string",
+                "description": "Optional thinking effort override for this subagent. Omit to inherit the child agent's default effort (shown by list_agents) or an explicit model#effort override; only pass a value supported by the child's model."
+            },
+            "command": {
+                "type": "string",
+                "description": "The command that triggered this task"
+            },
+            "inline_agent": {
+                "type": "object",
+                "description": "Request-scoped agent overlay for this spawn only. Supplies its own system prompt and name for the child and folds into the same model/category precedence chain; not retained for later reuse as an agent definition.",
+                "properties": {
+                    "name": { "type": "string", "description": "Agent name (defaults to subagent_type when omitted)" },
+                    "prompt": { "type": "string", "description": "The system prompt / persona for the request-scoped overlay" },
+                    "category": { "type": "string", "description": "Logical model category (request overlay; folds into spawn model precedence)" },
+                    "model": { "type": "string", "description": "Concrete provider/model (request overlay; folds into spawn model precedence)" }
+                }
+            },
+            "tasks": {
+                "type": "array",
+                "description": "Independent tasks to launch concurrently in one call. Each item needs a non-empty prompt; set agent and model overrides per item. No top-level description or prompt required.",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "description": { "type": "string" },
+                        "prompt": { "type": "string", "minLength": 1, "description": "Member-specific scope, non-goals and acceptance criteria" },
+                        "subagent_type": { "type": "string" },
+                        "category": { "type": "string" },
+                        "model": { "type": "string" },
+                        "effort": { "type": "string", "description": "Thinking effort for this member (see top-level `effort`)" },
+                        "inline_agent": {
+                            "type": "object",
+                            "description": "Request-scoped agent overlay for this member spawn only. Supplies its own system prompt and name for the child and folds into the same model/category precedence chain; not retained for later reuse as an agent definition.",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "prompt": { "type": "string" },
+                                "category": { "type": "string" },
+                                "model": { "type": "string" }
+                            }
+                        }
+                    },
+                    "required": ["prompt"]
+                }
+            }
+        }),
+        &[],
+    )
+}
+
 #[async_trait]
 impl Tool for TaskTool {
     fn name(&self) -> &str {
@@ -281,82 +361,7 @@ impl Tool for TaskTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        obj_schema(
-            "task",
-            include_str!("task.txt"),
-            json!({
-                "context": {
-                    "type": "string",
-                    "description": "Shared goal, interfaces and constraints prepended to every task prompt. Put member-specific scope and acceptance in each item prompt."
-                },
-                "description": {
-                    "type": "string",
-                    "description": "A short (3-5 words) description of the task"
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "The task for the agent to perform"
-                },
-                "subagent_type": {
-                    "type": "string",
-                    "description": "The agent id to spawn (chooses the agent; it also names the member `<subagent_type>-<operator>`). Omitted or empty spawns `hya-task`."
-                },
-                "category": {
-                    "type": "string",
-                    "description": "Override the agent's logical model category (e.g. quick, deep) for this spawn; resolves to a concrete provider/model with failover"
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional model request for this spawn; resolved automatically against the current catalog"
-                },
-                "effort": {
-                    "type": "string",
-                    "description": "Optional thinking effort override for this subagent. Omit to inherit the child agent's default effort (shown by list_agents) or an explicit model#effort override; only pass a value supported by the child's model."
-                },
-                "command": {
-                    "type": "string",
-                    "description": "The command that triggered this task"
-                },
-                "inline_agent": {
-                    "type": "object",
-                    "description": "Request-scoped agent overlay for this spawn only. Supplies its own system prompt and name for the child and folds into the same model/category precedence chain; not retained for later reuse as an agent definition.",
-                    "properties": {
-                        "name": { "type": "string", "description": "Agent name (defaults to subagent_type when omitted)" },
-                        "prompt": { "type": "string", "description": "The system prompt / persona for the request-scoped overlay" },
-                        "category": { "type": "string", "description": "Logical model category (request overlay; folds into spawn model precedence)" },
-                        "model": { "type": "string", "description": "Concrete provider/model (request overlay; folds into spawn model precedence)" }
-                    }
-                },
-                "tasks": {
-                    "type": "array",
-                    "description": "Independent tasks to launch concurrently in one call. Each item needs a non-empty prompt; set agent and model overrides per item. No top-level description or prompt required.",
-                    "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "description": { "type": "string" },
-                            "prompt": { "type": "string", "minLength": 1, "description": "Member-specific scope, non-goals and acceptance criteria" },
-                            "subagent_type": { "type": "string" },
-                            "category": { "type": "string" },
-                            "model": { "type": "string" },
-                            "effort": { "type": "string", "description": "Thinking effort for this member (see top-level `effort`)" },
-                            "inline_agent": {
-                                "type": "object",
-                                "description": "Request-scoped agent overlay for this member spawn only. Supplies its own system prompt and name for the child and folds into the same model/category precedence chain; not retained for later reuse as an agent definition.",
-                                "properties": {
-                                    "name": { "type": "string" },
-                                    "prompt": { "type": "string" },
-                                    "category": { "type": "string" },
-                                    "model": { "type": "string" }
-                                }
-                            }
-                        },
-                        "required": ["prompt"]
-                    }
-                }
-            }),
-            &[],
-        )
+        task_schema()
     }
 
     async fn execute(&self, ctx: &ToolCtx<'_>, input: Value) -> Result<Value, ToolError> {
@@ -648,8 +653,21 @@ fn render_single(result: TaskResult) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{HANDLE_PREFIX_MAX_LEN, sanitize_handle_prefix};
+    use super::{HANDLE_PREFIX_MAX_LEN, sanitize_handle_prefix, task_schema};
+    use serde_json::Value;
+
+    /// The host sends the descriptor, not `schema()`, to providers.
+    #[test]
+    fn descriptor_items_match_schema() {
+        let descriptor: Value =
+            serde_json::from_str(include_str!("../../../tools/task.json")).unwrap();
+        let schema = task_schema().input_schema;
+        let items = &descriptor["parameters"]["properties"]["tasks"]["items"];
+        assert!(items.is_object());
+        assert_eq!(items, &schema["properties"]["tasks"]["items"]);
+    }
 
     /// Ported from `crates/hya-tool/src/spawn.rs`.
     #[test]
