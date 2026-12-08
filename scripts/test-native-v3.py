@@ -441,7 +441,10 @@ def test_stateful(hya, dist):
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
     assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
-    assert all(row["version"] == "0.2.0" for row in inventory if row["id"] in STATEFUL)
+    for row in inventory:
+        if row["id"] in STATEFUL:
+            source = (Path(row["subdir"]) / "bundle.yaml").read_text()
+            assert f'  version: "{row["version"]}"' in source.splitlines(), row
 
     with tempfile.TemporaryDirectory(prefix="hya-stateful-v3-") as scratch:
         root = Path(scratch)
