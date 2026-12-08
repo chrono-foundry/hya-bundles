@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { CLAUDE_OAUTH_TYPE } from "./oauth";
 
 export type TransportMode = "auto" | "sdk" | "messages";
 export type ResolvedTransport = "sdk" | "messages";
@@ -12,6 +13,7 @@ export interface BundleConfig {
 
 const DEFAULT_ANTHROPIC_HOSTS = new Set(["api.anthropic.com"]);
 const SDK_ALIASES = new Set(["claude-sdk", "anthropic-sdk"]);
+export const CLAUDE_OAUTH_ENDPOINT_ERROR = "Claude OAuth credentials require the default Anthropic base_url";
 
 /**
  * Resolve the host's default user bundle config path for `hya/provider-anthropic`:
@@ -105,10 +107,34 @@ export function isDefaultAnthropicUrl(baseUrl: string): boolean {
   }
 }
 
+export interface CredentialLike {
+  token?: string | null;
+  oauth_type?: string | null;
+}
+
+/**
+ * Determine whether a wire credential represents a Claude subscription OAuth token
+ * (tagged with `oauth_type = "claude-plan"`, or an Anthropic OAuth access token `sk-ant-oat*`).
+ */
+export function isOAuthCredential(credential: CredentialLike | null | undefined): boolean {
+  const type = credential?.oauth_type;
+  if (type != null && type !== CLAUDE_OAUTH_TYPE) {
+    throw new Error("Unsupported Anthropic credential oauth_type; expected claude-plan");
+  }
+  return type === CLAUDE_OAUTH_TYPE || Boolean(credential?.token?.startsWith("sk-ant-oat"));
+}
+
+export function hasAmbientClaudeOAuth(env: Record<string, string | undefined>): boolean {
+  return Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) ||
+    isOAuthCredential({ token: env.ANTHROPIC_API_KEY?.trim() }) ||
+    isOAuthCredential({ token: env.ANTHROPIC_AUTH_TOKEN?.trim() });
+}
+
 export interface TransportSelectionInput {
   kind: string;
   baseUrl: string;
   hasCredential: boolean;
+  isOAuth?: boolean;
   config?: BundleConfig;
 }
 
@@ -116,21 +142,35 @@ export interface TransportSelectionInput {
  * Select between `sdk` (`@anthropic-ai/claude-agent-sdk`) and `messages` (direct HTTP/SSE).
  *
  * Rules:
+ * - Claude OAuth requires `sdk` and the default Anthropic URL.
  * - `sdk` when `kind` is `"claude-sdk"` or `"anthropic-sdk"`.
  * - `sdk` when bundle config explicitly sets `transport = "sdk"`.
  * - `messages` when bundle config explicitly sets `transport = "messages"`.
  * - Otherwise (`transport = "auto"`):
- *   - `sdk` when there is NO API key credential AND `baseUrl` is the default Anthropic URL
- *     (`https://api.anthropic.com` or `https://api.anthropic.com/v1` or empty).
+ *   - `sdk` when there is NO API key credential AND
+ *     `baseUrl` is the default Anthropic URL (`https://api.anthropic.com` or
+ *     `https://api.anthropic.com/v1` or empty).
  *   - `messages` when an API key is provided OR a custom non-default `base_url` is configured.
  */
 export function selectTransport(input: TransportSelectionInput): ResolvedTransport {
-  const kind = input.kind.trim().toLowerCase();
-  if (SDK_ALIASES.has(kind)) {
+  const mode = input.config?.transport ?? "auto";
+  if (input.isOAuth) {
+    if (mode === "messages") {
+      throw new Error('Claude OAuth credentials require the SDK and cannot use transport = "messages"');
+    }
+    if (!isDefaultAnthropicUrl(input.baseUrl)) {
+      throw new Error(CLAUDE_OAUTH_ENDPOINT_ERROR);
+    }
     return "sdk";
   }
-  const mode = input.config?.transport ?? "auto";
-  if (mode === "sdk") return "sdk";
+
+  const kind = input.kind.trim().toLowerCase();
+  if (SDK_ALIASES.has(kind) || mode === "sdk") {
+    if (!input.hasCredential && !isDefaultAnthropicUrl(input.baseUrl) && hasAmbientClaudeOAuth(process.env)) {
+      throw new Error(CLAUDE_OAUTH_ENDPOINT_ERROR);
+    }
+    return "sdk";
+  }
   if (mode === "messages") return "messages";
   if (!input.hasCredential && isDefaultAnthropicUrl(input.baseUrl)) {
     return "sdk";

@@ -263,7 +263,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
         const initResp = await transport.request("initialize", { protocolVersion: "2025-11-25" });
         expect((initResp.result as Record<string, unknown>).serverInfo).toEqual({
           name: "hya",
-          version: "0.3.0",
+          version: "0.4.0",
         });
         mcpToolsListResult = await transport.request("tools/list");
 
@@ -1362,6 +1362,65 @@ test("SDK provider/models enforces explicit discovery deadline even if supported
 });
 
 describe("SDK child env binding for base_url and headers", () => {
+  test.each([
+    ["anthropic", "sdk"],
+    ["claude-sdk", "auto"],
+  ] as const)("rejects ambient OAuth on a custom endpoint for %s in %s mode", async (kind, transport) => {
+    const previousToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "fixture-ambient-oauth";
+    const frames: unknown[] = [];
+    let queries = 0;
+    const server = new ProviderRpcServer({
+      loadConfig: () => ({ transport }),
+      write: (frame) => { frames.push(frame); },
+      sdkDeps: {
+        executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+        queryFn: () => {
+          queries += 1;
+          throw new Error("Unexpected SDK query");
+        },
+      },
+    });
+    const params = sdkParams({ kind, base_url: "https://gateway.example.com/v1", credential: null });
+    try {
+      await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "provider/models", params });
+      await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "provider/stream_start", params });
+      expect(frames).toHaveLength(2);
+      for (const frame of frames) {
+        expect(frame).toMatchObject({
+          error: { message: "Claude OAuth credentials require the default Anthropic base_url" },
+        });
+      }
+      expect(queries).toBe(0);
+      expect(server.activeStreamCount).toBe(0);
+    } finally {
+      server.shutdownAll();
+      if (previousToken === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN = previousToken;
+    }
+  });
+
+  test.each([
+    ["CLAUDE_CODE_OAUTH_TOKEN", "fixture-ambient-oauth"],
+    ["ANTHROPIC_API_KEY", "sk-ant-oat-fixture-key"],
+    ["ANTHROPIC_AUTH_TOKEN", "sk-ant-oat-fixture-bearer"],
+  ])("blocks custom SDK endpoints when %s supplies an OAuth token", (key, token) => {
+    const ambient = { [key]: token };
+    const params = { base_url: "https://gateway.example.com/v1", credential: null };
+    expect(() => buildSdkChildEnv(params, {}, ambient)).toThrow("default Anthropic base_url");
+
+    const boundEnv = buildSdkChildEnv({ ...params, credential: { token: "fixture-api-key" } }, {}, ambient);
+    expect(boundEnv).toEqual({
+      ANTHROPIC_BASE_URL: "https://gateway.example.com",
+      ANTHROPIC_API_KEY: "fixture-api-key",
+    });
+
+    const defaultEnv = buildSdkChildEnv({
+      ...params, base_url: "https://api.anthropic.com/v1",
+    }, {}, { ...ambient, ANTHROPIC_BASE_URL: params.base_url });
+    expect(defaultEnv).toEqual(ambient);
+  });
+
   test("normalizeAnthropicBaseUrl and formatAnthropicCustomHeaders validate and format cleanly", () => {
     expect(normalizeAnthropicBaseUrl("https://proxy.example.com/v1")).toBe("https://proxy.example.com");
     expect(normalizeAnthropicBaseUrl("https://proxy.example.com/v1/")).toBe("https://proxy.example.com");

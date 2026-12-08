@@ -11,8 +11,11 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import {
   type BundleConfig,
+  CLAUDE_OAUTH_ENDPOINT_ERROR,
   type ExecutableResolverDeps,
+  hasAmbientClaudeOAuth,
   isDefaultAnthropicUrl,
+  isOAuthCredential,
   resolveClaudeExecutable,
 } from "./config";
 import { AnthropicStreamDecoder } from "./decoder";
@@ -122,7 +125,7 @@ export function createHyaMcpServer(
             respond({
               protocolVersion,
               capabilities: { tools: {} },
-              serverInfo: { name: MCP_SERVER_NAME, version: "0.3.0" },
+              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.0" },
             });
             return;
           }
@@ -421,7 +424,8 @@ export function formatAnthropicCustomHeaders(
  * Construct the child-process environment for a Claude Agent SDK `Query` bound to the
  * request's credential, endpoint `base_url`, and custom `headers`.
  *
- * - Non-default `base_url` sets `ANTHROPIC_BASE_URL` (normalized without trailing `/v1`).
+ * - Non-default `base_url` sets `ANTHROPIC_BASE_URL` (normalized without trailing `/v1`)
+ *   only when the child environment has no Claude OAuth credentials.
  * - Default/empty `base_url` deletes any inherited `ANTHROPIC_BASE_URL` so a bound key
  *   can never leak to an ambient override.
  * - Bound `headers` set `ANTHROPIC_CUSTOM_HEADERS`; absence deletes any inherited value.
@@ -436,14 +440,24 @@ export function buildSdkChildEnv(
     ...extra,
   };
   if (params.credential?.token) {
-    env.ANTHROPIC_API_KEY = params.credential.token;
-    delete env.ANTHROPIC_AUTH_TOKEN;
+    if (isOAuthCredential(params.credential)) {
+      env.CLAUDE_CODE_OAUTH_TOKEN = params.credential.token;
+      delete env.ANTHROPIC_API_KEY;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+    } else {
+      env.ANTHROPIC_API_KEY = params.credential.token;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      delete env.CLAUDE_CODE_OAUTH_TOKEN;
+    }
   }
 
   const baseUrl = typeof params.base_url === "string" ? params.base_url.trim() : "";
   if (!baseUrl || isDefaultAnthropicUrl(baseUrl)) {
     delete env.ANTHROPIC_BASE_URL;
   } else {
+    if (hasAmbientClaudeOAuth(env)) {
+      throw new ProviderError("incompatible", CLAUDE_OAUTH_ENDPOINT_ERROR);
+    }
     env.ANTHROPIC_BASE_URL = normalizeAnthropicBaseUrl(baseUrl);
   }
 
@@ -469,6 +483,7 @@ function hashSessionConfig(
       baseUrl: params.base_url,
       credential: params.credential?.token ?? null,
       account: params.credential?.account_id ?? null,
+      oauthType: params.credential?.oauth_type ?? null,
       headers: canonicalHeaders(params.headers),
       executable: executable ?? null,
       apiKey: process.env.ANTHROPIC_API_KEY ?? null,

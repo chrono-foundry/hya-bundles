@@ -1,5 +1,11 @@
 import { createInterface } from "node:readline";
-import { ProviderRpcServer } from "./rpc";
+import { ProviderRpcServer, type RpcServerOptions } from "./rpc";
+
+const CONCURRENT_METHODS = new Set([
+  "provider/models",
+  "provider/oauth_exchange",
+  "provider/oauth_refresh",
+]);
 
 function writeStdout(frame: unknown): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -8,11 +14,11 @@ function writeStdout(frame: unknown): Promise<void> {
 }
 
 /** Stdout is exclusively NDJSON JSON-RPC 2.0; all diagnostics go to stderr. */
-export async function serve(): Promise<void> {
-  const server = new ProviderRpcServer({ write: writeStdout });
+export async function serve(opts?: Pick<RpcServerOptions, "oauthOpts">): Promise<void> {
+  const server = new ProviderRpcServer({ ...opts, write: writeStdout });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-  const discoveries = new Set<Promise<void>>();
+  const requests = new Set<Promise<void>>();
   let stopping = false;
   const onSignal = () => {
     stopping = true;
@@ -24,6 +30,7 @@ export async function serve(): Promise<void> {
 
   try {
     for await (const line of input) {
+      if (stopping) break;
       if (line.trim().length === 0) continue;
       let parsed: unknown;
       try {
@@ -37,16 +44,16 @@ export async function serve(): Promise<void> {
         continue;
       }
       if (typeof parsed === "object" && parsed !== null && "method" in parsed &&
-          parsed.method === "provider/models") {
+          typeof parsed.method === "string" && CONCURRENT_METHODS.has(parsed.method)) {
         const task = server.handleMessage(parsed)
           .then(() => {})
           .catch((err: unknown) => {
-            console.error("Model discovery RPC failed", err);
+            console.error("Concurrent RPC failed", err);
             process.exitCode = 1;
             onSignal();
           })
-          .finally(() => discoveries.delete(task));
-        discoveries.add(task);
+          .finally(() => requests.delete(task));
+        requests.add(task);
         continue;
       }
       const shouldShutdown = await server.handleMessage(parsed);
@@ -56,11 +63,12 @@ export async function serve(): Promise<void> {
       }
     }
     // A piped client can close stdin while still waiting for its responses.
-    if (!stopping) await Promise.all(discoveries);
+    if (!stopping) await Promise.all(requests);
   } finally {
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);
     server.shutdownAll();
+    await Promise.all(requests);
     await server.flush();
     input.close();
   }

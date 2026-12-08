@@ -127,6 +127,17 @@ export type ProviderEvent =
       cause?: FinishCause;
     };
 
+export interface ProviderOAuthInfo {
+  oauth_type: string;
+  default_base_url: string;
+  default_model: string;
+  supports_loopback: boolean;
+  supports_manual_code: boolean;
+  supports_revoke: boolean;
+  loopback_path?: string;
+  authorize_origins: string[];
+}
+
 export interface ProviderKindInfo {
   kind: string;
   aliases: string[];
@@ -137,11 +148,69 @@ export interface ProviderKindInfo {
   reasoning_replay: ReasoningReplayWire;
   reasoning_variant_labels: string[];
   supports_subscription_auth: boolean;
+  oauth?: ProviderOAuthInfo;
 }
 
 export interface RouteCredentialWire {
   token: string;
   account_id?: string | null;
+  oauth_type?: string | null;
+}
+
+export interface ProviderOAuthStartParams {
+  oauth_type: string;
+  loopback?: boolean;
+  redirect_uri?: string | null;
+  client_id?: string | null;
+  login_hint?: string | null;
+}
+
+export interface ProviderOAuthStartResult {
+  flow_id: string;
+  authorize_url: string;
+  state: string;
+  loopback: boolean;
+  manual_code_prompt?: string;
+}
+
+export interface ProviderOAuthExchangeParams {
+  oauth_type: string;
+  flow_id: string;
+  code: string;
+  state?: string | null;
+}
+
+export interface ProviderOAuthRefreshParams {
+  oauth_type: string;
+  refresh_token: string;
+  client_id?: string | null;
+}
+
+export type ProviderOAuthErrorKindWire =
+  | "needs_login"
+  | "entitlement"
+  | "network"
+  | "protocol"
+  | "timeout";
+
+export interface ProviderOAuthErrorWire {
+  kind: ProviderOAuthErrorKindWire;
+  message: string;
+}
+
+export interface ProviderOAuthCredentialWire {
+  oauth_type: string;
+  client_id?: string | null;
+  access_token: string;
+  refresh_token: string;
+  expires_at: string;
+  account_id?: string | null;
+  id_token?: string | null;
+}
+
+export interface ProviderOAuthResult {
+  credential?: ProviderOAuthCredentialWire | null;
+  error?: ProviderOAuthErrorWire | null;
 }
 
 export interface ProviderModelsParams {

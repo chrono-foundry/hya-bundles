@@ -163,7 +163,7 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
     expect(init.id).toBe(1);
     expect(init.result).toEqual({
       protocol_version: 1,
-      plugin: { id: "provider-anthropic", version: "0.3.0", kind: "bun" },
+      plugin: { id: "provider-anthropic", version: "0.4.0", kind: "bun" },
       hooks: [],
       tools: [],
       providers: [
@@ -177,6 +177,16 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
           reasoning_replay: "signed_current_turn",
           reasoning_variant_labels: ["low", "medium", "high", "xhigh", "max"],
           supports_subscription_auth: true,
+          oauth: {
+            oauth_type: "claude-plan",
+            default_base_url: "https://api.anthropic.com/v1",
+            default_model: "claude-sonnet-4-6",
+            supports_loopback: true,
+            supports_manual_code: true,
+            supports_revoke: false,
+            loopback_path: "/callback",
+            authorize_origins: ["https://claude.ai"],
+          },
         },
       ],
     });
@@ -368,6 +378,63 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
 }
 
 describe("NDJSON JSON-RPC 2.0 stdio server round-trip", () => {
+  test("shutdown aborts stalled OAuth response bodies while other RPCs remain responsive", async () => {
+    const exchanges = Promise.withResolvers<void>();
+    const refreshes = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<void>();
+    let cancelledCount = 0;
+    const endpoint = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = await req.json() as { grant_type: string };
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"access_token":'));
+            if (body.grant_type === "authorization_code") exchanges.resolve();
+            else refreshes.resolve();
+          },
+          cancel() {
+            if (++cancelledCount === 2) cancelled.resolve();
+          },
+        }));
+      },
+    });
+    const tmpDir = mkdtempSync(join(import.meta.dir, "oauth-stdio-"));
+    const entrypoint = join(tmpDir, "main.ts");
+    writeFileSync(entrypoint, `
+      import { serve } from "../../src/main";
+      await serve({ oauthOpts: { tokenUrl: ${JSON.stringify(endpoint.url.href)} } });
+    `);
+    const client = new StdioRpcClient(entrypoint);
+    try {
+      const oauth_type = "claude-plan";
+      client.send({ jsonrpc: "2.0", id: 1, method: "provider/oauth_start", params: { oauth_type } });
+      const { flow_id, state } = (await client.nextFrame()).result as { flow_id: string; state: string };
+      client.send({
+        jsonrpc: "2.0", id: 2, method: "provider/oauth_exchange",
+        params: { oauth_type, flow_id, state, code: "fixture-code" },
+      });
+      await exchanges.promise;
+      client.send({
+        jsonrpc: "2.0", id: 3, method: "provider/oauth_refresh",
+        params: { oauth_type, refresh_token: "fixture-refresh" },
+      });
+      await refreshes.promise;
+
+      client.send({ jsonrpc: "2.0", id: 4, method: "provider/stream_cancel", params: { stream_id: "unused" } });
+      expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 4, result: { ok: true } });
+      client.send({ jsonrpc: "2.0", id: 5, method: "shutdown" });
+      expect(await client.nextFrame()).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
+      await cancelled.promise;
+      expect(await client.waitForExit()).toBe(0);
+    } finally {
+      client.kill();
+      endpoint.stop(true);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   test("src/main.ts handles initialize, models, stream_start, stream_cancel, and shutdown", async () => {
     await runStdioRoundTrip(join(BUNDLE_ROOT, "src/main.ts"));
   });
