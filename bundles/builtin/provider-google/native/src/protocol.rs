@@ -452,7 +452,7 @@ impl Protocol for GoogleProtocol {
                 json!({
                     "name": t.name.as_str(),
                     "description": t.description,
-                    "parameters": t.input_schema,
+                    "parameters": gemini_parameters(&t.input_schema),
                 })
             })
             .collect();
@@ -818,6 +818,32 @@ impl Decoder for GoogleDecoder {
 /// (saturating). `candidatesTokenCount` excludes thoughts, so thinking
 /// (`thoughtsTokenCount`, 0 when absent) is added back into `output`. Gemini
 /// reports the split exactly, so it is never unknown.
+/// Gemini rejects a whole request when an array schema lacks `items`, so
+/// give such arrays an unconstrained item schema.
+fn gemini_parameters(schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    fill_array_items(&mut schema);
+    schema
+}
+
+fn fill_array_items(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            let array = match map.get("type") {
+                Some(Value::String(t)) => t == "array",
+                Some(Value::Array(ts)) => ts.iter().any(|t| t == "array"),
+                _ => false,
+            };
+            if array && !map.contains_key("items") {
+                map.insert("items".to_owned(), json!({}));
+            }
+            map.values_mut().for_each(fill_array_items);
+        }
+        Value::Array(values) => values.iter_mut().for_each(fill_array_items),
+        _ => {}
+    }
+}
+
 fn google_usage(usage: UsageMetadata) -> TokenUsage {
     TokenUsage {
         input: usage
@@ -869,6 +895,34 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("encoded limit")
+        );
+    }
+
+    #[test]
+    fn gemini_parameters_fill_missing_array_items() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "questions": { "type": "array" },
+                "nested": { "type": "object", "properties": { "xs": { "type": ["array", "null"] } } },
+                "any": { "anyOf": [{ "type": "array" }, { "type": "string" }] }
+            }
+        });
+        let out = gemini_parameters(&schema);
+        assert_eq!(
+            out["properties"]["tags"]["items"],
+            json!({ "type": "string" })
+        );
+        assert_eq!(out["properties"]["questions"]["items"], json!({}));
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["xs"]["items"],
+            json!({})
+        );
+        assert_eq!(out["properties"]["any"]["anyOf"][0]["items"], json!({}));
+        assert_eq!(
+            out["properties"]["any"]["anyOf"][1],
+            json!({ "type": "string" })
         );
     }
 

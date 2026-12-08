@@ -72,7 +72,7 @@ impl AskUserTool {
                             "allow_custom": { "type": "boolean" },
                             "default": { "type": "string" }
                         },
-                        "required": ["question", "header", "options"]
+                        "required": ["question", "header"]
                     }
                 }
             }),
@@ -208,4 +208,22 @@ fn option_labels(question: &QuestionInput) -> Vec<String> {
         .iter()
         .map(|option| option.label.clone())
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::AskUserTool;
+    use serde_json::Value;
+
+    /// The host sends the descriptor, not `schema()`, to providers.
+    #[test]
+    fn descriptor_items_match_schema() {
+        let descriptor: Value =
+            serde_json::from_str(include_str!("../../../tools/ask_user.json")).unwrap();
+        let schema = AskUserTool.schema().input_schema;
+        let items = &descriptor["parameters"]["properties"]["questions"]["items"];
+        assert!(items.is_object());
+        assert_eq!(items, &schema["properties"]["questions"]["items"]);
+    }
 }

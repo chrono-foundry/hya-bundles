@@ -14,7 +14,49 @@
     "type": "object",
     "properties": {
       "questions": {
-        "type": "array"
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "question": {
+              "type": "string"
+            },
+            "header": {
+              "type": "string"
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "label",
+                  "description"
+                ]
+              }
+            },
+            "multiple": {
+              "type": "boolean"
+            },
+            "allow_custom": {
+              "type": "boolean"
+            },
+            "default": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "question",
+            "header"
+          ]
+        }
       }
     },
     "required": [
