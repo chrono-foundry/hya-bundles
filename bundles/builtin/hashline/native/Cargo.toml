@@ -29,6 +29,3 @@ tempfile = "3"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 xxhash-rust = { workspace = true }
-
-[dev-dependencies]
-hya-bundle-native-v3 = { workspace = true, features = ["test-support"] }

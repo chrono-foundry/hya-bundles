@@ -1572,6 +1572,18 @@ pub(super) struct ReadFormat {
     pub(super) first_line_exceeds_limit: bool,
 }
 
+pub(super) fn format_handle_lines(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+) -> Result<String, hya_bundle_sdk::ToolError> {
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    hash::format_hashline_region_with_width(lines, start, end, DEFAULT_HASH_LENGTH)
+        .map_err(|error| hya_bundle_sdk::ToolError::Input(error.diagnostic()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1647,16 +1659,4 @@ mod tests {
             );
         }
     }
-}
-
-pub(super) fn format_handle_lines(
-    lines: &[&str],
-    start: usize,
-    end: usize,
-) -> Result<String, hya_bundle_sdk::ToolError> {
-    if lines.is_empty() {
-        return Ok(String::new());
-    }
-    hash::format_hashline_region_with_width(lines, start, end, DEFAULT_HASH_LENGTH)
-        .map_err(|error| hya_bundle_sdk::ToolError::Input(error.diagnostic()))
 }

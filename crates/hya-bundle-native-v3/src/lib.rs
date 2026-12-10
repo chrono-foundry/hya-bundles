@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 /// Lexical workspace paths and LSP URI spelling.
 pub mod path;
 /// Recorded reducer tests for the native state handle protocol.
-#[cfg(feature = "test-support")]
 pub mod replay;
 /// Scoped native session and model calls.
 pub mod session;
@@ -232,7 +231,6 @@ pub struct ToolContext<'a, 'host> {
     pub session: Option<hya_bundle_sdk::SessionId>,
     /// Cancellation tied to the invocation.
     pub cancel: tokio_util::sync::CancellationToken,
-    #[cfg(feature = "test-support")]
     pub(crate) test: Option<&'a testing::TestToolContext>,
 }
 
@@ -263,7 +261,6 @@ impl<'a, 'host> ToolContext<'a, 'host> {
                 .collect(),
             session,
             cancel: host.cancellation().clone(),
-            #[cfg(feature = "test-support")]
             test: None,
         })
     }
@@ -281,7 +278,6 @@ impl<'a, 'host> ToolContext<'a, 'host> {
         resource: Resource,
         interactive: bool,
     ) -> Result<(), ToolError> {
-        #[cfg(feature = "test-support")]
         if let Some(test) = self.test {
             test.script_permission(&action, &resource)?;
         }
@@ -296,7 +292,6 @@ pub fn decode_path(bytes: Vec<u8>) -> std::path::PathBuf {
 }
 
 /// In-memory tool context fixtures shared by the native bundle contract suites.
-#[cfg(feature = "test-support")]
 pub mod testing {
     use std::path::PathBuf;
     use std::sync::Mutex;

@@ -22,6 +22,3 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-
-[dev-dependencies]
-hya-bundle-native-v3 = { workspace = true, features = ["test-support"] }

@@ -20,6 +20,3 @@ serde_json = { workspace = true }
 serde_norway = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-
-[dev-dependencies]
-hya-bundle-native-v3 = { workspace = true, features = ["test-support"] }
