@@ -93,3 +93,39 @@ missing_docs = "deny"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[profile.dev]
+opt-level = 0
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.build-override]
+debug = 0
+
+[profile.dev.package.hya-native-v3-wire]
+debug = 0
+codegen-units = 16
+
+[profile.dev.package.sha2]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.base64]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.serde_json]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug = 0
+
+[profile.dev-full]
+inherits = "dev"
+debug = 2
+split-debuginfo = "unpacked"
+

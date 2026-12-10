@@ -19,4 +19,3 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-hya-bundle-native-v3 = { workspace = true, features = ["test-support"] }
