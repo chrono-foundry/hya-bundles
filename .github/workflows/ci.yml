@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   pin:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     outputs:
       hya_repo: ${{ steps.read.outputs.hya_repo }}
       hya_ref: ${{ steps.read.outputs.hya_ref }}
@@ -36,10 +36,12 @@ jobs:
           PY
   verify:
     needs: pin
-    runs-on: ubuntu-22.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     env:
       RUSTUP_TOOLCHAIN: ${{ needs.pin.outputs.rust_toolchain }}
       HYA_ABI_SKIP_PIN_CHECK: ${{ needs.pin.outputs.skip_pin_check }}
+      # Compiler cache on self-hosted runners; empty (no wrapper) when unset.
+      RUSTC_WRAPPER: ${{ vars.CI_RUSTC_WRAPPER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,7 +61,10 @@ jobs:
             --target x86_64-unknown-linux-gnu --out sdk
           export HYA_BIN="$PWD/hya-host/target/debug/hya"
           export CARGO_TARGET_DIR="$PWD/target"
-          curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          # Self-hosted runners share ~/.bun between concurrent jobs; reuse it.
+          if [ "$(bun --version 2>/dev/null)" != 1.4.2 ]; then
+            curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          fi
           export PATH="$HOME/.bun/bin:$PATH"
           cargo test --workspace
           python3 scripts/package.py "$xtask" portable dist
@@ -73,7 +78,7 @@ jobs:
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --multi-agent
   javascript:
     needs: pin
-    runs-on: ubuntu-22.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,7 +90,10 @@ jobs:
       - name: Run JavaScript and TUI bundle tests
         shell: bash
         run: |
-          curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          # Self-hosted runners share ~/.bun between concurrent jobs; reuse it.
+          if [ "$(bun --version 2>/dev/null)" != 1.4.2 ]; then
+            curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
+          fi
           export PATH="$HOME/.bun/bin:$PATH"
           HYA_SRC=hya-host bash scripts/link-hya.sh
           bun install --cwd bundles/builtin/provider-anthropic --frozen-lockfile --ignore-scripts --omit=optional
