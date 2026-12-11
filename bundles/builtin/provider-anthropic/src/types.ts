@@ -6,7 +6,7 @@
 
 export type Role = "user" | "assistant" | "system";
 
-export type FinishReason = "stop" | "tool_calls" | "length" | "cancelled" | "error";
+export type FinishReason = "stop" | "tool_calls" | "length" | "cancelled" | "error" | "refusal";
 
 export type FinishCause =
   | "user_cancel"

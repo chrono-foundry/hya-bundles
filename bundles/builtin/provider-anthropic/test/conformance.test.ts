@@ -586,3 +586,54 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
     expect(emitted).toEqual(["c".repeat(40)]);
   });
 });
+
+describe("decoder stop_reason → finish mapping", () => {
+  const finished = (events: ProviderEvent[]) =>
+    events.filter((e): e is Extract<ProviderEvent, { type: "message_finished" }> => e.type === "message_finished");
+
+  test("stop_reason refusal with streamed text finishes as refusal and keeps the text", () => {
+    const events = decodeFrames([
+      `{"type":"message_start","message":{"usage":{"input_tokens":5}}}`,
+      `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+      `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I can't help with that."}}`,
+      `{"type":"content_block_stop","index":0}`,
+      `{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":7}}`,
+      `{"type":"message_stop"}`,
+    ]);
+    expect(events.map((e) => e.type)).toEqual(["text_start", "text_delta", "text_end", "message_finished"]);
+    expect(events[1]).toMatchObject({ delta: "I can't help with that." });
+    const fin = finished(events);
+    expect(fin).toHaveLength(1);
+    expect(fin[0].finish).toBe("refusal");
+  });
+
+  test("stop_reason refusal without text finishes as refusal", () => {
+    const events = decodeFrames([
+      `{"type":"message_start","message":{"usage":{"input_tokens":5}}}`,
+      `{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}`,
+      `{"type":"message_stop"}`,
+    ]);
+    expect(events.map((e) => e.type)).toEqual(["message_finished"]);
+    expect(finished(events)[0].finish).toBe("refusal");
+  });
+
+  test("tool_use and max_tokens mappings are unchanged", () => {
+    const toolEvents = decodeFrames([
+      `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}`,
+      `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"ls\\"}"}}`,
+      `{"type":"content_block_stop","index":0}`,
+      `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+      `{"type":"message_stop"}`,
+    ]);
+    expect(finished(toolEvents)[0].finish).toBe("tool_calls");
+
+    const lengthEvents = decodeFrames([
+      `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+      `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"truncated"}}`,
+      `{"type":"content_block_stop","index":0}`,
+      `{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`,
+      `{"type":"message_stop"}`,
+    ]);
+    expect(finished(lengthEvents)[0].finish).toBe("length");
+  });
+});
