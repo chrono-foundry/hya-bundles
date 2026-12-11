@@ -250,6 +250,7 @@ mod tests {
                         w::PermissionOutcome {
                             decision: w::PermissionDecision::AllowOnce as i32,
                             feedback: None,
+                            expires_after: None,
                         },
                     )),
                 }],
