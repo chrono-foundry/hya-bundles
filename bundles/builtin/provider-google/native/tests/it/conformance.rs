@@ -333,3 +333,80 @@ fn reasoning_sets_the_thinking_budget_and_invalid_arguments_replay_as_objects() 
         input
     );
 }
+
+#[test]
+fn policy_blocks_finish_as_refusal_and_keep_streamed_text() {
+    for reason in [
+        "SAFETY",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+    ] {
+        let stop =
+            format!(r#"{{"candidates":[{{"content":{{"parts":[]}},"finishReason":"{reason}"}}]}}"#);
+        let events = decode_with(
+            &GoogleProtocol,
+            &[
+                r#"{"candidates":[{"content":{"parts":[{"text":"Partial"}],"role":"model"}}]}"#,
+                &stop,
+            ],
+        );
+        assert_eq!(
+            summarize(&events),
+            [
+                "text_start",
+                "text_delta:Partial",
+                "text_end",
+                "finish:Refusal"
+            ],
+            "{reason}"
+        );
+    }
+    for reason in [
+        "SAFETY",
+        "OTHER",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "IMAGE_SAFETY",
+    ] {
+        let blocked = format!(
+            r#"{{"promptFeedback":{{"blockReason":"{reason}","safetyRatings":[]}},"usageMetadata":{{"promptTokenCount":5}}}}"#
+        );
+        let events = decode_with(&GoogleProtocol, &[&blocked]);
+        assert_eq!(summarize(&events), ["finish:Refusal"], "prompt {reason}");
+    }
+    let unspecified = decode_with(
+        &GoogleProtocol,
+        &[r#"{"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}"#],
+    );
+    assert_eq!(summarize(&unspecified), ["finish:Stop"]);
+}
+
+#[test]
+fn recitation_max_tokens_and_tool_calls_keep_their_finish() {
+    let finish = |frames: &[&str]| summarize(&decode_with(&GoogleProtocol, frames));
+    assert_eq!(
+        finish(&[
+            r#"{"candidates":[{"content":{"parts":[{"text":"Quote"}],"role":"model"},"finishReason":"RECITATION"}]}"#
+        ]),
+        ["text_start", "text_delta:Quote", "text_end", "finish:Error"]
+    );
+    assert_eq!(
+        finish(&[
+            r#"{"candidates":[{"content":{"parts":[{"text":"Long"}],"role":"model"},"finishReason":"MAX_TOKENS"}]}"#
+        ]),
+        ["text_start", "text_delta:Long", "text_end", "finish:Length"]
+    );
+    assert_eq!(
+        finish(&[
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"/tmp/a"}}}],"role":"model"},"finishReason":"SAFETY"}]}"#
+        ]),
+        [
+            "tool_start:read",
+            r#"tool_call:read:{"path":"/tmp/a"}"#,
+            "finish:ToolCalls"
+        ]
+    );
+}
