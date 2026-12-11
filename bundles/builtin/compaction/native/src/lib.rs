@@ -97,4 +97,4 @@ impl rewriter::Handler<CallContext<'_>, AttachmentData> for Compaction {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Compaction, id = "hya/compaction", version = "0.2.2");
+hya_bundle_sdk::export_native_bundle_v3!(Compaction, id = "hya/compaction", version = "0.2.3");

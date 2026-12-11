@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/workflow
-  version: "0.2.2"
+  version: "0.2.3"
   publisher: hya
 namespace: workflow
 runtime:

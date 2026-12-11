@@ -181,7 +181,7 @@ impl Tool for NetworkTools {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(NetworkService, id = "hya/network", version = "0.2.2");
+hya_bundle_sdk::export_native_bundle_v3!(NetworkService, id = "hya/network", version = "0.2.3");
 
 #[cfg(test)]
 mod tests;
