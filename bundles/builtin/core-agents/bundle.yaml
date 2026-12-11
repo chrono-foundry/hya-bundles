@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/core-agents
-  version: "0.1.0"
+  version: "0.1.1"
   publisher: hya
 tool_plane: full
 default_agent: hya-main
