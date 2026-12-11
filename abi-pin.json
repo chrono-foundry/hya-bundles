@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "hya_repo": "chrono-foundry/hya",
-  "hya_ref": "80b63bd13e7e0d823cdd6585bf85d52648412539",
+  "hya_ref": "ba1e6e0328c97c1c4e5a7056c7d9b648529af788",
   "abi_semver": "3.0.0",
   "sdk_version": "0.1.0",
   "rust_toolchain": "1.100.1"
