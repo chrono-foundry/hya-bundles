@@ -210,6 +210,10 @@ def test(hya, dist, count):
             case = next((prompt for prompt in prompts if isinstance(prompt, str) and prompt in cases), None)
             if case is None:
                 return [chunk({"role": "assistant", "content": "test title"}, "stop")]
+            last = messages[-1]
+            if last["role"] == "system" and str(last.get("content", "")).startswith("HEADLESS RUN"):
+                # hya exec sends one continuation notice after a tool-free stop.
+                return [chunk({"role": "assistant", "content": f"{case} done"}, "stop")]
             names = {tool["function"]["name"] for tool in body.get("tools", [])}
             rounds[case] += 1
             step = rounds[case]
@@ -475,7 +479,9 @@ def test_stateful(hya, dist):
             f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(workdir))}]\ntrust = "all"\n'
         )
         signature = official_test_signature(hya, root, archives["hya/multi-agent"], env)
-        for bundle in [*STATEFUL, "hya/provider-openai", "hya/core-agents", "hya/hashline", "hya/multi-agent"]:
+        # Install hya/core-agents before hya/session-title, which requires it; otherwise
+        # the host resolves the prerequisite from the official registry.
+        for bundle in ["hya/core-agents", *STATEFUL, "hya/provider-openai", "hya/hashline", "hya/multi-agent"]:
             proof = signature if bundle == "hya/multi-agent" else ()
             output = cli("bundle", "install", "-y", str(archives[bundle]), *proof)
             assert f"installed {bundle} " in output, output

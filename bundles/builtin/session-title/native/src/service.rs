@@ -403,6 +403,7 @@ pub(super) async fn finish_title(
             model: target_model,
             purpose: UsagePurpose::Title,
             tokens,
+            cost: None,
         };
         if let Err(err) = append_events(host, session, &[event]).await {
             tracing::warn!(%session, "title usage record was not appended: {err}");

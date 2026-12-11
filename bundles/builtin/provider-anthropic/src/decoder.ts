@@ -105,6 +105,7 @@ export class AnthropicStreamDecoder {
   private stopReason?: string;
   private usage: TokenUsage = emptyUsage();
   private finished = false;
+  private sawContentBlock = false;
 
   constructor(opts: DecoderOptions) {
     this.session = opts.session;
@@ -120,6 +121,11 @@ export class AnthropicStreamDecoder {
 
   get lastStopReason(): string | undefined {
     return this.stopReason;
+  }
+
+  /** True once any content block (text, thinking, or tool_use) has started. */
+  get hasContent(): boolean {
+    return this.sawContentBlock;
   }
 
   /** Push a raw JSON SSE frame string. */
@@ -159,6 +165,14 @@ export class AnthropicStreamDecoder {
         const index = asNonNegativeInt(frame.index);
         const cb = isRecord(frame.content_block) ? frame.content_block : undefined;
         const cbType = typeof cb?.type === "string" ? cb.type : undefined;
+        if (
+          cbType === "text" ||
+          cbType === "thinking" ||
+          cbType === "redacted_thinking" ||
+          cbType === "tool_use"
+        ) {
+          this.sawContentBlock = true;
+        }
 
         if (cbType === "text") {
           const part = randomUUID();

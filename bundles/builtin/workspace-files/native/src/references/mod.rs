@@ -134,6 +134,7 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for WorkspaceApi {
                 allowed.then_some(Outcome::PermissionAsk(w::PermissionOutcome {
                     decision: w::PermissionDecision::AllowOnce as i32,
                     feedback: None,
+                    expires_after: None,
                 }))
             }
             _ => None,

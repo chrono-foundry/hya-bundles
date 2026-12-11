@@ -30,6 +30,7 @@ fn permission_host(decisions: &[bool]) -> TestHost {
                                 w::PermissionDecision::Reject
                             } as i32,
                             feedback: None,
+                            expires_after: None,
                         },
                     )),
                 }],

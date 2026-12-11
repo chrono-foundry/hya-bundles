@@ -996,6 +996,7 @@ impl HostTurnRunner for Runtime {
                 Packet::new(h::CancelTurnRequest {
                     session: session.to_string(),
                     reason,
+                    turn_id: None,
                 }),
             )
             .await?;
