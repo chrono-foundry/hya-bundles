@@ -20,7 +20,7 @@ import {
 } from "./types";
 
 export const PLUGIN_ID = "provider-anthropic";
-export const PLUGIN_VERSION = "0.4.1";
+export const PLUGIN_VERSION = "0.4.2";
 
 export const ANTHROPIC_PROVIDER_INFO: ProviderKindInfo = {
   kind: "anthropic",
