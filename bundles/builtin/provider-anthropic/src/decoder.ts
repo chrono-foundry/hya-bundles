@@ -399,6 +399,7 @@ export class AnthropicStreamDecoder {
     let finish: FinishReason = "stop";
     if (this.stopReason === "tool_use") finish = "tool_calls";
     else if (this.stopReason === "max_tokens") finish = "length";
+    else if (this.stopReason === "refusal") finish = "refusal";
 
     const finishedEv: ProviderEvent = {
       type: "message_finished",

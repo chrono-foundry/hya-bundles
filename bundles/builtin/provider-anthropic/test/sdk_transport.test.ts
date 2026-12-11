@@ -263,7 +263,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
         const initResp = await transport.request("initialize", { protocolVersion: "2025-11-25" });
         expect((initResp.result as Record<string, unknown>).serverInfo).toEqual({
           name: "hya",
-          version: "0.4.1",
+          version: "0.4.2",
         });
         mcpToolsListResult = await transport.request("tools/list");
 
@@ -1727,6 +1727,51 @@ describe("SDK transport empty-turn handling (#25)", () => {
     expect(finished[0]).toMatchObject({ finish: "stop" });
   });
 
+  test("a result-only refusal with text keeps the text and finishes as refusal (#26)", async () => {
+    const { events, error } = await runTurn([
+      { type: "result", subtype: "success", is_error: false, result: "I cannot help with that.", stop_reason: "refusal" },
+    ]);
+    expect(error).toBeUndefined();
+    const text = events.filter((e) => e.type === "text_delta").map((e) => (e as { delta: string }).delta);
+    expect(text).toEqual(["I cannot help with that."]);
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "refusal" });
+  });
+
+  test("a result-only empty refusal finishes as refusal, not an error (#26)", async () => {
+    const { events, error } = await runTurn([
+      { type: "result", subtype: "success", is_error: false, result: "", stop_reason: "refusal" },
+    ]);
+    expect(error).toBeUndefined();
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "refusal" });
+  });
+
+  test("a streamed refusal without message_stop is not repeated and stays a refusal (#26)", async () => {
+    const { events, error } = await runTurn([
+      messageStart,
+      {
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      },
+      {
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "I cannot help." } },
+      },
+      { type: "stream_event", event: { type: "content_block_stop", index: 0 } },
+      { type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "refusal" } } },
+      { type: "result", subtype: "success", is_error: false, result: "I cannot help.", stop_reason: "refusal" },
+    ]);
+    expect(error).toBeUndefined();
+    const text = events.filter((e) => e.type === "text_delta").map((e) => (e as { delta: string }).delta);
+    expect(text).toEqual(["I cannot help."]);
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "refusal" });
+  });
+
   test("successful result with a stop_reason but no message_stop still finishes as stop", async () => {
     const { events, error } = await runTurn([
       messageStart,
@@ -1738,4 +1783,39 @@ describe("SDK transport empty-turn handling (#25)", () => {
     expect(finished).toHaveLength(1);
     expect(finished[0]).toMatchObject({ finish: "stop" });
   });
+});
+
+test("SDK transport maps an empty stop_reason refusal turn to finish refusal, not an error (#26)", async () => {
+  const mockQuery: SdkQueryFn = () => {
+    async function* run(): AsyncGenerator<SDKMessage, void> {
+      yield { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 4 } } } } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: { type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 1 } },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "message_stop" } } as unknown as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "" } as unknown as SDKMessage;
+    }
+    return createMockQueryHandle(run());
+  };
+  const manager = new SdkSessionManager({
+    queryFn: mockQuery,
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+  const events: ProviderEvent[] = [];
+  try {
+    await manager.stream(
+      sdkParams(),
+      { transport: "sdk" },
+      (evs) => {
+        events.push(...evs);
+      },
+      new AbortController().signal,
+    );
+  } finally {
+    manager.closeAll();
+  }
+  const finished = events.filter((e) => e.type === "message_finished");
+  expect(finished).toHaveLength(1);
+  expect(finished[0]).toMatchObject({ finish: "refusal" });
 });
