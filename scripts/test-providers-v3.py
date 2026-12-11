@@ -564,20 +564,38 @@ def main():
                 assert "alpha-sdk-proof" not in sdk_recorded["toolu_sdk_b"], sdk_recorded
                 print("PASS claude-sdk: packaged SDK alias with concurrent same-name out-of-order tool calls",
                       flush=True)
-                for prompt, state in [
-                    ("Chat done fixture", "TURN_STATE_FINISHED"),
-                    ("Chat empty fixture", "TURN_STATE_FINISHED"),
-                    ("Chat malformed fixture", "TURN_STATE_FAILED"),
-                ]:
+                def chat_turn(prompt):
                     session = api(base, "/v2/sessions", {
                         "agent": "", "model": "chat/chat-model",
                         "workdir": str(project), "projectId": project_id,
                     })["session"]["id"]
                     route = f"/v2/sessions/{session}/turns"
                     turn = api(base, route, {"prompt": {"text": prompt}})["turn"]
-                    result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
+                    return f"{route}/{turn['id']}"
+
+                for prompt, state in [
+                    ("Chat done fixture", "TURN_STATE_FINISHED"),
+                    ("Chat malformed fixture", "TURN_STATE_FAILED"),
+                ]:
+                    result = api(base, f"{chat_turn(prompt)}/wait", {"timeoutMs": "45000"})
                     assert result["state"] == state, result
-                print("PASS built-in Chat: DONE and EOF complete, malformed JSON fails", flush=True)
+                # EOF without [DONE] is an interrupted stream: the host retries the
+                # round with backoff instead of finishing the turn.
+                turn = chat_turn("Chat empty fixture")
+
+                def empty_attempts():
+                    return sum(body["messages"][-1]["content"] == "Chat empty fixture"
+                               for body in list(requests.get("chat", [])))
+
+                deadline = time.monotonic() + 30
+                while empty_attempts() < 2 and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                assert empty_attempts() >= 2, requests.get("chat")
+                api(base, f"{turn}/cancel", {})
+                result = api(base, f"{turn}/wait", {"timeoutMs": "45000"})
+                assert result["state"] == "TURN_STATE_CANCELLED", result
+                print("PASS built-in Chat: DONE completes, malformed JSON fails, EOF without DONE is retried",
+                      flush=True)
 
 
 if __name__ == "__main__":

@@ -208,6 +208,7 @@ async fn project_activity_reads_paged_changes_and_memoizes_lineage() -> Result<(
             Ok(Packet::new(h::TurnStatusResponse {
                 state: state as i32,
                 diagnostic: None,
+                turn_id: None,
             })),
         )?;
     }
