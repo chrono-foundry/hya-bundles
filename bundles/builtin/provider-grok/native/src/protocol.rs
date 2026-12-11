@@ -124,6 +124,13 @@ impl Protocol for GrokBuildProtocol {
     ) -> Result<Value, ProviderError> {
         let mut body = OpenAiResponsesProtocol.encode_fields(req, limit, replayed)?;
 
+        // Keep the Grok Build function tool payload free of OpenAI's strict field.
+        if let Some(tools) = body["tools"].as_array_mut() {
+            for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+                tool.shift_remove("strict");
+            }
+        }
+
         body["include"] = json!(["reasoning.encrypted_content"]);
         Ok(body)
     }
