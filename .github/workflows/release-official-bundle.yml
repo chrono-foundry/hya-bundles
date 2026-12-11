@@ -39,17 +39,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # hya installs official bundles only with provenance from GitHub-hosted runners
+        # (Fulcio runner_environment), so every attested build stays GitHub-hosted.
         include:
-          - runner: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
+          - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             mode: native
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             mode: native
-          - runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
+          - runner: macos-15
             target: aarch64-apple-darwin
             mode: native
-          - runner: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
+          - runner: ubuntu-22.04
             target: any
             mode: portable
     steps:
