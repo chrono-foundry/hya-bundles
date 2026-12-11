@@ -86,7 +86,7 @@ pub(super) unsafe fn enter(host: *const HostTable, out: *mut BundleTable) -> Sta
     let status = unsafe {
         hya_bundle_sdk::__private::enter::<super::SessionTitle>(
             "hya/session-title",
-            "0.2.2",
+            "0.2.3",
             host,
             out,
         )

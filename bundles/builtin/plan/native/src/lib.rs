@@ -181,7 +181,7 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for Plan {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Plan, id = "hya/plan", version = "0.2.2");
+hya_bundle_sdk::export_native_bundle_v3!(Plan, id = "hya/plan", version = "0.2.3");
 
 #[cfg(test)]
 mod tests {
