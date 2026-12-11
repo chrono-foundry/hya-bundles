@@ -193,6 +193,7 @@ pub async fn check_permission(
                 Err(hya_bundle_sdk::PermissionError::Denied {
                     action,
                     resource,
+                    reason: None,
                     feedback: outcome.feedback,
                 }
                 .into())
@@ -413,6 +414,7 @@ pub mod testing {
                                 w::PermissionOutcome {
                                     decision: decision as i32,
                                     feedback: None,
+                                    expires_after: None,
                                 },
                             )),
                         }],

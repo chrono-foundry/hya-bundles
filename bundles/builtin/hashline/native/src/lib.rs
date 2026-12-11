@@ -83,6 +83,7 @@ fn host_error(error: CallError, action: Action, resource: Resource) -> ToolError
         STATUS_PERMISSION_DENIED => hya_bundle_sdk::PermissionError::Denied {
             action,
             resource,
+            reason: None,
             feedback: Some(error.message),
         }
         .into(),

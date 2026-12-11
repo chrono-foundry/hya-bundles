@@ -62,6 +62,7 @@ impl ToolCtx<'_> {
                 _ => Err(ToolError::Permission(PermissionError::Denied {
                     action: hya_bundle_sdk::Action::Task,
                     resource: hya_bundle_sdk::Resource::Agent(agent.into()),
+                    reason: None,
                     feedback: permission.feedback,
                 })),
             },

@@ -974,6 +974,7 @@ pub async fn finalize(
                         model: model.clone(),
                         purpose: hya_bundle_sdk::UsagePurpose::Compaction,
                         tokens: *tokens,
+                        cost: None,
                     },
                 ));
             }
