@@ -565,7 +565,7 @@ impl GoogleDecoder {
         }
     }
 
-    fn close(&mut self, reason: &str) -> Vec<Event> {
+    fn close(&mut self, finish: FinishReason) -> Vec<Event> {
         if self.finished {
             return Vec::new();
         }
@@ -577,11 +577,7 @@ impl GoogleDecoder {
         let finish = if self.saw_tool {
             FinishReason::ToolCalls
         } else {
-            match reason {
-                "MAX_TOKENS" => FinishReason::Length,
-                "SAFETY" | "RECITATION" => FinishReason::Error,
-                _ => FinishReason::Stop,
-            }
+            finish
         };
         out.push(Event::MessageFinished {
             session,
@@ -595,14 +591,43 @@ impl GoogleDecoder {
     }
 }
 
+/// Map a Gemini candidate `finishReason` to a canonical [`FinishReason`].
+fn candidate_finish(reason: &str) -> FinishReason {
+    match reason {
+        "MAX_TOKENS" => FinishReason::Length,
+        // Policy blocks: the model declined to produce (or keep producing)
+        // the content, so the turn ends normally as a refusal.
+        "SAFETY"
+        | "PROHIBITED_CONTENT"
+        | "BLOCKLIST"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT" => FinishReason::Refusal,
+        // RECITATION stops output that reproduces training data too closely.
+        // It is a content-reproduction filter, not a policy refusal, and the
+        // answer it cut off is incomplete, so it stays a failed turn.
+        "RECITATION" => FinishReason::Error,
+        _ => FinishReason::Stop,
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamChunk<'a> {
     #[serde(default, borrow)]
     candidates: Vec<Candidate<'a>>,
+    #[serde(borrow)]
+    prompt_feedback: Option<PromptFeedback<'a>>,
     usage_metadata: Option<UsageMetadata>,
     #[serde(borrow)]
     error: Option<&'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptFeedback<'a> {
+    #[serde(borrow)]
+    block_reason: Option<std::borrow::Cow<'a, str>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -669,6 +694,16 @@ impl Decoder for GoogleDecoder {
         }
         if let Some(usage) = chunk.usage_metadata {
             self.usage.merge(google_usage(usage));
+        }
+        // A blocked prompt returns no candidates, only `promptFeedback.blockReason`
+        // (SAFETY, BLOCKLIST, PROHIBITED_CONTENT, IMAGE_SAFETY, or OTHER). Every
+        // set reason means Gemini declined the prompt, so the turn is a refusal.
+        if chunk
+            .prompt_feedback
+            .and_then(|feedback| feedback.block_reason)
+            .is_some_and(|reason| !reason.is_empty() && reason != "BLOCK_REASON_UNSPECIFIED")
+        {
+            return Ok(self.close(FinishReason::Refusal));
         }
         let (session, message) = (self.session, self.message);
         let mut out = Vec::new();
@@ -802,13 +837,13 @@ impl Decoder for GoogleDecoder {
             }
         }
         if let Some(reason) = cand.finish_reason.as_deref() {
-            out.extend(self.close(reason));
+            out.extend(self.close(candidate_finish(reason)));
         }
         Ok(out)
     }
 
     fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
-        Ok(self.close("STOP"))
+        Ok(self.close(FinishReason::Stop))
     }
 }
 
