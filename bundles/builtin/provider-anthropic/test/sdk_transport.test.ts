@@ -1681,6 +1681,52 @@ describe("SDK transport empty-turn handling (#25)", () => {
     expect(finished[0]).toMatchObject({ finish: "stop" });
   });
 
+  test("an empty started block and a result without stop_reason is a stream_interrupted ProviderError", async () => {
+    const { events, error, closed } = await runTurn([
+      messageStart,
+      {
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+      },
+      { type: "result", subtype: "success", is_error: false, result: "", stop_reason: null },
+    ]);
+    expect(error).toMatchObject({ name: "ProviderError", kind: "stream_interrupted" });
+    expect(events.some((e) => e.type === "message_finished")).toBe(false);
+    expect(closed).toBe(true);
+  });
+
+  test("a result-only empty end_turn takes its stop_reason from the result and finishes as stop", async () => {
+    const { events, error } = await runTurn([
+      { type: "result", subtype: "success", is_error: false, result: "", stop_reason: "end_turn" },
+    ]);
+    expect(error).toBeUndefined();
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "stop" });
+  });
+
+  test("streamed text without message_stop is not repeated from the result text", async () => {
+    const { events, error } = await runTurn([
+      messageStart,
+      {
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      },
+      {
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello." } },
+      },
+      { type: "stream_event", event: { type: "content_block_stop", index: 0 } },
+      { type: "result", subtype: "success", is_error: false, result: "Hello.", stop_reason: "end_turn" },
+    ]);
+    expect(error).toBeUndefined();
+    const text = events.filter((e) => e.type === "text_delta").map((e) => (e as { delta: string }).delta);
+    expect(text).toEqual(["Hello."]);
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "stop" });
+  });
+
   test("successful result with a stop_reason but no message_stop still finishes as stop", async () => {
     const { events, error } = await runTurn([
       messageStart,

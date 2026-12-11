@@ -1165,8 +1165,13 @@ export class SdkSessionManager {
               throw classifySdkErrorMessage(errors);
             }
             if (!decoder.isFinished) {
+              // The turn's stop reason arrives on the result message; a streamed
+              // `message_delta` stop reason takes precedence.
+              const stopReason =
+                decoder.lastStopReason ??
+                (typeof msg.stop_reason === "string" ? msg.stop_reason : undefined);
               // Fallback when SDK emits a final result without partial stream events.
-              if (typeof msg.result === "string" && msg.result.length > 0) {
+              if (!decoder.hasContent && typeof msg.result === "string" && msg.result.length > 0) {
                 const fallbackEvents = [
                   ...decoder.pushObject({
                     type: "content_block_start",
@@ -1181,18 +1186,23 @@ export class SdkSessionManager {
                   ...decoder.pushObject({ type: "content_block_stop", index: 0 }),
                   ...decoder.pushObject({
                     type: "message_delta",
-                    delta: { stop_reason: "end_turn" },
+                    delta: { stop_reason: stopReason ?? "end_turn" },
                   }),
                   ...decoder.pushObject({ type: "message_stop" }),
                 ];
                 if (fallbackEvents.length > 0) await emit(fallbackEvents);
-              } else if (!decoder.hasContent && decoder.lastStopReason === undefined) {
+              } else if (stopReason === undefined) {
+                // Neither the stream nor the result carries a stop reason: the
+                // model never finished the turn (e.g. a CLI stream timeout).
                 this.closeEntry(params.session, ownedEntry);
                 throw new ProviderError(
                   "stream_interrupted",
-                  "Claude Agent SDK returned a successful result with no content and no stop_reason",
+                  "Claude Agent SDK returned a successful result without a stop_reason",
                 );
               } else {
+                if (decoder.lastStopReason === undefined) {
+                  decoder.pushObject({ type: "message_delta", delta: { stop_reason: stopReason } });
+                }
                 const tail = decoder.finish();
                 if (tail.length > 0) await emit(tail);
               }
