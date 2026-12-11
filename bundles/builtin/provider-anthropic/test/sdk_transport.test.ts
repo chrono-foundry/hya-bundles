@@ -1739,3 +1739,38 @@ describe("SDK transport empty-turn handling (#25)", () => {
     expect(finished[0]).toMatchObject({ finish: "stop" });
   });
 });
+
+test("SDK transport maps an empty stop_reason refusal turn to finish refusal, not an error (#26)", async () => {
+  const mockQuery: SdkQueryFn = () => {
+    async function* run(): AsyncGenerator<SDKMessage, void> {
+      yield { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 4 } } } } as unknown as SDKMessage;
+      yield {
+        type: "stream_event",
+        event: { type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 1 } },
+      } as unknown as SDKMessage;
+      yield { type: "stream_event", event: { type: "message_stop" } } as unknown as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "" } as unknown as SDKMessage;
+    }
+    return createMockQueryHandle(run());
+  };
+  const manager = new SdkSessionManager({
+    queryFn: mockQuery,
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+  const events: ProviderEvent[] = [];
+  try {
+    await manager.stream(
+      sdkParams(),
+      { transport: "sdk" },
+      (evs) => {
+        events.push(...evs);
+      },
+      new AbortController().signal,
+    );
+  } finally {
+    manager.closeAll();
+  }
+  const finished = events.filter((e) => e.type === "message_finished");
+  expect(finished).toHaveLength(1);
+  expect(finished[0]).toMatchObject({ finish: "refusal" });
+});
