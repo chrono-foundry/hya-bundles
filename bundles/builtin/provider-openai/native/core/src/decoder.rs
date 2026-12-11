@@ -37,20 +37,24 @@ impl PartAsm {
 
 use crate::codec::wire::ToolAsm;
 
+/// A message content part: `(output_index, content_index)`.
+type TextKey = (usize, usize);
+
 /// Stateful decoder for OpenAI Responses (and Grok typed-terminal) SSE events.
 pub struct OpenAiResponsesDecoder {
     session: SessionId,
     message: MessageId,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning: BTreeMap<usize, PartAsm>,
-    text: BTreeMap<usize, PartAsm>,
+    /// Text parts keyed by `(output_index, content_index)`.
+    text: BTreeMap<TextKey, PartAsm>,
     tools: BTreeMap<usize, ToolAsm>,
     usage: TokenUsage,
     saw_tool_call: bool,
     /// The output carried a refusal (streamed or as a content part).
     saw_refusal: bool,
-    /// Output indexes whose refusal text was already streamed.
-    streamed_refusals: BTreeSet<usize>,
+    /// Content parts whose refusal text was already streamed.
+    streamed_refusals: BTreeSet<TextKey>,
     finished: bool,
 }
 
@@ -300,10 +304,13 @@ impl OpenAiResponsesDecoder {
         Ok(out)
     }
 
-    fn text_delta(&mut self, index: usize, delta: &str) -> Vec<Event> {
+    fn text_delta(&mut self, key: TextKey, delta: &str) -> Vec<Event> {
         let (session, message) = (self.session, self.message);
-        let entry = self.text.entry(index).or_insert_with(PartAsm::new);
+        let entry = self.text.entry(key).or_insert_with(PartAsm::new);
         let mut out = Vec::new();
+        if entry.ended {
+            return out;
+        }
         if !entry.started {
             entry.started = true;
             out.push(Event::TextStart {
@@ -323,9 +330,9 @@ impl OpenAiResponsesDecoder {
         out
     }
 
-    fn text_done(&mut self, index: usize) -> Vec<Event> {
+    fn text_done(&mut self, key: TextKey) -> Vec<Event> {
         let (session, message) = (self.session, self.message);
-        let entry = self.text.entry(index).or_insert_with(PartAsm::new);
+        let entry = self.text.entry(key).or_insert_with(PartAsm::new);
         let mut out = Vec::new();
         if !entry.started {
             entry.started = true;
@@ -347,22 +354,22 @@ impl OpenAiResponsesDecoder {
     }
 
     /// `response.refusal.delta`: stream the refusal as assistant text.
-    fn refusal_delta(&mut self, index: usize, delta: &str) -> Vec<Event> {
+    fn refusal_delta(&mut self, key: TextKey, delta: &str) -> Vec<Event> {
         self.saw_refusal = true;
         if !delta.is_empty() {
-            self.streamed_refusals.insert(index);
+            self.streamed_refusals.insert(key);
         }
-        self.text_delta(index, delta)
+        self.text_delta(key, delta)
     }
 
     /// `response.refusal.done`: emit its full text unless deltas carried it.
-    fn refusal_done(&mut self, index: usize, refusal: &str) -> Vec<Event> {
+    fn refusal_done(&mut self, key: TextKey, refusal: &str) -> Vec<Event> {
         let mut out = Vec::new();
-        if !self.streamed_refusals.contains(&index) {
-            out.extend(self.refusal_delta(index, refusal));
+        if !self.streamed_refusals.contains(&key) {
+            out.extend(self.refusal_delta(key, refusal));
         }
         self.saw_refusal = true;
-        out.extend(self.text_done(index));
+        out.extend(self.text_done(key));
         out
     }
 
@@ -377,7 +384,7 @@ impl OpenAiResponsesDecoder {
                 continue;
             }
             let content = item.get("content").and_then(Value::as_array);
-            for part in content.into_iter().flatten() {
+            for (content_index, part) in content.into_iter().flatten().enumerate() {
                 if part.get("type").and_then(Value::as_str) != Some("refusal") {
                     continue;
                 }
@@ -386,7 +393,7 @@ impl OpenAiResponsesDecoder {
                     .get("refusal")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if text.is_empty() || self.streamed_refusals.contains(&index) {
+                if text.is_empty() || self.streamed_refusals.contains(&(index, content_index)) {
                     continue;
                 }
                 let part = PartId::new();
@@ -419,7 +426,7 @@ impl OpenAiResponsesDecoder {
             .any(|(_, entry)| entry.started)
             || self
                 .text
-                .range(after.clone())
+                .range((index + 1, 0)..)
                 .any(|(_, entry)| entry.started)
             || self.tools.range(after).any(|(_, entry)| entry.started)
     }
@@ -455,7 +462,7 @@ impl OpenAiResponsesDecoder {
             // The kernel records text at `TextEnd`: end earlier open text
             // first, so it is not recorded after this reasoning.
             let (session, message) = (self.session, self.message);
-            for entry in self.text.range_mut(..index).map(|(_, entry)| entry) {
+            for entry in self.text.range_mut(..(index, 0)).map(|(_, entry)| entry) {
                 if entry.started && !entry.ended {
                     entry.ended = true;
                     out.push(Event::TextEnd {
@@ -519,6 +526,7 @@ struct StreamFrame<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<std::borrow::Cow<'a, str>>,
     output_index: Option<usize>,
+    content_index: Option<usize>,
     summary_index: Option<usize>,
     #[serde(borrow)]
     delta: Option<std::borrow::Cow<'a, str>>,
@@ -542,6 +550,7 @@ impl Decoder for OpenAiResponsesDecoder {
         }
         let frame: StreamFrame<'_> = serde_json::from_str(data)?;
         let index = frame.output_index.unwrap_or_default();
+        let text_key = (index, frame.content_index.unwrap_or_default());
         let delta = frame.delta.as_deref().unwrap_or_default();
         let out = match frame.kind.as_deref().unwrap_or_default() {
             "response.reasoning_summary_part.added" => {
@@ -576,11 +585,11 @@ impl Decoder for OpenAiResponsesDecoder {
                 }
             }
             "response.function_call_arguments.delta" => self.tool_delta(index, delta),
-            "response.output_text.delta" => self.text_delta(index, delta),
-            "response.output_text.done" => self.text_done(index),
-            "response.refusal.delta" => self.refusal_delta(index, delta),
+            "response.output_text.delta" => self.text_delta(text_key, delta),
+            "response.output_text.done" => self.text_done(text_key),
+            "response.refusal.delta" => self.refusal_delta(text_key, delta),
             "response.refusal.done" => {
-                self.refusal_done(index, frame.refusal.as_deref().unwrap_or_default())
+                self.refusal_done(text_key, frame.refusal.as_deref().unwrap_or_default())
             }
             "response.completed" => {
                 let event: Value = serde_json::from_str(data)?;
@@ -682,7 +691,7 @@ fn removed_reasoning_reasons(event: &Value) -> Vec<&str> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_bundle_sdk::{Event, FinishReason, MessageId, SessionId};
+    use hya_bundle_sdk::{Event, FinishReason, MessageId, PartId, SessionId};
     use serde_json::json;
 
     use super::{OpenAiResponsesDecoder, removed_reasoning_reasons};
@@ -735,6 +744,75 @@ mod tests {
                 "output": [refusal_message("I can't help with that.")]}}),
         ]);
         assert_eq!(text, "I can't help with that.");
+        assert_eq!(finish, FinishReason::Refusal);
+    }
+
+    #[test]
+    fn refusal_after_output_text_in_one_message_is_its_own_part() {
+        let frames = [
+            json!({"type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "message", "role": "assistant", "content": []}}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+                "delta": "Partial "}),
+            json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0,
+                "text": "Partial "}),
+            json!({"type": "response.refusal.delta", "output_index": 0, "content_index": 1,
+                "delta": "I cannot help with that."}),
+            json!({"type": "response.refusal.done", "output_index": 0, "content_index": 1,
+                "refusal": "I cannot help with that."}),
+            json!({"type": "response.completed", "response": {"status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "Partial "},
+                {"type": "refusal", "refusal": "I cannot help with that."},
+            ]}]}}),
+        ];
+        let mut decoder = OpenAiResponsesDecoder::new(SessionId::new(), MessageId::new(), None);
+        let mut events = Vec::new();
+        for frame in &frames {
+            events.extend(decoder.push(&frame.to_string()).unwrap());
+        }
+        let parts: Vec<(&str, PartId, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::TextStart { part, .. } => Some(("start", *part, String::new())),
+                Event::TextDelta { part, delta, .. } => Some(("delta", *part, delta.clone())),
+                Event::TextEnd { part, .. } => Some(("end", *part, String::new())),
+                _ => None,
+            })
+            .collect();
+        let kinds: Vec<&str> = parts.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            ["start", "delta", "end", "start", "delta", "end"],
+            "{events:?}"
+        );
+        assert!(parts[..3].iter().all(|(_, part, _)| *part == parts[0].1));
+        assert!(parts[3..].iter().all(|(_, part, _)| *part == parts[3].1));
+        assert_ne!(parts[0].1, parts[3].1);
+        assert_eq!(parts[1].2, "Partial ");
+        assert_eq!(parts[4].2, "I cannot help with that.");
+
+        let (text, finish) = decode(&frames);
+        assert_eq!(text, "Partial I cannot help with that.");
+        assert_eq!(finish, FinishReason::Refusal);
+    }
+
+    #[test]
+    fn streamed_and_terminal_refusal_parts_in_one_message_each_appear_once() {
+        let (text, finish) = decode(&[
+            json!({"type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "message", "role": "assistant", "content": []}}),
+            json!({"type": "response.refusal.delta", "output_index": 0, "content_index": 0,
+                "delta": "First."}),
+            json!({"type": "response.refusal.done", "output_index": 0, "content_index": 0,
+                "refusal": "First."}),
+            json!({"type": "response.completed", "response": {"status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [
+                {"type": "refusal", "refusal": "First."},
+                {"type": "refusal", "refusal": " Second."},
+            ]}]}}),
+        ]);
+        assert_eq!(text, "First. Second.");
         assert_eq!(finish, FinishReason::Refusal);
     }
 
