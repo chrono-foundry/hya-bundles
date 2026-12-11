@@ -1601,3 +1601,95 @@ describe("SDK child env binding for base_url and headers", () => {
     }
   });
 });
+
+describe("SDK transport empty-turn handling (#25)", () => {
+  const messageStart = {
+    type: "stream_event",
+    event: {
+      type: "message_start",
+      message: {
+        usage: { input_tokens: 3, cache_read_input_tokens: 31713, cache_creation_input_tokens: 226133 },
+      },
+    },
+  };
+
+  async function runTurn(frames: unknown[]): Promise<{ events: ProviderEvent[]; error?: unknown; closed: boolean }> {
+    let closed = false;
+    const mockQuery: SdkQueryFn = () => {
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        for (const frame of frames) yield frame as SDKMessage;
+      }
+      return createMockQueryHandle(run(), {
+        onClose: () => {
+          closed = true;
+        },
+      });
+    };
+    const manager = new SdkSessionManager({
+      queryFn: mockQuery,
+      executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+    });
+    const events: ProviderEvent[] = [];
+    let error: unknown;
+    try {
+      await manager.stream(
+        sdkParams(),
+        { transport: "sdk" },
+        (evs) => {
+          events.push(...evs);
+        },
+        new AbortController().signal,
+      );
+    } catch (err) {
+      error = err;
+    } finally {
+      manager.closeAll();
+    }
+    return { events, error, closed };
+  }
+
+  test("iterator end without result and without message_stop is a stream_interrupted ProviderError", async () => {
+    const { events, error, closed } = await runTurn([messageStart]);
+    expect(error).toMatchObject({ name: "ProviderError", kind: "stream_interrupted" });
+    expect(events.some((e) => e.type === "message_finished")).toBe(false);
+    expect(closed).toBe(true);
+  });
+
+  test("successful result with no content and no stop_reason is a stream_interrupted ProviderError", async () => {
+    const { events, error, closed } = await runTurn([
+      messageStart,
+      { type: "result", subtype: "success", is_error: false, result: "" },
+    ]);
+    expect(error).toMatchObject({ name: "ProviderError", kind: "stream_interrupted" });
+    expect(events.some((e) => e.type === "message_finished")).toBe(false);
+    expect(closed).toBe(true);
+  });
+
+  test("genuine empty end_turn with a stop_reason still finishes as stop", async () => {
+    const { events, error } = await runTurn([
+      messageStart,
+      {
+        type: "stream_event",
+        event: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+      },
+      { type: "stream_event", event: { type: "message_stop" } },
+      { type: "result", subtype: "success", is_error: false, result: "" },
+    ]);
+    expect(error).toBeUndefined();
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "stop" });
+  });
+
+  test("successful result with a stop_reason but no message_stop still finishes as stop", async () => {
+    const { events, error } = await runTurn([
+      messageStart,
+      { type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "end_turn" } } },
+      { type: "result", subtype: "success", is_error: false, result: "" },
+    ]);
+    expect(error).toBeUndefined();
+    const finished = events.filter((e) => e.type === "message_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ finish: "stop" });
+  });
+});

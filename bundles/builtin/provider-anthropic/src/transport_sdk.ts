@@ -1098,11 +1098,16 @@ export class SdkSessionManager {
         while (true) {
           const step = await nextWithAbort(ownedEntry.iterator, signal);
           if (step.done) {
-            if (!decoder.isFinished) {
-              const tail = decoder.finish();
-              if (tail.length > 0) await emit(tail);
-            }
             this.closeEntry(params.session, ownedEntry);
+            if (!decoder.isFinished) {
+              // The CLI exited without `message_stop` and without a `result`
+              // (e.g. its stream idle / first-byte timeout fired): fail the turn
+              // instead of recording a silent `stop`.
+              throw new ProviderError(
+                "stream_interrupted",
+                "Claude Agent SDK stream ended before the model finished the turn (no message_stop or result)",
+              );
+            }
             return;
           }
 
@@ -1181,6 +1186,12 @@ export class SdkSessionManager {
                   ...decoder.pushObject({ type: "message_stop" }),
                 ];
                 if (fallbackEvents.length > 0) await emit(fallbackEvents);
+              } else if (!decoder.hasContent && decoder.lastStopReason === undefined) {
+                this.closeEntry(params.session, ownedEntry);
+                throw new ProviderError(
+                  "stream_interrupted",
+                  "Claude Agent SDK returned a successful result with no content and no stop_reason",
+                );
               } else {
                 const tail = decoder.finish();
                 if (tail.length > 0) await emit(tail);
