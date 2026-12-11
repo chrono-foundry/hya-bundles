@@ -155,6 +155,7 @@ impl Protocol for OpenAiResponsesProtocol {
                     "name": tool.name.as_str(),
                     "description": tool.description,
                     "parameters": tool.input_schema,
+                    "strict": false,
                 })
             })
             .collect();

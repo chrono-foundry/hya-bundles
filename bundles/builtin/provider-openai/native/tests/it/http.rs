@@ -14,7 +14,7 @@ use futures::StreamExt as _;
 use hya_bundle_sdk::{
     AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, Part, PartId,
     PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage, ToolCallId, ToolName,
-    ToolPartState,
+    ToolPartState, ToolSchema,
 };
 use hya_provider_openai::OpenAiResponsesProtocol;
 use hya_provider_openai_core::codec::{
@@ -86,6 +86,64 @@ fn model_lists_use_model_resources() {
         .unwrap_err(),
         hya_provider_openai_core::codec::CatalogFailure::Schema
     );
+}
+
+#[tokio::test]
+async fn responses_sends_non_strict_function_tools() {
+    let response =
+        sse_ok(&[r#"data: {"type":"response.completed","response":{"status":"completed"}}"#]);
+    let (url, _, requests) = start_scripted_server(vec![response]).await;
+    let provider = route("openai", &url, Some("token".into()), ["model".into()]).unwrap();
+    let schemas = [
+        (
+            "read",
+            json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "limit": {"type": ["integer", "null"]}},
+                "required": ["path"],
+            }),
+        ),
+        (
+            "search",
+            json!({
+                "type": "object",
+                "properties": {"query": {"$ref": "#/$defs/Query"}},
+                "required": ["query"],
+                "$defs": {"Query": {"type": "object", "properties": {"text": {"type": "string"}}}},
+            }),
+        ),
+    ];
+    let mut request = req("openai/model");
+    request.tools = schemas
+        .iter()
+        .map(|(name, schema)| ToolSchema {
+            name: ToolName::new(*name),
+            description: format!("Run {name}"),
+            input_schema: schema.clone(),
+            output_schema: None,
+        })
+        .collect();
+
+    let events: Vec<_> = provider
+        .stream(request, SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].raw.starts_with("POST /responses HTTP/1.1\r\n"));
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), schemas.len());
+    for (tool, (name, schema)) in tools.iter().zip(schemas) {
+        assert_eq!(tool["type"], "function");
+        assert_eq!(tool["name"], name);
+        assert_eq!(tool["parameters"], schema);
+        assert_eq!(tool["strict"], false, "{name}");
+    }
 }
 
 #[tokio::test]

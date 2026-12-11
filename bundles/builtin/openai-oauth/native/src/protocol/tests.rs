@@ -79,6 +79,7 @@ fn request_shapes_tools_and_history_for_chatgpt_plan_usage() {
             "tools": [{
                 "type": "function", "name": "read", "description": "Read a file",
                 "parameters": {"type": "object"},
+                "strict": false,
             }],
         }])
     );
