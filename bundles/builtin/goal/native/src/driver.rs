@@ -331,14 +331,12 @@ pub async fn prepare_goal<'a>(
         )
         .await
         .is_ok_and(|reply| reply.message.present);
-    let evaluator: Arc<dyn GoalEvaluator + 'a> = if has_hook {
-        Arc::new(
-            PluginGoalEvaluator::new(runtime, Some(request.session))
-                .with_fallback(Arc::clone(&fallback)),
-        )
-    } else {
-        fallback
-    };
+    // A bus evaluator can be present even when no legacy hook is installed.
+    let evaluator = Arc::new(
+        PluginGoalEvaluator::new(runtime, Some(request.session))
+            .with_hook_enabled(has_hook)
+            .with_fallback(fallback),
+    );
 
     let caps = SafetyCaps {
         max_iterations: request.max_iterations,

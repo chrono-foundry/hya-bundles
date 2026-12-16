@@ -10,7 +10,11 @@ crate-type = ["rlib", "cdylib"]
 [lints]
 workspace = true
 
+[build-dependencies]
+serde_json = { workspace = true }
+
 [dependencies]
+hya-bundle-goal-evaluation = { workspace = true }
 hya-bundle-sdk = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
 async-trait = { workspace = true }

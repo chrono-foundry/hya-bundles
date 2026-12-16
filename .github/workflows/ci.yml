@@ -73,6 +73,12 @@ jobs:
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
+          # The published pin still predates the directory. Run the migration
+          # suite on layout 3 host overrides and once that SDK becomes the pin.
+          if [[ -f .abi-sdk-v3/crates/hya-bus/Cargo.toml ]]; then
+            bash tests/hya-bus/build.sh "$xtask" "$RUNNER_TEMP/goal-bus"
+            python3 scripts/test-goal-bus.py "$HYA_BIN" "$RUNNER_TEMP/goal-bus"
+          fi
           python3 scripts/test-providers-v3.py --hya "$HYA_BIN" --archives dist \
             --compaction-archive dist/hya--compaction-x86_64-unknown-linux-gnu.hyabundle
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --multi-agent

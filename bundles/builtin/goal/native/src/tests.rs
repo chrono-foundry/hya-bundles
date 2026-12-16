@@ -115,6 +115,11 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
     use hya_bundle_sdk::{Packet, SessionId};
 
     let host = TestHost::new(BUNDLE_ID);
+    #[cfg(hya_bus)]
+    host.script(
+        hya_bundle_sdk::dispatch::host::capability_directory::DISCOVER,
+        Err(hya_bundle_sdk::status::STATUS_NOT_FOUND.into()),
+    )?;
     let session = SessionId::new().to_string();
     host.script(
         turn_runner::RUN_TURN,
@@ -483,3 +488,6 @@ async fn goal_prefers_the_prepared_evaluator_skill_without_its_frontmatter() -> 
     );
     Ok(())
 }
+
+#[cfg(hya_bus)]
+mod bus;

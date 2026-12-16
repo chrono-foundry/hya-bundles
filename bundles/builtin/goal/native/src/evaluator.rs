@@ -1,5 +1,8 @@
 //! Independent goal evaluators (`ModelGoalEvaluator` and `PluginGoalEvaluator`)
-//! built strictly over [`HostRuntime`].
+//! built over the host's [`CallContext`].
+
+#[cfg(hya_bus)]
+mod via_bus;
 
 use std::sync::Arc;
 
@@ -20,7 +23,7 @@ pub const MALFORMED_VERDICT_REASON: &str = "evaluator returned malformed output"
 pub const PLUGIN_HOOK_ERROR_REASON: &str = "hya/goal:evaluate hook error";
 
 /// Local name of the hook point `hya/goal` declares for custom evaluators.
-pub const EVALUATE_HOOK_POINT: &str = "evaluate";
+pub const EVALUATE_HOOK_POINT: &str = hya_bundle_goal_evaluation::OPERATION;
 
 /// Full name other bundles implement: `hya/goal:evaluate`.
 pub const EVALUATE_HOOK: &str = "hya/goal:evaluate";
@@ -154,28 +157,33 @@ impl GoalEvaluator for ModelGoalEvaluator<'_> {
     }
 }
 
-/// Goal evaluator dispatched through [`HostRuntime::extension_registry`]'s
-/// `goal.evaluate` hook providers.
+/// Prefer a single authorized hya-bus evaluator for the current session.
 ///
-/// Mirrors [`ModelGoalEvaluator`]'s tolerance: a malformed provider reply or a
-/// failing provider chain degrades to a fallback evaluator (when configured) or
-/// a not-met [`Verdict`], so a broken evaluator consumes an iteration of the cap
-/// instead of aborting or looping forever.
+/// When no bus evaluator is visible, keep the existing ordered hook chain and
+/// its model fallback. Once a bus target is selected, errors propagate because
+/// another evaluator could repeat work or see the transcript unexpectedly.
 pub struct PluginGoalEvaluator<'a> {
     runtime: &'a CallContext<'a>,
     session: Option<SessionId>,
+    hook_enabled: bool,
     fallback: Option<Arc<dyn GoalEvaluator + 'a>>,
 }
 
 impl<'a> PluginGoalEvaluator<'a> {
-    /// Build an evaluator that dispatches `goal.evaluate` hooks through `runtime`.
+    /// Build an evaluator. Sessionless calls use the legacy hook chain.
     #[must_use]
     pub fn new(runtime: &'a CallContext<'a>, session: Option<SessionId>) -> Self {
         Self {
             runtime,
             session,
+            hook_enabled: true,
             fallback: None,
         }
+    }
+
+    pub(crate) fn with_hook_enabled(mut self, enabled: bool) -> Self {
+        self.hook_enabled = enabled;
+        self
     }
 
     /// Fall back to another [`GoalEvaluator`] (typically [`ModelGoalEvaluator`])
@@ -198,14 +206,29 @@ impl GoalEvaluator for PluginGoalEvaluator<'_> {
         if cancel.is_cancelled() {
             return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
         }
-        let hook_result = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
-            res = invoke_hook(self.runtime,
-                self.session,
-                EVALUATE_HOOK,
-                serde_json::json!(EvaluateHookInput { condition, transcript }),
-            ) => res,
+        let input = EvaluateHookInput {
+            condition,
+            transcript,
+        };
+        #[cfg(hya_bus)]
+        if self.session.is_some() {
+            let verdict = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+                result = via_bus::evaluate(self.runtime, &input) => result?,
+            };
+            if let Some(verdict) = verdict {
+                return Ok(verdict);
+            }
+        }
+        let hook_result = if self.hook_enabled {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+                res = invoke_hook(self.runtime, self.session, EVALUATE_HOOK, serde_json::json!(input)) => res,
+            }
+        } else {
+            Ok(None)
         };
         let hook_result = hook_result.map(|reply| {
             reply.and_then(|value| serde_json::from_value::<EvaluateHookReply>(value).ok())

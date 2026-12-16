@@ -54,6 +54,12 @@ impl BundleAuthor for Goal {
                 },
             )
             .into(),
+            // The same manifest must also load when built with the pinned SDK.
+            optional: vec![hya_bundle_sdk::wire::handshake::InterfaceRequirement {
+                interface: "hya.native.v3.host.CapabilityDirectory".into(),
+                min_revision: 1,
+                min_host_release: None,
+            }],
             exports: vec![
                 Export {
                     interface: "hya.native.v3.bundle.Driver".into(),

@@ -14,6 +14,8 @@ runtime:
     - { interface_id: 3, min_revision: 1 }
     - { interface_id: 4, min_revision: 1 }
     - { interface_id: 7, min_revision: 1 }
+  optional_interfaces:
+    - { interface_id: 16, min_revision: 1 }
   crate_dir: native
   capabilities:
     - services
@@ -50,5 +52,6 @@ cli:
         value_name: PROVIDER/MODEL
         help: >-
           Evaluator model for goal mode as `provider/model`. Overrides the
-          bundle config `goal.evaluator_model`; without either, the worker's
-          current model judges (unless a hook implements `hya/goal:evaluate`).
+          bundle config `goal.evaluator_model`. Goal prefers an authorized
+          hya-bus evaluator, then the `hya/goal:evaluate` hook. Model evaluation
+          defaults to the worker's current model.

@@ -1,0 +1,194 @@
+use super::*;
+use hya_bundle_goal_evaluation as contract;
+use hya_bundle_sdk::bus::{MAX_PAYLOAD, Spec};
+use hya_bundle_sdk::dispatch::host::capability_directory as dir;
+use hya_bundle_sdk::status::{
+    STATUS_DATA_LOSS, STATUS_FAILED_PRECONDITION, STATUS_NOT_FOUND, STATUS_PERMISSION_DENIED,
+    STATUS_RESOURCE_EXHAUSTED,
+};
+
+fn target(provider: &str) -> h::CapabilityMatch {
+    h::CapabilityMatch {
+        provider: provider.into(),
+        spec: Some(Spec {
+            namespace: contract::NAMESPACE.into(),
+            operation: contract::OPERATION.into(),
+            major: contract::MAJOR,
+            revision: contract::REVISION,
+            schema_sha256: contract::SCHEMA_SHA256.to_vec(),
+        }),
+    }
+}
+
+fn discover(host: &TestHost, providers: &[&str]) -> Result<(), CallError> {
+    host.script(
+        dir::DISCOVER,
+        Ok(Packet::new(h::DiscoverCapabilitiesResponse {
+            matches: providers.iter().map(|provider| target(provider)).collect(),
+            selected_index: (providers.len() == 1).then_some(0),
+        })),
+    )
+}
+
+fn respond(host: &TestHost, provider: &str, payload: &[u8]) -> Result<(), CallError> {
+    host.script(
+        dir::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(target(provider)),
+            payload: payload.to_vec(),
+        })),
+    )
+}
+
+#[test]
+fn announces_only_an_optional_directory() {
+    let desc = Goal::new().describe();
+    let requirement = hya_bundle_sdk::bus::requirement();
+    assert!(!desc.requires.contains(&requirement));
+    assert_eq!(desc.optional, [requirement]);
+}
+
+#[tokio::test]
+async fn prepared_session_discovers_evaluator_without_a_hook_or_model() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let session = SessionId::new();
+    worker_round(&host, session, "evidence")?;
+    discover(&host, &["test/a"])?;
+    respond(&host, "test/a", br#"{"met":true,"reason":"verified by A"}"#)?;
+    let request = GoalRunRequest {
+        session,
+        goal: "test".into(),
+        max_iterations: 1,
+        max_wall_clock_secs: 0,
+        agent: None,
+        model: None,
+        config: json!({}),
+    };
+    let ctx = host.context();
+    let driver = prepare_goal(&ctx, request, CancellationToken::new()).await?;
+    assert_eq!(
+        driver.await?,
+        DriverRunOutcome::Achieved {
+            iterations: 1,
+            reason: "verified by A".into(),
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_round_rediscovers_and_only_absence_permits_legacy_routing() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
+    let mut old_host = host.clone();
+    old_host.remove_interface(dir::ID);
+    let session = Some(SessionId::new());
+    let cancel = CancellationToken::new();
+    let ctx = host.context();
+    let old = old_host.context();
+    let evaluator = PluginGoalEvaluator::new(&ctx, session);
+
+    // The two ineligible calls must leave the first directory result untouched.
+    discover(&host, &["test/a"])?;
+    respond(&host, "test/a", br#"{"met":false,"reason":"A"}"#)?;
+    for legacy in [
+        PluginGoalEvaluator::new(&old, session),
+        PluginGoalEvaluator::new(&ctx, None),
+    ] {
+        assert_eq!(legacy.evaluate("goal", "", &cancel).await?.reason, "legacy");
+    }
+    assert_eq!(
+        evaluator.evaluate("goal", "", &cancel).await?,
+        Verdict {
+            met: false,
+            reason: "A".into()
+        },
+    );
+
+    host.script(dir::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    let large = "x".repeat(MAX_PAYLOAD + 1);
+    assert_eq!(
+        evaluator.evaluate("goal", &large, &cancel).await?.reason,
+        "legacy"
+    );
+
+    discover(&host, &["test/b"])?;
+    respond(&host, "test/b", br#"{"met":true,"reason":"B"}"#)?;
+    assert_eq!(evaluator.evaluate("goal", "", &cancel).await?.reason, "B");
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_and_invocation_errors_never_retry_via_hook_or_model() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    host.hook(EVALUATE_HOOK, json!({"met":true}));
+    model_reply(&host, r#"{"met":true}"#)?;
+    let ctx = host.context();
+    let evaluator = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()))
+        .with_fallback(Arc::new(ModelGoalEvaluator::new(&ctx, None)));
+    let cancel = CancellationToken::new();
+    let evaluate = || evaluator.evaluate("goal", "evidence", &cancel);
+    host.script(dir::DISCOVER, Err(STATUS_PERMISSION_DENIED.into()))?;
+    assert_eq!(evaluate().await.unwrap_err().code, STATUS_PERMISSION_DENIED);
+    discover(&host, &["test/a", "test/b"])?;
+    assert_eq!(
+        evaluate().await.unwrap_err().code,
+        STATUS_FAILED_PRECONDITION
+    );
+
+    for status in [STATUS_NOT_FOUND, STATUS_UNAVAILABLE, STATUS_CANCELLED] {
+        discover(&host, &["test/a"])?;
+        host.script(dir::INVOKE, Err(status.into()))?;
+        assert_eq!(evaluate().await.unwrap_err().code, status);
+    }
+    for (provider, reply) in [
+        ("test/a", r#"{"met":"yes"}"#),
+        ("test/a", r#"[true, "unexpected array"]"#),
+        ("test/b", r#"{"met":true}"#),
+    ] {
+        discover(&host, &["test/a"])?;
+        respond(&host, provider, reply.as_bytes())?;
+        assert_eq!(evaluate().await.unwrap_err().code, STATUS_DATA_LOSS);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_and_oversize_leave_invocation_unconsumed() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let ctx = host.context();
+    let evaluator = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let live = CancellationToken::new();
+    respond(&host, "test/a", br#"{"met":true}"#)?;
+    discover(&host, &["test/a"])?;
+    assert_eq!(
+        evaluator
+            .evaluate("goal", "", &cancelled)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_CANCELLED
+    );
+    for text in ["x".repeat(MAX_PAYLOAD + 1), "\n".repeat(MAX_PAYLOAD / 2)] {
+        assert_eq!(
+            evaluator
+                .evaluate("goal", &text, &live)
+                .await
+                .unwrap_err()
+                .code,
+            STATUS_RESOURCE_EXHAUSTED
+        );
+        discover(&host, &["test/a"])?;
+    }
+    let result = evaluator.evaluate("goal", "", &live).await?;
+    assert_eq!(
+        result,
+        Verdict {
+            met: true,
+            reason: String::new()
+        }
+    );
+    Ok(())
+}
