@@ -48,6 +48,12 @@ use team::{Team, TeamEvent};
 const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 /// How often an observed foreign turn is polled until it ends.
 const TURN_POLL: Duration = Duration::from_millis(100);
+/// Transient state key, on a team root, that tells the host whether the
+/// team still owes its lead a wake-up turn ([`team::Team::wake_pending`]).
+/// A prompt turn awaiting background work (`hya`
+/// `CreateTurnRequest.await_background_work`) stays open while it is `true`;
+/// `false` tells the host that no wake is pending.
+pub const BACKGROUND_WORK_KEY: &str = "background_work";
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -141,6 +147,11 @@ pub struct Supervisor {
     wait_acks: Mutex<HashMap<(SessionId, hya_bundle_sdk::ToolCallId), WaitAck>>,
     /// Handles Workflow released, by team root.
     released: Mutex<HashMap<SessionId, Vec<String>>>,
+    /// Team roots whose wake signal changed, for [`Self::publish_wakes`].
+    wake_changes: tokio::sync::mpsc::UnboundedSender<SessionId>,
+    wake_receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<SessionId>>>,
+    /// The [`BACKGROUND_WORK_KEY`] value last published for each root.
+    wakes_published: Mutex<HashMap<SessionId, bool>>,
     tasks: TaskTracker,
     stop: CancellationToken,
     me: Weak<Supervisor>,
@@ -150,6 +161,7 @@ impl Supervisor {
     /// An unstarted supervisor.
     #[must_use]
     pub fn new() -> Arc<Self> {
+        let (wake_changes, wake_receiver) = tokio::sync::mpsc::unbounded_channel();
         Arc::new_cyclic(|me| Self {
             host: RwLock::new(None),
             owner: RwLock::new(None),
@@ -172,6 +184,9 @@ impl Supervisor {
             wait_stalls: Mutex::new(HashMap::new()),
             wait_acks: Mutex::new(HashMap::new()),
             released: Mutex::new(HashMap::new()),
+            wake_changes,
+            wake_receiver: Mutex::new(Some(wake_receiver)),
+            wakes_published: Mutex::new(HashMap::new()),
             tasks: TaskTracker::new(),
             stop: CancellationToken::new(),
             me: me.clone(),
@@ -280,6 +295,13 @@ impl Supervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&host));
         self.tasks
             .spawn(Self::run_bus(self.me.clone(), self.stop.clone(), bus));
+        if let Some(changes) = lock(&self.wake_receiver).take() {
+            self.tasks.spawn(Self::publish_wakes(
+                self.me.clone(),
+                self.stop.clone(),
+                changes,
+            ));
+        }
         self.recover(host.as_ref(), owner).await
     }
 
@@ -339,6 +361,7 @@ impl Supervisor {
         {
             tracing::error!("resident tasks still running at the drain deadline");
         }
+        self.withdraw_wakes().await;
         *self
             .host
             .write()
@@ -372,6 +395,85 @@ impl Supervisor {
                     }
                     break;
                 }
+            }
+        }
+    }
+
+    /// The wake signal of team root `root` changed.
+    pub(crate) fn signal_wake(&self, root: SessionId) {
+        let _ = self.wake_changes.send(root);
+    }
+
+    /// Publish each changed team root's wake signal as its
+    /// [`BACKGROUND_WORK_KEY`] transient state, in order. The value comes
+    /// from the root's live team when it is published, so a retired or
+    /// killed generation never overrides the one that replaced it.
+    async fn publish_wakes(
+        me: Weak<Self>,
+        stop: CancellationToken,
+        mut changes: tokio::sync::mpsc::UnboundedReceiver<SessionId>,
+    ) {
+        let mut roots = Vec::new();
+        loop {
+            let root = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                root = changes.recv() => root,
+            };
+            let Some(root) = root else { break };
+            roots.push(root);
+            while let Ok(root) = changes.try_recv() {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+            let Some(supervisor) = me.upgrade() else {
+                break;
+            };
+            for root in roots.drain(..) {
+                supervisor.publish_wake(root).await;
+            }
+        }
+    }
+
+    async fn publish_wake(&self, root: SessionId) {
+        let pending = self
+            .team(root)
+            .is_some_and(|team| team.wake.load(Ordering::Acquire));
+        if lock(&self.wakes_published).insert(root, pending) == Some(pending) {
+            return;
+        }
+        let Ok(host) = self.host() else { return };
+        if let Err(error) = host
+            .bundle_storage()
+            .set_transient_state(
+                crate::model::BUNDLE_ID,
+                root,
+                BACKGROUND_WORK_KEY,
+                Some(serde_json::json!(pending)),
+            )
+            .await
+        {
+            lock(&self.wakes_published).remove(&root);
+            tracing::warn!(%root, %error, "team wake signal not published");
+        }
+    }
+
+    /// Withdraw every published wake signal at stop: a stopped supervisor
+    /// wakes no lead, and whatever replaces it publishes its own.
+    async fn withdraw_wakes(&self) {
+        let Ok(host) = self.host() else { return };
+        let roots: Vec<SessionId> = lock(&self.wakes_published)
+            .drain()
+            .map(|(root, _)| root)
+            .collect();
+        for root in roots {
+            if let Err(error) = host
+                .bundle_storage()
+                .set_transient_state(crate::model::BUNDLE_ID, root, BACKGROUND_WORK_KEY, None)
+                .await
+            {
+                tracing::warn!(%root, %error, "team wake signal not withdrawn");
             }
         }
     }
@@ -532,6 +634,9 @@ impl Supervisor {
         if !lock(&self.foreign_turns).insert(session) {
             return;
         }
+        if let Some(team) = self.team_with_member(session) {
+            team.refresh_wake();
+        }
         let me = self.me.clone();
         let stop = self.stop.clone();
         self.tasks.spawn(async move {
@@ -600,6 +705,8 @@ impl Supervisor {
         ));
         self.tasks.spawn(Arc::clone(&team).run_events(receiver));
         team.install_main();
+        // Publish `false` at once: the host then trusts this team's signal.
+        self.signal_wake(root);
         let initial = team.clone();
         self.tasks
             .spawn(async move { initial.publish_mark().await });
@@ -651,11 +758,13 @@ impl Supervisor {
         let (root, _) = lineage(host.as_ref(), session).await?;
         let team = self.team_for(root);
         {
-            let state = team.lock();
+            let mut state = team.lock();
             if state.root_driver.runs.load(Ordering::Acquire) == 0 && !self.turn_active(root) {
                 state.root_driver.autonomous.store(false, Ordering::Release);
             }
             state.root_driver.runs.fetch_add(1, Ordering::AcqRel);
+            // The driver blocks the lead's wake-ups.
+            state.touch();
         }
         Ok(RootDriverActivity(team))
     }

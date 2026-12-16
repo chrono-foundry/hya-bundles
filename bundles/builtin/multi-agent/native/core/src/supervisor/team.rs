@@ -1,7 +1,7 @@
 //! One team's slots, budgets, quiescence, and user stops.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -373,11 +373,58 @@ impl TeamEvent {
     }
 }
 
+/// [`Team::lock`]'s guard. Dropping a guard that changed the team (or was
+/// [`touched`](Self::touch)) re-evaluates [`Team::wake_pending`], so the
+/// published `background_work` signal follows every state change.
+pub(crate) struct TeamGuard<'a> {
+    team: &'a Team,
+    state: MutexGuard<'a, TeamCore>,
+    changed: bool,
+}
+
+impl TeamGuard<'_> {
+    /// Re-evaluate the wake signal on drop although nothing in the team
+    /// changed: a turn this team waits on started or ended.
+    pub(crate) fn touch(&mut self) {
+        self.changed = true;
+    }
+}
+
+impl std::ops::Deref for TeamGuard<'_> {
+    type Target = TeamCore;
+    fn deref(&self) -> &TeamCore {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for TeamGuard<'_> {
+    fn deref_mut(&mut self) -> &mut TeamCore {
+        self.changed = true;
+        &mut self.state
+    }
+}
+
+impl Drop for TeamGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            let pending = self.team.wake_pending(&self.state);
+            if self.team.wake.swap(pending, Ordering::AcqRel) != pending
+                && let Some(supervisor) = self.team.supervisor()
+            {
+                supervisor.signal_wake(self.team.root);
+            }
+        }
+    }
+}
+
 /// A team: its root, slots, and cancellation.
 pub(crate) struct Team {
     pub(crate) root: SessionId,
     pub(crate) cancel: CancellationToken,
     pub(crate) wait_notify: Arc<Notify>,
+    /// [`Self::wake_pending`] as of the last change, published by the
+    /// supervisor as the root's `background_work` transient state.
+    pub(crate) wake: AtomicBool,
     state: Mutex<TeamCore>,
     pub(crate) supervisor: Weak<Supervisor>,
     pub(crate) tasks: TaskTracker,
@@ -428,6 +475,7 @@ impl Team {
             root,
             cancel: CancellationToken::new(),
             wait_notify: Arc::new(Notify::new()),
+            wake: AtomicBool::new(false),
             state: Mutex::new(TeamCore {
                 slots: HashMap::new(),
                 busy: 0,
@@ -453,8 +501,59 @@ impl Team {
         self.wait_notify.notify_waiters();
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, TeamCore> {
-        lock(&self.state)
+    pub(crate) fn lock(&self) -> TeamGuard<'_> {
+        TeamGuard {
+            team: self,
+            state: lock(&self.state),
+            changed: false,
+        }
+    }
+
+    /// Re-evaluate the wake signal after a turn this team watches started
+    /// or ended outside the team lock.
+    pub(crate) fn refresh_wake(&self) {
+        self.lock().touch();
+    }
+
+    /// Whether this team still owes its lead a wake-up turn, or runs work
+    /// that can lead to one: a slot runs or owes a turn, mail or a report
+    /// is on its way, a member is ending, or the lead's own turn holds back
+    /// a synthesis that its end fires ([`Self::maybe_fire_quiescence`]).
+    /// Work that never runs (a user-stopped slot, a blocked lead) does not
+    /// count. The host keeps a turn awaiting background work open while
+    /// this holds (`hya` `CreateTurnRequest.await_background_work`).
+    pub(crate) fn wake_pending(&self, state: &TeamCore) -> bool {
+        if state.phase.killed() {
+            return false;
+        }
+        if state.busy != 0 || state.queued_wakes != 0 || !state.routing_mail.is_empty() {
+            return true;
+        }
+        let Some(supervisor) = self.supervisor() else {
+            return false;
+        };
+        let lead_blocked = state.lead_failed
+            || state.root_driver.runs.load(Ordering::Acquire) != 0
+            || !state.root_driver.autonomous.load(Ordering::Acquire);
+        let mut lead_stopped = false;
+        for (session, slot) in &state.slots {
+            if slot.is_main {
+                lead_stopped = slot.user_stopped;
+                if slot.has_work() && !lead_blocked && !slot.user_stopped {
+                    return true;
+                }
+            } else if supervisor.turn_active(*session)
+                || slot.report.is_some()
+                || slot.ending.is_some()
+                || (slot.has_work() && !slot.user_stopped)
+            {
+                return true;
+            }
+        }
+        !lead_blocked
+            && !lead_stopped
+            && state.work_seq != state.last_synth_work_seq
+            && supervisor.turn_active(self.root)
     }
 
     pub(crate) fn supervisor(&self) -> Option<Arc<Supervisor>> {
