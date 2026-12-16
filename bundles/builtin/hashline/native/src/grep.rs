@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::closed_obj_schema;
@@ -72,6 +73,7 @@ struct GrepInput {
 /// Public native Grep adapter backed by the registry's shared hashline runtime.
 pub struct GrepTool {
     runtime: Arc<HashlineRuntime>,
+    budget: SearchBudget,
 }
 
 impl GrepTool {
@@ -84,7 +86,10 @@ impl GrepTool {
     /// A Grep adapter that records snapshots in `runtime` after rendering.
     #[must_use]
     pub(crate) fn with_runtime(runtime: Arc<HashlineRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            budget: SearchBudget::DEFAULT,
+        }
     }
 }
 
@@ -93,6 +98,7 @@ impl Default for GrepTool {
     fn default() -> Self {
         Self {
             runtime: Arc::new(HashlineRuntime::new()),
+            budget: SearchBudget::DEFAULT,
         }
     }
 }
@@ -206,12 +212,20 @@ impl GrepTool {
             glob: input.glob,
             matcher,
             limit,
+            budget: self.budget,
             cancel: ctx.cancel.clone(),
             authorize,
         })
         .await?;
         check_cancel(ctx)?;
 
+        // Lead the warnings so the shared count and byte caps never drop it.
+        let stop_note = search
+            .stopped
+            .map(|stop| stop_notice(stop, search.searched_files, self.budget));
+        if let Some(note) = &stop_note {
+            search.warnings.insert(0, note.clone());
+        }
         if let Some(note) = &context_note {
             search.warnings.insert(0, note.clone());
         }
@@ -220,6 +234,7 @@ impl GrepTool {
                 &input.pattern,
                 search.warnings,
                 context_note.as_deref(),
+                stop_note.as_deref(),
             ));
         }
 
@@ -234,9 +249,11 @@ impl GrepTool {
         let mut pending_snapshots: VecDeque<(PathBuf, String)> = VecDeque::new();
         let mut pending_snapshot_bytes = 0usize;
 
-        for (path, match_lines) in search.matches {
+        let matched_paths = search.matches.keys().cloned().collect::<Vec<_>>();
+        let allowed = files_allowed(ctx, &matched_paths, !is_directory).await?;
+        for ((path, match_lines), allowed) in search.matches.into_iter().zip(allowed) {
             check_cancel(ctx)?;
-            if !file_allowed(ctx, &path, !is_directory).await? {
+            if !allowed {
                 continue;
             }
             let kind = match classify_file(&path).await {
@@ -300,6 +317,10 @@ impl GrepTool {
                 limit,
             );
             summary_with_file.push_str(DISPLAY_TRUNCATION_NOTICE);
+            if let Some(note) = &stop_note {
+                summary_with_file.push(' ');
+                summary_with_file.push_str(note);
+            }
             if output_bytes
                 .saturating_add(group_separator)
                 .saturating_add(group_text.len())
@@ -369,6 +390,10 @@ impl GrepTool {
         if display_truncated {
             summary.push_str(DISPLAY_TRUNCATION_NOTICE);
         }
+        if let Some(note) = &stop_note {
+            summary.push(' ');
+            summary.push_str(note);
+        }
         if let Some(note) = &context_note {
             summary.push_str(&format!(" ({note})"));
         }
@@ -388,6 +413,9 @@ impl GrepTool {
         });
         if display_truncated {
             metadata["displayTruncated"] = json!(true);
+        }
+        if stop_note.is_some() {
+            metadata["incomplete"] = json!(true);
         }
         let warnings = bound_warnings(warnings);
         if !warnings.is_empty() {
@@ -470,23 +498,36 @@ fn validate_glob_pattern(pattern: Option<&str>) -> Result<(), ToolError> {
 }
 
 /// Return the stable no-match result envelope, including bounded traversal warnings.
-fn no_matches(pattern: &str, warnings: Vec<String>, context_note: Option<&str>) -> Value {
+fn no_matches(
+    pattern: &str,
+    warnings: Vec<String>,
+    context_note: Option<&str>,
+    stop_note: Option<&str>,
+) -> Value {
     let mut metadata = json!({
         "matches": 0,
         "files": 0,
         "truncated": false,
         "display": { "groups": [] },
     });
+    if stop_note.is_some() {
+        metadata["incomplete"] = json!(true);
+    }
     let warnings = bound_warnings(warnings);
     if !warnings.is_empty() {
         metadata["warnings"] = json!(warnings);
     }
+    let mut output = format!("No matches found for {pattern}.");
+    if let Some(note) = stop_note {
+        output.push(' ');
+        output.push_str(note);
+    }
+    if let Some(note) = context_note {
+        output.push_str(&format!(" ({note})"));
+    }
     json!({
         "title": pattern,
-        "output": match context_note {
-            Some(note) => format!("No matches found for {pattern}. ({note})"),
-            None => format!("No matches found for {pattern}."),
-        },
+        "output": output,
         "metadata": metadata,
         "matches": [],
         "total": 0,
@@ -514,6 +555,35 @@ fn check_cancel(ctx: &ToolContext<'_, '_>) -> Result<(), ToolError> {
     }
 }
 
+/// Wall-clock budget for one search worker; on expiry the partial result is returned.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(20);
+/// Maximum candidate files one search examines before returning a partial result.
+const MAX_SEARCHED_FILES: usize = 50_000;
+/// Candidate files authorized together in one host permission round trip.
+const AUTHORIZATION_BATCH: usize = 64;
+/// Lines scanned between wall-clock deadline checks inside one file.
+const DEADLINE_CHECK_LINES: usize = 1024;
+
+/// Resource bounds for one search worker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchBudget {
+    /// Wall-clock time the worker may spend before returning partial results.
+    deadline: Duration,
+    /// Candidate files the worker may examine before returning partial results.
+    max_files: usize,
+}
+
+impl SearchBudget {
+    /// Production bounds applied to every model-initiated search.
+    pub(crate) const DEFAULT: Self = Self {
+        deadline: SEARCH_DEADLINE,
+        max_files: MAX_SEARCHED_FILES,
+    };
+}
+
+/// Paths submitted together for read authorization and the per-path decisions.
+type AuthorizeRequest = (Vec<PathBuf>, oneshot::Sender<Vec<bool>>);
+
 /// Native blocking-search request transferred to the worker thread.
 struct SearchRequest {
     search_root: PathBuf,
@@ -523,8 +593,9 @@ struct SearchRequest {
     glob: Option<String>,
     matcher: Regex,
     limit: usize,
+    budget: SearchBudget,
     cancel: CancellationToken,
-    authorize: mpsc::Sender<(PathBuf, oneshot::Sender<bool>)>,
+    authorize: mpsc::Sender<AuthorizeRequest>,
 }
 
 /// Search output retaining only the bounded match events and deterministic paths.
@@ -533,6 +604,57 @@ struct SearchResult {
     total: usize,
     truncated: bool,
     warnings: Vec<String>,
+    /// Candidate files examined, including files the host policy denied.
+    searched_files: usize,
+    /// Budget that ended the traversal before every candidate was examined.
+    stopped: Option<SearchStop>,
+}
+
+impl SearchResult {
+    /// Empty result for a new search.
+    fn new() -> Self {
+        Self {
+            matches: BTreeMap::new(),
+            total: 0,
+            truncated: false,
+            warnings: Vec::new(),
+            searched_files: 0,
+            stopped: None,
+        }
+    }
+}
+
+/// Budget that ended a search before it examined every candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchStop {
+    /// The wall-clock deadline expired.
+    Deadline,
+    /// The candidate-file budget was exhausted.
+    FileBudget,
+}
+
+/// Explain an early stop to the model, including how to avoid it.
+fn stop_notice(stop: SearchStop, searched_files: usize, budget: SearchBudget) -> String {
+    let file_word = if searched_files == 1 { "file" } else { "files" };
+    let reason = match stop {
+        SearchStop::Deadline => format!(
+            "the {}s time limit",
+            budget.deadline.as_secs_f64().ceil() as u64
+        ),
+        SearchStop::FileBudget => format!("the {}-file limit", budget.max_files),
+    };
+    format!(
+        "Search stopped early at {reason} after examining {searched_files} {file_word}; \
+results are incomplete and more matches may exist. Narrow `path` to a smaller directory \
+or add a `glob` filter."
+    )
+}
+
+/// Whether a traversal should keep visiting candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Stop,
 }
 
 /// Blocking worker failure that remains content-free at the Tool boundary.
@@ -547,38 +669,91 @@ static SCAN_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
     Semaphore::new(cpus.min(8))
 });
 
-async fn file_allowed(
+/// Decide whether the host's read policy allows each path.
+///
+/// Every path is checked as spelled and, when it resolves elsewhere, again at
+/// its canonical location. Both stages are sent as one multi-effect host
+/// request each; the host evaluates every effect independently, so each
+/// decision equals that of a separate per-file check.
+///
+/// # Parameters
+/// - `ctx`: Invocation whose authority evaluates the reads.
+/// - `paths`: Candidate files.
+/// - `explicit`: Whether the caller named this file directly, allowing a prompt.
+///
+/// # Returns
+/// One decision per path in input order, or the first non-permission failure.
+async fn files_allowed(
     ctx: &ToolContext<'_, '_>,
-    path: &Path,
+    paths: &[PathBuf],
     explicit: bool,
-) -> Result<bool, ToolError> {
-    let check = |path: &Path| {
-        ctx.check_permission(Action::Read, Resource::Path(display_path(path)), explicit)
-    };
-    match check(path).await {
-        Ok(()) => {}
-        Err(ToolError::Permission(_)) => return Ok(false),
-        Err(error) => return Err(error),
+) -> Result<Vec<bool>, ToolError> {
+    let mut allowed = vec![false; paths.len()];
+    let first = ctx
+        .check_permissions(
+            Action::Read,
+            paths
+                .iter()
+                .map(|path| Resource::Path(display_path(path)))
+                .collect(),
+            explicit,
+        )
+        .await?;
+    let mut granted = Vec::new();
+    for (index, decision) in first.into_iter().enumerate() {
+        match decision {
+            Ok(()) => granted.push(index),
+            Err(ToolError::Permission(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
-    let canonical = match tokio::fs::canonicalize(path).await {
-        Ok(path) => path,
-        Err(_) => return Ok(false),
-    };
-    if canonical == path {
-        return Ok(true);
+    if granted.is_empty() {
+        return Ok(allowed);
     }
-    match check(&canonical).await {
-        Ok(()) => Ok(true),
-        Err(ToolError::Permission(_)) => Ok(false),
-        Err(error) => Err(error),
+    let lexical = granted
+        .iter()
+        .filter_map(|index| paths.get(*index).cloned())
+        .collect::<Vec<_>>();
+    let canonical = tokio::task::spawn_blocking(move || {
+        lexical
+            .iter()
+            .map(|path| fs::canonicalize(path).ok())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| ToolError::Other(format!("grep permission worker failed: {error}")))?;
+    let mut resolved = Vec::new();
+    let mut resolved_index = Vec::new();
+    for (index, canonical) in granted.into_iter().zip(canonical) {
+        let Some(canonical) = canonical else {
+            continue;
+        };
+        if paths.get(index) == Some(&canonical) {
+            allowed[index] = true;
+        } else {
+            resolved_index.push(index);
+            resolved.push(Resource::Path(display_path(&canonical)));
+        }
     }
+    let second = ctx
+        .check_permissions(Action::Read, resolved, explicit)
+        .await?;
+    for (index, decision) in resolved_index.into_iter().zip(second) {
+        match decision {
+            Ok(()) => allowed[index] = true,
+            Err(ToolError::Permission(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(allowed)
 }
 
-/// A blocking scan requests permission before opening each candidate. The
-/// async side holds the scoped host context for the lifetime of the worker.
+/// A blocking scan requests permission before opening each batch of
+/// candidates. The async side holds the scoped host context for the lifetime
+/// of the worker.
 async fn run_native_search(
     ctx: &ToolContext<'_, '_>,
-    create_request: impl FnOnce(mpsc::Sender<(PathBuf, oneshot::Sender<bool>)>) -> SearchRequest,
+    create_request: impl FnOnce(mpsc::Sender<AuthorizeRequest>) -> SearchRequest,
 ) -> Result<SearchResult, ToolError> {
     let permit = tokio::select! {
         _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -600,8 +775,11 @@ async fn run_native_search(
                 Ok(Err(SearchError::Io)) => Err(ToolError::Other("grep worker failed while reading".into())),
                 Err(error) => Err(ToolError::Other(format!("grep worker failed: {error}"))),
             },
-            Some((path, reply)) = requests.recv() => {
-                let allowed = file_allowed(ctx, &path, explicit).await?;
+            Some((paths, reply)) = requests.recv() => {
+                let allowed = tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                    allowed = files_allowed(ctx, &paths, explicit) => allowed?,
+                };
                 let _ = reply.send(allowed);
             }
         }
@@ -657,173 +835,284 @@ fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, lim
         .push(line);
 }
 
-/// Traverse all candidates while retaining only the lexical first `limit` matches.
+/// Retain the lexical first `limit` matches, stopping as soon as they are final.
+///
+/// Directory entries are visited depth first in byte order of their names,
+/// which is exactly `Path` ordering, and lines within a file in ascending
+/// order. Matches therefore arrive in the same `(path, line)` order the result
+/// set keeps, so the first match past `limit` proves truncation and nothing
+/// later can displace a retained row. A wall-clock deadline and a candidate
+/// file budget bound the walk; reaching either returns the matches found so far
+/// with `stopped` set.
 fn search_blocking(request: SearchRequest) -> Result<SearchResult, SearchError> {
     if request.cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
-    let mut result = SearchResult {
-        matches: BTreeMap::new(),
-        total: 0,
-        truncated: false,
-        warnings: Vec::new(),
+    let start = Instant::now();
+    let mut walk = Walk {
+        request: &request,
+        result: SearchResult::new(),
+        deadline: start.checked_add(request.budget.deadline),
     };
     let mut rules = IgnoreRules::from_ancestor(
         &request.ignore_base,
         &request.search_root,
         &request.cancel,
-        &mut result.warnings,
+        &mut walk.result.warnings,
     )?;
     if let Some(path) = request.explicit_file.as_ref() {
-        rules.load_directory(&request.search_root, &request.cancel, &mut result.warnings)?;
+        rules.load_directory(
+            &request.search_root,
+            &request.cancel,
+            &mut walk.result.warnings,
+        )?;
         if !(rules.matches_with_cancel(path, false, &request.cancel)?)
             && glob_allows(request.glob.as_deref(), path, &request.glob_base)
         {
-            scan_file(path, &request, &mut result)?;
+            let mut pending = vec![path.clone()];
+            walk.flush(&mut pending)?;
         }
     } else {
-        visit_directory(&request.search_root, &mut rules, &request, &mut result)?;
+        walk.visit_directory(&request.search_root, &mut rules)?;
     }
-    Ok(result)
+    Ok(walk.result)
 }
 
-/// Recursively visit directory entries without retaining sort or rule-clone buffers.
-fn visit_directory(
-    directory: &Path,
-    rules: &mut IgnoreRules,
-    request: &SearchRequest,
-    result: &mut SearchResult,
-) -> Result<bool, SearchError> {
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
-    }
-    let inherited_rule_count = rules.rules.len();
-    rules.load_directory(directory, &request.cancel, &mut result.warnings)?;
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(_) => {
-            rules.rules.truncate(inherited_rule_count);
-            return Ok(true);
+/// Mutable state of one blocking traversal.
+struct Walk<'a> {
+    request: &'a SearchRequest,
+    result: SearchResult,
+    /// `None` when the configured duration overflows the clock, i.e. no deadline.
+    deadline: Option<Instant>,
+}
+
+impl Walk<'_> {
+    /// Fail on cancellation and report whether a budget has ended the walk.
+    fn checkpoint(&mut self) -> Result<Flow, SearchError> {
+        if self.request.cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
         }
-    };
-    for entry in entries {
+        if self.result.stopped.is_some() || self.result.truncated {
+            return Ok(Flow::Stop);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.result.stopped = Some(SearchStop::Deadline);
+            return Ok(Flow::Stop);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Recursively visit one directory's entries in lexical order.
+    fn visit_directory(
+        &mut self,
+        directory: &Path,
+        rules: &mut IgnoreRules,
+    ) -> Result<Flow, SearchError> {
+        if self.checkpoint()? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        let request = self.request;
+        let inherited_rule_count = rules.rules.len();
+        rules.load_directory(directory, &request.cancel, &mut self.result.warnings)?;
+        let Ok(read) = fs::read_dir(directory) else {
+            rules.rules.truncate(inherited_rule_count);
+            return Ok(Flow::Continue);
+        };
+        let mut entries = Vec::new();
+        for entry in read {
+            if self.checkpoint()? == Flow::Stop {
+                rules.rules.truncate(inherited_rule_count);
+                return Ok(Flow::Stop);
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') || file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() || file_type.is_file() {
+                entries.push((name, file_type.is_dir()));
+            }
+        }
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+
+        let mut pending = Vec::new();
+        let mut flow = Flow::Continue;
+        for (name, is_directory) in entries {
+            if self.checkpoint()? == Flow::Stop {
+                flow = Flow::Stop;
+                break;
+            }
+            let path = directory.join(name);
+            if is_directory {
+                // Earlier sibling files sort before everything under this directory.
+                if self.flush(&mut pending)? == Flow::Stop {
+                    flow = Flow::Stop;
+                    break;
+                }
+                if rules.matches_with_cancel(&path, true, &request.cancel)? {
+                    continue;
+                }
+                if self.visit_directory(&path, rules)? == Flow::Stop {
+                    flow = Flow::Stop;
+                    break;
+                }
+            } else if !(rules.matches_with_cancel(&path, false, &request.cancel)?)
+                && glob_allows(request.glob.as_deref(), &path, &request.glob_base)
+            {
+                pending.push(path);
+                if pending.len() >= AUTHORIZATION_BATCH && self.flush(&mut pending)? == Flow::Stop {
+                    flow = Flow::Stop;
+                    break;
+                }
+            }
+        }
+        if flow == Flow::Continue {
+            flow = self.flush(&mut pending)?;
+        }
+        rules.rules.truncate(inherited_rule_count);
+        Ok(flow)
+    }
+
+    /// Authorize and scan queued candidates in order within the file budget.
+    fn flush(&mut self, pending: &mut Vec<PathBuf>) -> Result<Flow, SearchError> {
+        if pending.is_empty() {
+            return Ok(Flow::Continue);
+        }
+        if self.checkpoint()? == Flow::Stop {
+            pending.clear();
+            return Ok(Flow::Stop);
+        }
+        let remaining = self
+            .request
+            .budget
+            .max_files
+            .saturating_sub(self.result.searched_files);
+        let over_budget = pending.len() > remaining;
+        pending.truncate(remaining);
+        let batch = std::mem::take(pending);
+        let allowed = if batch.is_empty() {
+            Vec::new()
+        } else {
+            self.authorize(batch.clone())?
+        };
+        for (path, allowed) in batch.iter().zip(allowed) {
+            if self.checkpoint()? == Flow::Stop {
+                return Ok(Flow::Stop);
+            }
+            self.result.searched_files = self.result.searched_files.saturating_add(1);
+            if allowed {
+                self.scan_file(path)?;
+            }
+        }
+        if over_budget {
+            self.result.stopped = Some(SearchStop::FileBudget);
+            return Ok(Flow::Stop);
+        }
+        self.checkpoint()
+    }
+
+    /// Ask the async side for the host's read decision on each path.
+    fn authorize(&self, paths: Vec<PathBuf>) -> Result<Vec<bool>, SearchError> {
+        let (reply, decision) = oneshot::channel();
+        if self
+            .request
+            .authorize
+            .blocking_send((paths, reply))
+            .is_err()
+        {
+            return Err(SearchError::Cancelled);
+        }
+        decision.blocking_recv().map_err(|_| SearchError::Cancelled)
+    }
+
+    /// Scan one authorized file using a reusable line buffer and bounded sample.
+    fn scan_file(&mut self, path: &Path) -> Result<(), SearchError> {
+        let request = self.request;
         if request.cancel.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        let Ok(entry) = entry else {
-            continue;
+        let mut sample_file = match File::open(path) {
+            Ok(file) => file,
+            Err(_) => return Ok(()),
         };
-        let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => continue,
+        let mut sample = [0_u8; 4096];
+        let sample_len = match sample_file.read(&mut sample) {
+            Ok(length) => length,
+            Err(_) => return Ok(()),
         };
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') || file_type.is_symlink() {
-            continue;
+        if request.cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
         }
-        if file_type.is_dir() {
-            if rules.matches_with_cancel(&path, true, &request.cancel)? {
-                continue;
-            }
-            visit_directory(&path, rules, request, result)?;
-        } else if file_type.is_file()
-            && !(rules.matches_with_cancel(&path, false, &request.cancel)?)
-            && glob_allows(request.glob.as_deref(), &path, &request.glob_base)
-        {
-            scan_file(path.as_path(), request, result)?;
+        if is_binary(path, &sample[..sample_len]) {
+            return Ok(());
         }
-    }
-    rules.rules.truncate(inherited_rule_count);
-    Ok(true)
-}
-
-/// Scan one candidate file using a reusable line buffer and bounded sample.
-fn scan_file(
-    path: &Path,
-    request: &SearchRequest,
-    result: &mut SearchResult,
-) -> Result<bool, SearchError> {
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
-    }
-    let (reply, decision) = oneshot::channel();
-    if request
-        .authorize
-        .blocking_send((path.to_path_buf(), reply))
-        .is_err()
-    {
-        return Err(SearchError::Cancelled);
-    }
-    match decision.blocking_recv() {
-        Ok(true) => {}
-        Ok(false) => return Ok(true),
-        Err(_) => return Err(SearchError::Cancelled),
-    }
-    let mut sample_file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return Ok(true),
-    };
-    let mut sample = [0_u8; 4096];
-    let sample_len = match sample_file.read(&mut sample) {
-        Ok(length) => length,
-        Err(_) => return Ok(true),
-    };
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
-    }
-    if is_binary(path, &sample[..sample_len]) {
-        return Ok(true);
-    }
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return Ok(true),
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut line_number = 0usize;
-    let mut oversized_warning_emitted = false;
-    loop {
-        let line_kind = match read_bounded_line(
-            &mut reader,
-            &mut line,
-            MAX_GREP_LOGICAL_LINE_BYTES,
-            &request.cancel,
-        ) {
-            Ok(line) => line,
-            Err(SearchError::Cancelled) => return Err(SearchError::Cancelled),
-            Err(SearchError::Io) => return Ok(true),
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(_) => return Ok(()),
         };
-        match line_kind {
-            StreamLine::Eof => break,
-            StreamLine::Oversized => {
-                line_number = line_number.saturating_add(1);
-                if !oversized_warning_emitted {
-                    push_bounded_warning(
-                        &mut result.warnings,
-                        format!(
-                            "Skipping oversized logical line in {} (limit {} bytes)",
-                            display_path(path),
-                            MAX_GREP_LOGICAL_LINE_BYTES
-                        ),
-                    );
-                    oversized_warning_emitted = true;
-                }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut line_number = 0usize;
+        let mut oversized_warning_emitted = false;
+        loop {
+            if line_number % DEADLINE_CHECK_LINES == DEADLINE_CHECK_LINES - 1
+                && self.checkpoint()? == Flow::Stop
+            {
+                return Ok(());
             }
-            StreamLine::Retained => {
-                line_number = line_number.saturating_add(1);
-                let text = String::from_utf8_lossy(&line);
-                let matched = request.matcher.is_match(&text);
-                if request.cancel.is_cancelled() {
-                    return Err(SearchError::Cancelled);
+            let line_kind = match read_bounded_line(
+                &mut reader,
+                &mut line,
+                MAX_GREP_LOGICAL_LINE_BYTES,
+                &request.cancel,
+            ) {
+                Ok(line) => line,
+                Err(SearchError::Cancelled) => return Err(SearchError::Cancelled),
+                Err(SearchError::Io) => return Ok(()),
+            };
+            match line_kind {
+                StreamLine::Eof => break,
+                StreamLine::Oversized => {
+                    line_number = line_number.saturating_add(1);
+                    if !oversized_warning_emitted {
+                        push_bounded_warning(
+                            &mut self.result.warnings,
+                            format!(
+                                "Skipping oversized logical line in {} (limit {} bytes)",
+                                display_path(path),
+                                MAX_GREP_LOGICAL_LINE_BYTES
+                            ),
+                        );
+                        oversized_warning_emitted = true;
+                    }
                 }
-                if matched {
-                    retain_lexical_match(result, path, line_number, request.limit);
+                StreamLine::Retained => {
+                    line_number = line_number.saturating_add(1);
+                    let text = String::from_utf8_lossy(&line);
+                    let matched = request.matcher.is_match(&text);
+                    if request.cancel.is_cancelled() {
+                        return Err(SearchError::Cancelled);
+                    }
+                    if matched {
+                        retain_lexical_match(&mut self.result, path, line_number, request.limit);
+                        if self.result.truncated {
+                            // Every later line and file sorts after the retained rows.
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(true)
 }
 
 /// One logical line returned by the bounded streaming reader.
@@ -1563,12 +1852,7 @@ mod tests {
 
     #[test]
     fn match_retention_is_lexical_and_exact_limit_is_not_truncated() {
-        let mut exact = SearchResult {
-            matches: BTreeMap::new(),
-            total: 0,
-            truncated: false,
-            warnings: Vec::new(),
-        };
+        let mut exact = SearchResult::new();
         retain_lexical_match(&mut exact, Path::new("b.txt"), 1, 2);
         retain_lexical_match(&mut exact, Path::new("a.txt"), 1, 2);
         assert_eq!(exact.total, 2);
@@ -1603,5 +1887,441 @@ mod tests {
         });
         assert!(rules.matches(&root.join("debug.log"), false));
         assert!(!rules.matches(&root.join("important.log"), false));
+    }
+
+    /// Synthetic tree root under the external-disk temp directory.
+    fn tree(tag: &str) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("hya-grep-{tag}-"))
+            .tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        Ok((dir, root))
+    }
+
+    /// Outcome of one blocking worker run with a scripted permission responder.
+    struct WorkerRun {
+        result: Result<SearchResult, SearchError>,
+        authorized: Vec<PathBuf>,
+        batches: usize,
+    }
+
+    /// Run the blocking worker against `root`, answering authorization batches
+    /// from a responder thread that denies paths for which `deny` holds.
+    fn run_worker(
+        root: &Path,
+        pattern: &str,
+        limit: usize,
+        budget: SearchBudget,
+        cancel: CancellationToken,
+        deny: impl Fn(&Path) -> bool + Send + 'static,
+        cancel_on_first_batch: bool,
+    ) -> WorkerRun {
+        let (authorize, mut requests) = mpsc::channel::<AuthorizeRequest>(1);
+        let responder_cancel = cancel.clone();
+        let responder = std::thread::spawn(move || {
+            let mut authorized = Vec::new();
+            let mut batches = 0usize;
+            while let Some((paths, reply)) = requests.blocking_recv() {
+                batches += 1;
+                if cancel_on_first_batch {
+                    responder_cancel.cancel();
+                }
+                let decisions = paths.iter().map(|path| !deny(path)).collect();
+                authorized.extend(paths);
+                let _ = reply.send(decisions);
+            }
+            (authorized, batches)
+        });
+        let result = search_blocking(SearchRequest {
+            search_root: root.to_path_buf(),
+            explicit_file: None,
+            ignore_base: root.to_path_buf(),
+            glob_base: root.to_path_buf(),
+            glob: None,
+            matcher: Regex::new(pattern).unwrap_or_else(|error| panic!("{error}")),
+            limit,
+            budget,
+            cancel,
+            authorize,
+        });
+        let (authorized, batches) = responder
+            .join()
+            .unwrap_or_else(|_| panic!("responder thread panicked"));
+        WorkerRun {
+            result,
+            authorized,
+            batches,
+        }
+    }
+
+    fn flatten(result: &SearchResult) -> Vec<(PathBuf, usize)> {
+        result
+            .matches
+            .iter()
+            .flat_map(|(path, lines)| lines.iter().map(move |line| (path.clone(), *line)))
+            .collect()
+    }
+
+    fn ok(run: WorkerRun) -> (SearchResult, Vec<PathBuf>, usize) {
+        match run.result {
+            Ok(result) => (result, run.authorized, run.batches),
+            Err(SearchError::Cancelled) => panic!("search cancelled"),
+            Err(SearchError::Io) => panic!("search failed"),
+        }
+    }
+
+    const UNLIMITED: SearchBudget = SearchBudget {
+        deadline: Duration::from_secs(3600),
+        max_files: usize::MAX,
+    };
+
+    /// 40 directories of 50 files, each file holding two matches, created in
+    /// reverse order so directory iteration order is unlikely to be lexical.
+    fn large_tree(root: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+        let mut files = 0;
+        for directory in (0..40).rev() {
+            let directory = root.join(format!("d{directory:02}"));
+            fs::create_dir_all(&directory)?;
+            for file in (0..50).rev() {
+                fs::write(
+                    directory.join(format!("f{file:02}.txt")),
+                    "x\nneedle one\ny\nneedle two\n",
+                )?;
+                files += 1;
+            }
+        }
+        Ok(files)
+    }
+
+    #[test]
+    fn sorted_walk_stops_after_first_match_past_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("early")?;
+        let files = large_tree(&root)?;
+        let (result, authorized, batches) = ok(run_worker(
+            &root,
+            "needle",
+            10,
+            UNLIMITED,
+            CancellationToken::new(),
+            |_| false,
+            false,
+        ));
+        assert_eq!(result.total, 10);
+        assert!(result.truncated);
+        assert_eq!(result.stopped, None);
+        // Ten matches fill five files; the sixth proves truncation.
+        assert_eq!(result.searched_files, 6);
+        assert_eq!(batches, 1, "only the first directory's batch is authorized");
+        assert!(authorized.len() <= AUTHORIZATION_BATCH && authorized.len() < files);
+        let expected = (0..5)
+            .flat_map(|file| {
+                let path = root.join("d00").join(format!("f{file:02}.txt"));
+                [(path.clone(), 2), (path, 4)]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(flatten(&result), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn early_stop_keeps_the_exhaustive_lexical_prefix() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("lexical")?;
+        // Names whose byte order differs from whole-path string order.
+        for directory in ["a", "a-b", "a.d", "B", "b", "a0"] {
+            fs::create_dir_all(root.join(directory).join("z"))?;
+            fs::write(root.join(directory).join("m.txt"), "hit\nhit\n")?;
+            fs::write(root.join(directory).join("z").join("n.txt"), "hit\n")?;
+        }
+        for file in ["a.txt", "a-b.txt", "a", "A.txt", "_x.txt", "~x.txt"] {
+            if !root.join(file).exists() {
+                fs::write(root.join(file), "hit\n")?;
+            }
+        }
+        let (all, _, _) = ok(run_worker(
+            &root,
+            "hit",
+            MAX_LIMIT,
+            UNLIMITED,
+            CancellationToken::new(),
+            |_| false,
+            false,
+        ));
+        assert!(!all.truncated);
+        let exhaustive = flatten(&all);
+        assert!(exhaustive.len() > 12);
+        for limit in 1..exhaustive.len() {
+            let (bounded, _, _) = ok(run_worker(
+                &root,
+                "hit",
+                limit,
+                UNLIMITED,
+                CancellationToken::new(),
+                |_| false,
+                false,
+            ));
+            assert!(bounded.truncated, "limit {limit}");
+            assert_eq!(bounded.total, limit);
+            assert_eq!(flatten(&bounded), exhaustive[..limit], "limit {limit}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_budget_returns_the_lexical_prefix_and_marks_the_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("budget")?;
+        large_tree(&root)?;
+        let budget = SearchBudget {
+            deadline: Duration::from_secs(3600),
+            max_files: 75,
+        };
+        let (result, authorized, _) = ok(run_worker(
+            &root,
+            "needle one",
+            MAX_LIMIT,
+            budget,
+            CancellationToken::new(),
+            |_| false,
+            false,
+        ));
+        assert_eq!(result.stopped, Some(SearchStop::FileBudget));
+        assert_eq!(result.searched_files, 75);
+        assert_eq!(
+            authorized.len(),
+            75,
+            "no file past the budget is authorized"
+        );
+        assert_eq!(result.total, 75);
+        assert!(!result.truncated);
+        let last = result.matches.keys().last().cloned();
+        assert_eq!(last, Some(root.join("d01").join("f24.txt")));
+
+        // An exact fit is a complete search, not a budget stop.
+        let (small, _) = tree("budget-exact")?;
+        let small_root = fs::canonicalize(small.path())?;
+        for file in 0..3 {
+            fs::write(small_root.join(format!("{file}.txt")), "needle\n")?;
+        }
+        let exact = SearchBudget {
+            deadline: Duration::from_secs(3600),
+            max_files: 3,
+        };
+        let (complete, _, _) = ok(run_worker(
+            &small_root,
+            "needle",
+            MAX_LIMIT,
+            exact,
+            CancellationToken::new(),
+            |_| false,
+            false,
+        ));
+        assert_eq!(complete.stopped, None);
+        assert_eq!(complete.total, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_deadline_returns_partial_results_instead_of_an_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("deadline")?;
+        large_tree(&root)?;
+        let (result, authorized, _) = ok(run_worker(
+            &root,
+            "needle",
+            MAX_LIMIT,
+            SearchBudget {
+                deadline: Duration::ZERO,
+                max_files: usize::MAX,
+            },
+            CancellationToken::new(),
+            |_| false,
+            false,
+        ));
+        assert_eq!(result.stopped, Some(SearchStop::Deadline));
+        assert_eq!(result.total, 0);
+        assert!(authorized.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn denied_files_are_never_scanned_and_do_not_consume_the_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("deny")?;
+        for file in 0..300 {
+            let name = if file % 3 == 0 {
+                format!("f{file:03}-secret.txt")
+            } else {
+                format!("f{file:03}.txt")
+            };
+            fs::write(root.join(name), "needle\n")?;
+        }
+        let (result, authorized, batches) = ok(run_worker(
+            &root,
+            "needle",
+            20,
+            UNLIMITED,
+            CancellationToken::new(),
+            |path| path.to_string_lossy().contains("secret"),
+            false,
+        ));
+        assert!(result.truncated);
+        assert_eq!(result.total, 20);
+        assert!(
+            result
+                .matches
+                .keys()
+                .all(|path| !path.to_string_lossy().contains("secret"))
+        );
+        let expected = (0..300)
+            .filter(|file| file % 3 != 0)
+            .take(20)
+            .map(|file| (root.join(format!("f{file:03}.txt")), 1))
+            .collect::<Vec<_>>();
+        assert_eq!(flatten(&result), expected);
+        assert_eq!(batches, 1);
+        assert_eq!(authorized.len(), AUTHORIZATION_BATCH);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_repository_ignore_files_skip_their_build_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("nested-ignore")?;
+        for repo in ["repo-a", "copies/repo-b"] {
+            let repo = root.join(repo);
+            fs::create_dir_all(repo.join("src"))?;
+            fs::create_dir_all(repo.join("target").join("debug"))?;
+            fs::create_dir_all(repo.join("web").join("node_modules").join("pkg"))?;
+            fs::write(repo.join(".gitignore"), "/target\nnode_modules/\n")?;
+            fs::write(repo.join("src").join("lib.rs"), "needle\n")?;
+            fs::write(repo.join("target").join("debug").join("out.rs"), "needle\n")?;
+            fs::write(
+                repo.join("web")
+                    .join("node_modules")
+                    .join("pkg")
+                    .join("i.js"),
+                "needle\n",
+            )?;
+        }
+        let (result, authorized, _) = ok(run_worker(
+            &root,
+            "needle",
+            MAX_LIMIT,
+            UNLIMITED,
+            CancellationToken::new(),
+            |_| false,
+            false,
+        ));
+        assert_eq!(
+            result.matches.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                root.join("copies/repo-b/src/lib.rs"),
+                root.join("repo-a/src/lib.rs"),
+            ]
+        );
+        assert_eq!(authorized.len(), 2, "ignored files are never authorized");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_authorization_ends_the_walk() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("cancel")?;
+        large_tree(&root)?;
+        let run = run_worker(
+            &root,
+            "nomatch",
+            MAX_LIMIT,
+            UNLIMITED,
+            CancellationToken::new(),
+            |_| false,
+            true,
+        );
+        assert!(matches!(run.result, Err(SearchError::Cancelled)));
+        assert_eq!(run.batches, 1);
+        Ok(())
+    }
+
+    /// Run the Grep tool with a test budget against a permissive policy.
+    async fn execute_with_budget(
+        root: &Path,
+        budget: SearchBudget,
+        input: Value,
+    ) -> Result<Value, ToolError> {
+        use hya_bundle_native_v3::testing::{Rule, TestToolContext};
+        let fixture = TestToolContext::new(
+            "hya/hashline",
+            root.to_path_buf(),
+            vec![
+                Rule::allow(Action::Grep, "*"),
+                Rule::allow(Action::Read, "*"),
+            ],
+        );
+        let host = fixture.host.context();
+        let ctx = fixture.bind(&host);
+        let tool = GrepTool {
+            runtime: Arc::new(HashlineRuntime::new()),
+            budget,
+        };
+        tool.execute(&ctx, input).await
+    }
+
+    #[tokio::test]
+    async fn budget_stop_warns_first_even_when_warnings_are_saturated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, root) = tree("warn")?;
+        // Each oversized ignore rule adds a traversal warning before any file is searched.
+        let oversized_rule = "x".repeat(MAX_IGNORE_LINE_BYTES + 1);
+        for directory in 0..(MAX_WARNING_COUNT + 4) {
+            let directory = root.join(format!("d{directory:02}"));
+            fs::create_dir_all(&directory)?;
+            fs::write(directory.join(".gitignore"), &oversized_rule)?;
+            fs::write(directory.join("a.txt"), "needle\n")?;
+            fs::write(directory.join("b.txt"), "needle\n")?;
+        }
+        let budget = SearchBudget {
+            deadline: Duration::from_secs(3600),
+            max_files: 30,
+        };
+        let result = execute_with_budget(&root, budget, json!({ "pattern": "needle" })).await?;
+        assert_eq!(result["total"], 30);
+        assert_eq!(result["metadata"]["incomplete"], true);
+        assert_eq!(result["metadata"]["truncated"], false);
+        let warnings = result["metadata"]["warnings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing warnings: {result}"));
+        assert_eq!(warnings.len(), MAX_WARNING_COUNT);
+        let first = warnings[0].as_str().unwrap_or_default();
+        assert!(
+            first.starts_with("Search stopped early at the 30-file limit"),
+            "{first}"
+        );
+        assert!(first.contains("Narrow `path`"), "{first}");
+        let output = result["output"].as_str().unwrap_or_default();
+        assert!(output.contains("30 matches in 30 files."), "{output}");
+        assert!(output.contains("results are incomplete"), "{output}");
+
+        let none = execute_with_budget(
+            &root,
+            SearchBudget {
+                deadline: Duration::ZERO,
+                max_files: usize::MAX,
+            },
+            json!({ "pattern": "needle", "context": 9 }),
+        )
+        .await?;
+        assert_eq!(none["total"], 0);
+        assert_eq!(none["metadata"]["incomplete"], true);
+        let output = none["output"].as_str().unwrap_or_default();
+        assert!(
+            output.starts_with(
+                "No matches found for needle. Search stopped early at the 0s time limit"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.ends_with("(context clamped to 5: requested 9, allowed 0–5)"),
+            "{output}"
+        );
+        Ok(())
     }
 }

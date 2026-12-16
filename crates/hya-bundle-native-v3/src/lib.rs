@@ -138,13 +138,12 @@ pub async fn permission(
     check_permission(context, action, resource, true).await
 }
 
-/// Ask the host to authorize one scoped tool action.
-pub async fn check_permission(
-    context: &CallContext<'_>,
-    action: Action,
-    resource: Resource,
+/// Build the host effect that evaluates one resource grant.
+fn permission_effect(
+    action: &Action,
+    resource: &Resource,
     interactive: bool,
-) -> Result<(), ToolError> {
+) -> h::tool_effect::Effect {
     let kind = match resource {
         Resource::Tool(_) => "tool",
         Resource::Path(_) => "path",
@@ -156,33 +155,39 @@ pub async fn check_permission(
         Resource::Skill(_) => "skill",
         Resource::Any => "any",
     };
-    let reply = apply_effect(
-        context,
-        effect_request(h::tool_effect::Effect::Permission(h::CheckPermission {
-            action: Some(w::PermissionAction {
-                name: action.as_str().into(),
-            }),
-            resource: Some(w::PermissionResource {
-                kind: kind.into(),
-                identifier: (!matches!(resource, Resource::Path(_) | Resource::Any))
-                    .then(|| resource.pattern()),
-                path: match &resource {
-                    Resource::Path(path) => Some(path.as_bytes().to_vec()),
-                    _ => None,
-                },
-            }),
-            interactive,
-        })),
-    )
-    .await
-    .map_err(|err| {
-        if err.code == STATUS_CANCELLED {
-            ToolError::Cancelled
-        } else {
-            ToolError::Other(err.message)
-        }
-    })?;
-    match reply.message {
+    h::tool_effect::Effect::Permission(h::CheckPermission {
+        action: Some(w::PermissionAction {
+            name: action.as_str().into(),
+        }),
+        resource: Some(w::PermissionResource {
+            kind: kind.into(),
+            identifier: (!matches!(resource, Resource::Path(_) | Resource::Any))
+                .then(|| resource.pattern()),
+            path: match resource {
+                Resource::Path(path) => Some(path.as_bytes().to_vec()),
+                _ => None,
+            },
+        }),
+        interactive,
+    })
+}
+
+/// Map a host transport or effect failure to the permission caller's error.
+fn permission_call_error(err: CallError) -> ToolError {
+    if err.code == STATUS_CANCELLED {
+        ToolError::Cancelled
+    } else {
+        ToolError::Other(err.message)
+    }
+}
+
+/// Interpret one host permission completion.
+fn permission_outcome(
+    action: Action,
+    resource: Resource,
+    outcome: h::effect_completion::Outcome,
+) -> Result<(), ToolError> {
+    match outcome {
         h::effect_completion::Outcome::Permission(outcome) => {
             if matches!(
                 outcome.decision(),
@@ -199,10 +204,87 @@ pub async fn check_permission(
                 .into())
             }
         }
+        h::effect_completion::Outcome::Error(failure) => {
+            Err(permission_call_error(error(failure.code, failure.message)))
+        }
         _ => Err(ToolError::Other(
             "host returned an invalid permission outcome".into(),
         )),
     }
+}
+
+/// Ask the host to authorize one scoped tool action.
+pub async fn check_permission(
+    context: &CallContext<'_>,
+    action: Action,
+    resource: Resource,
+    interactive: bool,
+) -> Result<(), ToolError> {
+    let reply = apply_effect(
+        context,
+        effect_request(permission_effect(&action, &resource, interactive)),
+    )
+    .await
+    .map_err(permission_call_error)?;
+    permission_outcome(action, resource, reply.message)
+}
+
+/// Ask the host to evaluate several grants for one action in a single round trip.
+///
+/// The host applies the effects of one request in order and evaluates each one
+/// independently, so every element of the result is the decision that a
+/// separate [`check_permission`] call for the same resource would return.
+///
+/// # Parameters
+/// - `context`: Scoped host RPC authority for the invocation.
+/// - `action`: Action to authorize for every resource.
+/// - `resources`: Resources to evaluate; an empty list makes no host call.
+/// - `interactive`: Whether the host may open an interaction for each check.
+///
+/// # Returns
+/// One decision per resource, in input order. The outer error reports a failed
+/// or cancelled host call.
+pub async fn check_permissions(
+    context: &CallContext<'_>,
+    action: Action,
+    resources: Vec<Resource>,
+    interactive: bool,
+) -> Result<Vec<Result<(), ToolError>>, ToolError> {
+    if resources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let effects = resources
+        .iter()
+        .zip(1_u64..)
+        .map(|(resource, effect_id)| h::ToolEffect {
+            effect_id,
+            effect: Some(permission_effect(&action, resource, interactive)),
+        })
+        .collect();
+    let response = context
+        .host()
+        .call(
+            tool_host::APPLY_EFFECTS,
+            Packet::new(h::ApplyEffectsRequest { effects }),
+        )
+        .await
+        .map_err(permission_call_error)?;
+    let mut outcomes = std::collections::HashMap::with_capacity(resources.len());
+    for completion in response.message.completions {
+        if let Some(outcome) = completion.outcome {
+            outcomes.insert(completion.effect_id, outcome);
+        }
+    }
+    Ok(resources
+        .into_iter()
+        .zip(1_u64..)
+        .map(|(resource, effect_id)| match outcomes.remove(&effect_id) {
+            Some(outcome) => permission_outcome(action.clone(), resource, outcome),
+            None => Err(ToolError::Other(
+                "host returned no permission outcome".into(),
+            )),
+        })
+        .collect())
 }
 
 /// Fetch a bundle's effective configuration from the scoped catalog.
@@ -283,6 +365,22 @@ impl<'a, 'host> ToolContext<'a, 'host> {
             test.script_permission(&action, &resource)?;
         }
         check_permission(self.host, action, resource, interactive).await
+    }
+
+    /// Evaluate several grants for one action in a single host round trip.
+    ///
+    /// Each element of the result equals what [`Self::check_permission`]
+    /// would return for the same resource; see [`check_permissions`].
+    pub async fn check_permissions(
+        &self,
+        action: Action,
+        resources: Vec<Resource>,
+        interactive: bool,
+    ) -> Result<Vec<Result<(), ToolError>>, ToolError> {
+        if let Some(test) = self.test {
+            test.script_permissions(&action, &resources)?;
+        }
+        check_permissions(self.host, action, resources, interactive).await
     }
 }
 
@@ -388,37 +486,52 @@ pub mod testing {
             action: &Action,
             resource: &Resource,
         ) -> Result<(), ToolError> {
-            let pattern = resource.pattern();
-            let allowed = self
-                .rules
-                .iter()
-                .rev()
-                .find(|rule| rule.action == *action && glob_match(&rule.pattern, &pattern))
-                .is_some_and(|rule| rule.allowed);
-            self.permission_requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((action.clone(), pattern));
-            let decision = if allowed {
-                w::PermissionDecision::AllowOnce
-            } else {
-                w::PermissionDecision::Reject
-            };
+            self.script_permissions(action, std::slice::from_ref(resource))
+        }
+
+        /// Record each request and script one host reply carrying a decision
+        /// per resource, as the host answers a multi-effect request.
+        pub(super) fn script_permissions(
+            &self,
+            action: &Action,
+            resources: &[Resource],
+        ) -> Result<(), ToolError> {
+            if resources.is_empty() {
+                return Ok(());
+            }
+            let mut completions = Vec::with_capacity(resources.len());
+            for (resource, effect_id) in resources.iter().zip(1_u64..) {
+                let pattern = resource.pattern();
+                let allowed = self
+                    .rules
+                    .iter()
+                    .rev()
+                    .find(|rule| rule.action == *action && glob_match(&rule.pattern, &pattern))
+                    .is_some_and(|rule| rule.allowed);
+                self.permission_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((action.clone(), pattern));
+                let decision = if allowed {
+                    w::PermissionDecision::AllowOnce
+                } else {
+                    w::PermissionDecision::Reject
+                };
+                completions.push(h::EffectCompletion {
+                    effect_id,
+                    outcome: Some(h::effect_completion::Outcome::Permission(
+                        w::PermissionOutcome {
+                            decision: decision as i32,
+                            feedback: None,
+                            expires_after: None,
+                        },
+                    )),
+                });
+            }
             self.host
                 .script(
                     tool_host::APPLY_EFFECTS,
-                    Ok(Packet::new(h::ApplyEffectsResponse {
-                        completions: vec![h::EffectCompletion {
-                            effect_id: 1,
-                            outcome: Some(h::effect_completion::Outcome::Permission(
-                                w::PermissionOutcome {
-                                    decision: decision as i32,
-                                    feedback: None,
-                                    expires_after: None,
-                                },
-                            )),
-                        }],
-                    })),
+                    Ok(Packet::new(h::ApplyEffectsResponse { completions })),
                 )
                 .map_err(|failure| ToolError::Other(failure.to_string()))
         }
@@ -457,6 +570,43 @@ pub mod testing {
                 ctx.permission(Action::Edit, public).await,
                 Err(ToolError::Permission(_))
             ));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn batched_permissions_match_individual_decisions_in_order() -> Result<(), ToolError>
+        {
+            let fixture = TestToolContext::new(
+                "test/native-v3",
+                PathBuf::from("."),
+                vec![
+                    Rule::allow(Action::Read, "*"),
+                    Rule::deny(Action::Read, "private/*"),
+                ],
+            );
+            let host = fixture.host.context();
+            let ctx = fixture.bind(&host);
+            let decisions = ctx
+                .check_permissions(
+                    Action::Read,
+                    vec![
+                        Resource::Path("public/a".into()),
+                        Resource::Path("private/b".into()),
+                        Resource::Path("public/c".into()),
+                    ],
+                    false,
+                )
+                .await?;
+            assert!(matches!(
+                decisions.as_slice(),
+                [Ok(()), Err(ToolError::Permission(_)), Ok(())]
+            ));
+            assert!(
+                ctx.check_permissions(Action::Read, Vec::new(), false)
+                    .await?
+                    .is_empty()
+            );
+            assert_eq!(fixture.take_permission_requests().len(), 3);
             Ok(())
         }
     }
