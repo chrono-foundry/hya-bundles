@@ -404,12 +404,25 @@ def official_test_signature(hya, scratch, archive, env):
     # StreamGovernor is deliberately granted only after provenance verification.
     # The host's own test fixture generates an isolated trust root and proof.
     source = Path(hya).parents[2]
-    fixture = next(
-        p for p in (
-            source / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
-            source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs",
-        ) if p.is_file()
+    # Some hosts have both the CLI signer and a release-only fixture.
+    # Prefer the CLI signer until the host consolidates them.
+    shared = source / "crates/hya-backend/tests/fixtures/sigstore.rs"
+    fixtures = (
+        source / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
+        source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs",
+        shared,
     )
+    fixture = next((p for p in fixtures if p.is_file()), None)
+    if fixture is None:
+        raise FileNotFoundError(f"No Sigstore test fixture under {source}. Use the host's target/debug/hya.")
+    if fixture == shared:
+        sign = (
+            '    let signer = sigstore_fixture::FixtureSigner::new();\n'
+            '    let root = signer.root();\n'
+            '    let proof = signer.sign_fixture(&artifact, sigstore_fixture::BUNDLE_CLAIMS, false);\n'
+        )
+    else:
+        sign = '    let (root, proof) = sigstore_fixture::signed_fixture(&artifact);\n'
     signer = scratch / "signer"
     (signer / "src").mkdir(parents=True)
     shutil.copyfile(fixture, signer / "src" / "sigstore_fixture.rs")
@@ -423,7 +436,8 @@ def official_test_signature(hya, scratch, archive, env):
         '#[allow(dead_code)] mod sigstore_fixture;\n'
         'fn main() -> std::io::Result<()> {\n'
         '    let paths: Vec<_> = std::env::args_os().skip(1).collect();\n'
-        '    let (root, proof) = sigstore_fixture::signed_fixture(&std::fs::read(&paths[0])?);\n'
+        '    let artifact = std::fs::read(&paths[0])?;\n'
+        f'{sign}'
         '    std::fs::write(&paths[1], root)?;\n'
         '    std::fs::write(&paths[2], proof)\n'
         '}\n'
