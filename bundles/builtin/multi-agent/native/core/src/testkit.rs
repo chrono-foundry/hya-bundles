@@ -119,6 +119,8 @@ pub struct FakeHost {
     /// continues from it.
     released_epochs: Mutex<HashMap<(String, String), u64>>,
     transient: Mutex<HashMap<TransientKey, watch::Sender<Option<Value>>>>,
+    /// Every transient state write, in order.
+    pub transient_writes: Mutex<Vec<(TransientKey, Option<Value>)>>,
     scripts: Mutex<HashMap<SessionId, VecDeque<Script>>>,
     script_ready: Notify,
     pub hold_turns: AtomicBool,
@@ -173,6 +175,7 @@ impl FakeHost {
             claims: Mutex::new(HashMap::new()),
             released_epochs: Mutex::new(HashMap::new()),
             transient: Mutex::new(HashMap::new()),
+            transient_writes: Mutex::new(Vec::new()),
             scripts: Mutex::new(HashMap::new()),
             script_ready: Notify::new(),
             hold_turns: AtomicBool::new(false),
@@ -259,6 +262,22 @@ impl FakeHost {
             .unwrap()
             .get(&(SESSION_FENCE_CLAIMS.to_owned(), actor.to_string()))
             .cloned()
+    }
+
+    /// The values written to `key` of `bundle` on `session`, in order.
+    pub fn transient_history(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+    ) -> Vec<Option<Value>> {
+        self.transient_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((b, s, k), _)| b == bundle && *s == session && k == key)
+            .map(|(_, value)| value.clone())
+            .collect()
     }
 
     pub fn transient(&self, bundle: &str, session: SessionId, key: &str) -> Option<Value> {
@@ -540,6 +559,10 @@ impl HostBundleStorage for FakeHost {
         key: &str,
         value: Option<Value>,
     ) -> Result<(), HostError> {
+        self.transient_writes
+            .lock()
+            .unwrap()
+            .push(((bundle.to_owned(), session, key.to_owned()), value.clone()));
         self.transient
             .lock()
             .unwrap()
