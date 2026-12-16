@@ -779,3 +779,44 @@ async fn deadline_cancels_the_call_and_keeps_its_terminal_usage() {
         .await
         .unwrap();
 }
+
+/// The host binds a native service only when the manifest's
+/// `required_interfaces` and `describe().requires` agree. A mismatch silently
+/// disables automatic titles, and `hya bundle verify` does not report it.
+#[test]
+fn describe_requires_matches_manifest_required_interfaces() {
+    const IDS: [(&str, u32); 4] = [
+        ("SessionStore", 1),
+        ("ModelCaller", 4),
+        ("CatalogReader", 6),
+        ("BusyLeases", 10),
+    ];
+    let mut described: Vec<u32> = <SessionTitle as BundleAuthor>::new()
+        .describe()
+        .requires
+        .iter()
+        .map(|req| {
+            let name = req.interface.trim_start_matches("hya.native.v3.host.");
+            IDS.iter()
+                .find(|(known, _)| *known == name)
+                .unwrap_or_else(|| panic!("unmapped interface {name}"))
+                .1
+        })
+        .collect();
+    let mut declared: Vec<u32> = include_str!("../../bundle.yaml")
+        .lines()
+        .filter_map(|line| line.split("interface_id:").nth(1))
+        .map(|rest| {
+            rest.trim()
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    described.sort_unstable();
+    declared.sort_unstable();
+    assert_eq!(described, declared);
+}
