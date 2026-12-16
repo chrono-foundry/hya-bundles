@@ -1,6 +1,8 @@
 //! Wire identity shared by Goal and its optional independent evaluators.
 //! The digest covers the complete checked-in contract, including the final LF.
 
+pub mod binary;
+
 /// Business namespace.
 pub const NAMESPACE: &str = "goal/evaluation";
 /// Evaluate one condition against one transcript.

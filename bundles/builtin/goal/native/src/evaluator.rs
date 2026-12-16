@@ -3,6 +3,8 @@
 
 #[cfg(hya_bus)]
 mod via_bus;
+#[cfg(hya_binary_driver)]
+pub(crate) use via_bus::register_binary;
 
 use std::sync::Arc;
 

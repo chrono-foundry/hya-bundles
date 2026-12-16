@@ -23,6 +23,8 @@ pub use evaluator::{
 };
 pub use service::{BUNDLE_ID, GOAL_SERVICE_ID, GoalDriverService};
 
+const DRIVER_HANDLE: u64 = 1;
+
 struct Goal {
     service: GoalDriverService,
     driver: NativeGoalDriver,
@@ -65,7 +67,7 @@ impl BundleAuthor for Goal {
                     interface: "hya.native.v3.bundle.Driver".into(),
                     interface_id: driver_api::ID,
                     revision: driver_api::REVISION,
-                    handle: 1,
+                    handle: DRIVER_HANDLE,
                     name: driver::GOAL_DRIVER_ID.into(),
                     ..Default::default()
                 },
@@ -94,6 +96,8 @@ impl BundleAuthor for Goal {
                 packet,
             ))
         });
+        #[cfg(hya_binary_driver)]
+        evaluator::register_binary(router, DRIVER_HANDLE);
         router.register(service_api::ID, |bundle, ctx, req, packet| {
             Box::pin(service_api::dispatch(
                 &bundle.service,

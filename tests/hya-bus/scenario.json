@@ -5,7 +5,7 @@
     {
       "grant": true,
       "replies": ["verified-42"],
-      "expected_stdout": "Achieved { iterations: 1, reason: \"independent bus verdict\" }"
+      "expected_stdout": "Achieved { iterations: 1, reason: \"independent binary verdict\" }"
     },
     {
       "grant": false,
@@ -15,7 +15,7 @@
     {
       "grant": true,
       "replies": ["verified-42"],
-      "expected_stdout": "Achieved { iterations: 1, reason: \"independent bus verdict\" }"
+      "expected_stdout": "Achieved { iterations: 1, reason: \"independent binary verdict\" }"
     }
   ]
 }

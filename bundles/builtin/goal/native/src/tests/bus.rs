@@ -192,3 +192,104 @@ async fn cancellation_and_oversize_leave_invocation_unconsumed() -> Result<(), C
     );
     Ok(())
 }
+
+fn binary_target(provider: &str) -> h::CapabilityMatch {
+    let mut matched = target(provider);
+    let spec = matched.spec.as_mut().unwrap();
+    spec.revision = contract::binary::REVISION;
+    spec.schema_sha256 = contract::binary::SCHEMA_SHA256.to_vec();
+    matched
+}
+
+fn discover_both(host: &TestHost) -> Result<(), CallError> {
+    host.script(
+        dir::DISCOVER,
+        Ok(Packet::new(h::DiscoverCapabilitiesResponse {
+            matches: vec![target("test/json"), binary_target("test/binary")],
+            selected_index: Some(1),
+        })),
+    )
+}
+
+fn binary_response(host: &TestHost, payload: &[u8]) -> Result<(), CallError> {
+    host.script(
+        dir::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(binary_target("test/binary")),
+            payload: payload.to_vec(),
+        })),
+    )
+}
+
+#[tokio::test]
+async fn highest_revision_encodes_the_whole_transcript_and_can_change_next_round()
+-> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let ctx = host.context();
+    let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()));
+    let cancel = CancellationToken::new();
+    let full = "\n".repeat(MAX_PAYLOAD - 4 - "goal".len());
+    binary_response(&host, b"\0not yet\0")?;
+    discover_both(&host)?;
+    assert_eq!(
+        judge
+            .evaluate("goal", &format!("{full}x"), &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_RESOURCE_EXHAUSTED
+    );
+    // Exactly 24 KiB encoded. JSON escaping would exceed the cap.
+    discover_both(&host)?;
+    assert_eq!(
+        judge.evaluate("goal", &full, &cancel).await?,
+        Verdict {
+            met: false,
+            reason: "not yet\0".into()
+        }
+    );
+    discover(&host, &["test/json"])?;
+    respond(&host, "test/json", br#"{"met":true,"reason":"old"}"#)?;
+    assert_eq!(judge.evaluate("goal", "next", &cancel).await?.reason, "old");
+    Ok(())
+}
+
+#[tokio::test]
+async fn binary_requires_unique_authorized_revision_and_never_reinterprets_errors()
+-> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    host.hook(EVALUATE_HOOK, json!({"met":true}));
+    model_reply(&host, r#"{"met":true}"#)?;
+    let ctx = host.context();
+    let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()))
+        .with_fallback(Arc::new(ModelGoalEvaluator::new(&ctx, None)));
+    let cancel = CancellationToken::new();
+    let call = || judge.evaluate("goal", "evidence", &cancel);
+    host.script(
+        dir::DISCOVER,
+        Ok(Packet::new(h::DiscoverCapabilitiesResponse {
+            matches: vec![
+                target("test/json"),
+                binary_target("test/a"),
+                binary_target("test/b"),
+            ],
+            selected_index: None,
+        })),
+    )?;
+    assert_eq!(call().await.unwrap_err().code, STATUS_FAILED_PRECONDITION);
+
+    for bad in [b"".as_slice(), b"\x02", b"\x01\xff", br#"{"met":true}"#] {
+        discover_both(&host)?;
+        binary_response(&host, bad)?;
+        assert_eq!(call().await.unwrap_err().code, STATUS_DATA_LOSS);
+    }
+    discover_both(&host)?;
+    respond(&host, "test/binary", br#"{"met":true}"#)?;
+    assert_eq!(call().await.unwrap_err().code, STATUS_DATA_LOSS);
+    for status in [STATUS_NOT_FOUND, STATUS_CANCELLED, STATUS_UNAVAILABLE] {
+        discover_both(&host)?;
+        host.script(dir::INVOKE, Err(status.into()))?;
+        assert_eq!(call().await.unwrap_err().code, status);
+    }
+    Ok(())
+}

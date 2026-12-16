@@ -35,8 +35,8 @@ and the real-host suite to exercise their own interfaces.
 ### Goal on hya-bus
 
 An optional [Goal evaluator](tests/hya-bus/README.md) can judge each iteration
-through hya-bus. The linked guide covers SDK compatibility, the exact JSON
-contract, scoped authorization and a real command-line test. The fixture
+through hya-bus. The linked guide covers SDK compatibility, binary and JSON
+contracts, scoped authorization and a real command-line test. The fixture
 stays outside the published bundle inventory.
 
 ### Multi-agent stream governor defaults
