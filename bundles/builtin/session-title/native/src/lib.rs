@@ -45,7 +45,7 @@ impl BundleAuthor for SessionTitle {
             .collect::<Vec<_>>();
         DescribeResponse {
             concurrency: Concurrency::Concurrent as i32,
-            requires: ["SessionStore", "CatalogReader", "ModelCaller", "BusyLeases"]
+            requires: ["SessionStore", "CatalogReader", "ModelCaller"]
                 .map(
                     |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
                         interface: format!("hya.native.v3.host.{name}"),
