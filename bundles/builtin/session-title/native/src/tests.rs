@@ -187,13 +187,15 @@ impl TitleHarness {
         )
     }
 
-    fn lease(&self) -> Result<(), CallError> {
+    /// Script the reads a title job makes before its model call. No busy
+    /// lease is scripted: the test host fails unscripted `BusyLeases` calls.
+    fn title_reads(&self, session: SessionId) -> Result<(), CallError> {
+        self.meta(session, None, None)?;
+        self.prompt(1)?;
         self.host.script(
-            busy_leases::ACQUIRE,
-            Ok(Packet::new(h::AcquireResponse { lease: 1 })),
-        )?;
-        self.host
-            .script(busy_leases::RELEASE, Ok(Packet::default()))
+            catalog_reader::AGENT_CALL_OPTIONS,
+            Ok(Packet::new(h::AgentCallOptionsResponse::default())),
+        )
     }
 
     fn title_call(
@@ -202,13 +204,7 @@ impl TitleHarness {
         response: Result<h::CompleteResponse, CallError>,
         end_title: Option<&str>,
     ) -> Result<(), CallError> {
-        self.lease()?;
-        self.meta(session, None, None)?;
-        self.prompt(1)?;
-        self.host.script(
-            catalog_reader::AGENT_CALL_OPTIONS,
-            Ok(Packet::new(h::AgentCallOptionsResponse::default())),
-        )?;
+        self.title_reads(session)?;
         if let Ok(response) = response.as_ref()
             && !response.text.trim().is_empty()
         {
@@ -471,7 +467,6 @@ async fn no_title_agent_means_no_model_call() -> Result<(), CallError> {
     let harness = TitleHarness::new().await?;
     let unavailable = harness.session();
     let next = harness.session();
-    harness.lease()?;
     harness.meta(unavailable, None, None)?;
     harness.prompt(1)?;
     harness.host.script(
@@ -495,9 +490,7 @@ async fn skips_child_shell_first_and_manually_titled_sessions() -> Result<(), Ca
     let shell = harness.session();
     let manual = harness.session();
     let next = harness.session();
-    harness.lease()?;
     harness.meta(child, None, Some(next))?;
-    harness.lease()?;
     harness.meta(manual, Some("Manual title"), None)?;
     harness.title_call(next, result("Model title"), None)?;
     harness
@@ -600,7 +593,6 @@ async fn a_second_user_prompt_makes_the_title_job_ineligible() -> Result<(), Cal
     let harness = TitleHarness::new().await?;
     let multi = harness.session();
     let next = harness.session();
-    harness.lease()?;
     harness.meta(multi, None, None)?;
     harness.prompt(2)?;
     harness.title_call(next, result("Next"), None)?;
@@ -610,4 +602,221 @@ async fn a_second_user_prompt_makes_the_title_job_ineligible() -> Result<(), Cal
     assert!(harness.titles(multi).is_empty());
     assert_eq!(harness.titles(next), ["Next"]);
     Ok(())
+}
+
+fn service_session(
+    session: SessionId,
+) -> Packet<b::ServiceSession, hya_bundle_sdk::AttachmentData> {
+    Packet::new(b::ServiceSession {
+        handle: TITLE_SERVICE,
+        session: session.to_string(),
+    })
+}
+
+impl TitleHarness {
+    fn stall_model(&self, deadline: Option<Duration>) {
+        let mut model = self.bundle.service.test_model.lock().unwrap();
+        model.stall = true;
+        model.deadline = deadline;
+    }
+
+    async fn wait_pending(&self, session: SessionId) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !self.bundle.service.is_pending(session) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_idle(&self, session: SessionId) -> Result<(), CallError> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            service::Handler::wait_session_idle(
+                &self.bundle,
+                &self.host.context(),
+                service_session(session),
+            ),
+        )
+        .await
+        .expect("title job should settle")?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn title_job_does_not_take_a_busy_lease() -> Result<(), CallError> {
+    // A lease would make the host hold the user's turn open until the title
+    // call ends and refuse the next prompt meanwhile.
+    let harness = TitleHarness::new().await?;
+    let session = harness.session();
+    harness
+        .host
+        .script(busy_leases::ACQUIRE, Err(STATUS_UNAVAILABLE.into()))?;
+    harness.title_call(session, result("Leaseless title"), None)?;
+    harness.observe(&[started(session)]).await?;
+    harness.wait_for_title(session).await;
+    harness.stop().await?;
+    assert_eq!(harness.titles(session), ["Leaseless title"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_title_call_gives_up_at_its_deadline() -> Result<(), CallError> {
+    let harness = TitleHarness::new().await?;
+    let session = harness.session();
+    harness.stall_model(Some(Duration::from_millis(50)));
+    harness.title_reads(session)?;
+    harness.observe(&[started(session)]).await?;
+    harness.wait_pending(session).await;
+    harness.wait_idle(session).await?;
+    // The session is settled: a later turn does not retry the title.
+    harness.observe(&[started(session)]).await?;
+    tokio::task::yield_now().await;
+    assert!(!harness.bundle.service.is_pending(session));
+    harness.stop().await?;
+    assert!(harness.titles(session).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_session_stops_an_in_flight_title_call() -> Result<(), CallError> {
+    let harness = TitleHarness::new().await?;
+    let session = harness.session();
+    // The default deadline is far beyond the test timeout: only cancellation
+    // can end this call.
+    harness.stall_model(None);
+    harness.title_reads(session)?;
+    harness.observe(&[started(session)]).await?;
+    harness.wait_pending(session).await;
+    let reply = service::Handler::cancel_session(
+        &harness.bundle,
+        &harness.host.context(),
+        service_session(session),
+    )
+    .await?;
+    assert!(reply.message.signalled);
+    harness.wait_idle(session).await?;
+    harness.stop().await?;
+    assert!(harness.titles(session).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_deleted_during_the_call_is_not_titled() -> Result<(), CallError> {
+    let harness = TitleHarness::new().await?;
+    let session = harness.session();
+    harness.title_reads(session)?;
+    harness.host.script(
+        model_caller::COMPLETE,
+        Ok(Packet::new(h::CompleteResponse {
+            text: "Too late".into(),
+            usage: Some(w::TokenUsage {
+                input: 5,
+                output: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    )?;
+    // The re-check before the write finds no session.
+    harness.host.script(
+        session_store::SESSION_METADATA,
+        Ok(Packet::new(h::SessionMetadataResponse { metadata: None })),
+    )?;
+    harness.observe(&[started(session)]).await?;
+    // The usage record precedes the re-check.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.host.events(session).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    harness.wait_idle(session).await?;
+    harness.stop().await?;
+    assert!(harness.titles(session).is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_cancels_the_call_and_keeps_its_terminal_usage() {
+    use crate::service::within_deadline;
+    use hya_bundle_sdk::status::STATUS_DEADLINE_EXCEEDED;
+    let (job, deadline) = (
+        CancellationToken::new(),
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    );
+    let call_token = job.child_token();
+    let mut usage = None;
+    let error = within_deadline(deadline, &call_token, &job, async {
+        call_token.cancelled().await;
+        usage = Some(7);
+        Err(STATUS_CANCELLED.into())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, STATUS_DEADLINE_EXCEEDED);
+    assert_eq!(usage, Some(7));
+    assert!(!job.is_cancelled());
+
+    // A call that ignores cancellation is dropped after the grace period.
+    let call_token = job.child_token();
+    let error = within_deadline(
+        tokio::time::Instant::now(),
+        &call_token,
+        &job,
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, STATUS_DEADLINE_EXCEEDED);
+
+    // A call that ends in time keeps its own result.
+    let call_token = job.child_token();
+    within_deadline(deadline, &call_token, &job, async { Ok(()) })
+        .await
+        .unwrap();
+}
+
+/// The host binds a native service only when the manifest's
+/// `required_interfaces` and `describe().requires` agree. A mismatch silently
+/// disables automatic titles, and `hya bundle verify` does not report it.
+#[test]
+fn describe_requires_matches_manifest_required_interfaces() {
+    const IDS: [(&str, u32); 4] = [
+        ("SessionStore", 1),
+        ("ModelCaller", 4),
+        ("CatalogReader", 6),
+        ("BusyLeases", 10),
+    ];
+    let mut described: Vec<u32> = <SessionTitle as BundleAuthor>::new()
+        .describe()
+        .requires
+        .iter()
+        .map(|req| {
+            let name = req.interface.trim_start_matches("hya.native.v3.host.");
+            IDS.iter()
+                .find(|(known, _)| *known == name)
+                .unwrap_or_else(|| panic!("unmapped interface {name}"))
+                .1
+        })
+        .collect();
+    let mut declared: Vec<u32> = include_str!("../../bundle.yaml")
+        .lines()
+        .filter_map(|line| line.split("interface_id:").nth(1))
+        .map(|rest| {
+            rest.trim()
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    described.sort_unstable();
+    declared.sort_unstable();
+    assert_eq!(described, declared);
 }
