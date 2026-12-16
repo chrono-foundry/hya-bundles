@@ -1,15 +1,13 @@
 //! Interactive plan approval tool and its visibility hook.
 
-use hya_bundle_sdk::dispatch::{
+use hya_bus::dispatch::{
     bundle::{hook, tool},
     host::tool_host,
 };
-use hya_bundle_sdk::status::{
-    STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
-};
-use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs, host as h};
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bus::wire::{self as w, bundle as b, handshake as hs, host as h};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 use serde_json::json;
 
 const NAME: &str = "plan_exit";
@@ -63,7 +61,7 @@ impl BundleAuthor for Plan {
 
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.0);
-        hya_bundle_sdk::register_interface!(router, hook);
+        hya_bus::register_interface!(router, hook);
     }
 }
 
@@ -181,13 +179,13 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for Plan {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Plan, id = "hya/plan", version = "0.2.3");
+hya_bus::export_native_bundle_v3!(Plan, id = "hya/plan", version = "0.2.3");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hook::Handler;
-    use hya_bundle_sdk::test_host::TestHost;
+    use hya_bus::test_host::TestHost;
 
     #[tokio::test]
     async fn approval_uses_the_scoped_question_effect() -> Result<(), CallError> {

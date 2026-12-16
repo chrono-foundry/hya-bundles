@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use hya_bundle_native_v3::obj_schema;
 use hya_bundle_native_v3::path::{display_path, normalize};
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,8 +15,8 @@ use crate::lsp_post_edit;
 use crate::service::CodingExtrasState;
 use hya_bundle_native_v3::ProjectScope;
 use hya_bundle_native_v3::ToolContext;
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::{Action, Resource};
+use hya_bus::ToolError;
+use hya_bus::{Action, Resource};
 
 pub(crate) struct ApplyPatchTool {
     state: Arc<CodingExtrasState>,

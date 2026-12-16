@@ -75,19 +75,19 @@ fn validate_own_workflows() -> Result<(), String> {
     Ok(())
 }
 
-use hya_bundle_sdk::dispatch::bundle::{
+use hya_bus::dispatch::bundle::{
     bundle_api, reducer as reducer_api, service as service_api, tool as tool_api,
 };
-use hya_bundle_sdk::reducer::Reducers;
-use hya_bundle_sdk::tools::Tools;
-use hya_bundle_sdk::wire::{
+use hya_bus::reducer::Reducers;
+use hya_bus::tools::Tools;
+use hya_bus::wire::{
     self as w, bundle as b,
     handshake::{
         Concurrency, DescribeResponse, Export, InterfaceRequirement, Registration,
         registration::Descriptor,
     },
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, CallContext, CallError, NegotiateContext, Packet, Router,
 };
 
@@ -174,14 +174,14 @@ impl BundleAuthor for Workflow {
 
     fn negotiate(&self, _: &NegotiateContext) -> Result<(), CallError> {
         validate_own_workflows().map_err(|err| {
-            hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT, err)
+            hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT, err)
         })
     }
 
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.tool);
         Reducers::register(router, |bundle| &bundle.reducers);
-        hya_bundle_sdk::register_interface!(router, service_api);
+        hya_bus::register_interface!(router, service_api);
         router.register(bundle_api::ID, |bundle, ctx, req, packet| {
             Box::pin(bundle_api::dispatch(
                 &bundle.api,

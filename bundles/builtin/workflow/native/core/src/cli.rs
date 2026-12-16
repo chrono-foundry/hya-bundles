@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::api::{ApiReply, ApiRequest};
-use hya_bundle_sdk::CallContext;
+use hya_bus::CallContext;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -501,7 +501,7 @@ const fn route_failure_name(class: WorkflowRouteFailureClass) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_bundle_sdk::{AgentName, MemberId, ModelRef, OwnerRunId, SessionId};
+    use hya_bus::{AgentName, MemberId, ModelRef, OwnerRunId, SessionId};
 
     use super::*;
     use crate::model::{

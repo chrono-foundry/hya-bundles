@@ -1,18 +1,18 @@
 //! Replace the built-in `task` tool using only the Native ABI v3 SDK.
 
-use hya_bundle_sdk::dispatch::{
+use hya_bus::dispatch::{
     bundle::tool,
     host::{catalog_reader, session_store, tool_host, turn_runner},
 };
-use hya_bundle_sdk::serde_json::{self, Value, json};
-use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED};
-use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
-use hya_bundle_sdk::wire::{
+use hya_bus::serde_json::{self, Value, json};
+use hya_bus::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED};
+use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bus::wire::{
     self as w, bundle as b,
     handshake::{Concurrency, DescribeResponse, InterfaceRequirement, Registration, registration},
     host as h,
 };
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
 const DEFAULT_AGENT: &str = "hya-bare";
 const DESCRIPTION: &str =
@@ -217,7 +217,7 @@ fn error(code: u32, message: String) -> CallError {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(MiniAgents, id = "example/mini-agents", version = "0.2.3");
+hya_bus::export_native_bundle_v3!(MiniAgents, id = "example/mini-agents", version = "0.2.3");
 
 #[cfg(test)]
 mod tests {
@@ -237,8 +237,8 @@ mod tests {
     }
     #[tokio::test]
     async fn task_returns_the_childs_result_after_scoped_authorization() -> Result<(), CallError> {
-        use hya_bundle_sdk::conversion::json as attach_json;
-        use hya_bundle_sdk::test_host::TestHost;
+        use hya_bus::conversion::json as attach_json;
+        use hya_bus::test_host::TestHost;
 
         let host = TestHost::new("example/mini-agents");
         host.script(

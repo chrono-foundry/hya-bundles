@@ -11,7 +11,7 @@ use crate::runtime_types::{
     SessionListFilter, SessionSummaryMeta,
 };
 use async_trait::async_trait;
-use hya_bundle_sdk::{
+use hya_bus::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, ModelRef, OwnerRunId,
     Projection, Role, SessionId,
 };
@@ -76,7 +76,7 @@ fn user_texts(host: &FakeHost, session: SessionId) -> Vec<String> {
         .filter(|message| message.role == Role::User)
         .flat_map(|message| &message.parts)
         .filter_map(|part| match part {
-            hya_bundle_sdk::PartProjection::Text { text, .. } => Some(text.clone()),
+            hya_bus::PartProjection::Text { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -368,7 +368,7 @@ async fn a_team_slow_to_route_mail_does_not_hold_back_another_team() {
 /// target with `"LAGGED_MAIL_BODY"`, and advances its inbox cursor cleanly.
 #[tokio::test]
 async fn bus_lag_resync_on_capacity_four_bus_with_32_heartbeats_recovers_body_and_cursor() {
-    use hya_bundle_sdk::FinishReason;
+    use hya_bus::FinishReason;
     let host = FakeHost::with_bus_capacity(4);
     host.hold_turns.store(true, Ordering::SeqCst);
     let root = host.root("build");
@@ -424,8 +424,8 @@ async fn bus_lag_resync_on_capacity_four_bus_with_32_heartbeats_recovers_body_an
         ),
     );
     for tick in 1..=32_u64 {
-        host.publish(hya_bundle_sdk::Envelope {
-            seq: hya_bundle_sdk::EventSeq(0),
+        host.publish(hya_bus::Envelope {
+            seq: hya_bus::EventSeq(0),
             ts_millis: 0,
             event: crate::model::Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
                 handle: "main".to_owned(),
@@ -440,11 +440,12 @@ async fn bus_lag_resync_on_capacity_four_bus_with_32_heartbeats_recovers_body_an
     host.until("lead receives LAGGED_MAIL_BODY and advances cursor", || {
         let proj = host.fold(root);
         let has_body = proj.session.messages.iter().any(|m| {
-            m.role == hya_bundle_sdk::Role::User
-                && m.parts.iter().any(|p| matches!(
+            m.role == hya_bus::Role::User && m.parts.iter().any(|p| {
+                matches!(
                     p,
-                    hya_bundle_sdk::PartProjection::Text { text, .. } if text.contains("LAGGED_MAIL_BODY")
-                ))
+                    hya_bus::PartProjection::Text { text, .. } if text.contains("LAGGED_MAIL_BODY")
+                )
+            })
         });
         let cursor = TeamState::of(&proj).unwrap().cursor("main");
         has_body && cursor >= 1
@@ -453,11 +454,12 @@ async fn bus_lag_resync_on_capacity_four_bus_with_32_heartbeats_recovers_body_an
     let final_proj = host.fold(root);
     assert!(
         final_proj.session.messages.iter().any(|m| {
-            m.role == hya_bundle_sdk::Role::User
-                && m.parts.iter().any(|p| matches!(
+            m.role == hya_bus::Role::User && m.parts.iter().any(|p| {
+                matches!(
                     p,
-                    hya_bundle_sdk::PartProjection::Text { text, .. } if text.contains("LAGGED_MAIL_BODY")
-                ))
+                    hya_bus::PartProjection::Text { text, .. } if text.contains("LAGGED_MAIL_BODY")
+                )
+            })
         }),
         "recovered lead prompt must carry LAGGED_MAIL_BODY"
     );

@@ -2,14 +2,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::{
     bundle::{commit_observer, hook},
     host::{bundle_storage, session_store},
 };
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{CallError, Event, Packet, SessionId};
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{CallError, Event, Packet, SessionId};
 use serde_json::{Value, json};
 
 use super::*;

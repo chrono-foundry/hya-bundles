@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use std::fmt::Write as _;
 
-use hya_bundle_sdk::dispatch::host::session_store;
-use hya_bundle_sdk::status::{STATUS_CANCELLED, STATUS_INTERNAL};
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{CallContext, CallError, Packet, SessionId};
+use hya_bus::dispatch::host::session_store;
+use hya_bus::status::{STATUS_CANCELLED, STATUS_INTERNAL};
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{CallContext, CallError, Packet, SessionId};
 use tokio_util::sync::CancellationToken;
 
 /// Terminal outcome of a goal or loop run.
@@ -297,7 +297,7 @@ pub async fn render_transcript(
             let message = match (&row.message, &row.message_body) {
                 (Some(message), _) => message,
                 (_, Some(body)) => {
-                    decoded = hya_native_v3_wire::rpc::decode_message::<w::Message>(
+                    decoded = hya_bus_transport::decode_message::<w::Message>(
                         &reply.attachment(body)?.bytes,
                         host.encoding() as u32,
                     )?;

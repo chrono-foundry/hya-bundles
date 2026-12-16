@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::closed_obj_schema;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +13,7 @@ use crate::hashline::{
 use crate::read_media::{ReadFileKind, attachment_value, classify_file};
 use hya_bundle_native_v3::ToolContext;
 use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
-use hya_bundle_sdk::{Action, Resource, ToolError};
+use hya_bus::{Action, Resource, ToolError};
 
 /// Accepted Read arguments, including the hidden legacy path spelling.
 #[derive(Deserialize)]

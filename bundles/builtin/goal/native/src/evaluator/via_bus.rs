@@ -1,11 +1,11 @@
 //! Single-target routing for the session's independent evaluator.
 use hya_bundle_goal_evaluation::{self as contract, binary};
 use hya_bundle_native_v3::error;
-use hya_bundle_sdk::status::{
+use hya_bus::status::{
     STATUS_DATA_LOSS, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
     STATUS_NOT_FOUND, STATUS_RESOURCE_EXHAUSTED,
 };
-use hya_bundle_sdk::{CallContext, CallError, bus};
+use hya_bus::{CallContext, CallError, bus};
 
 use super::{EvaluateHookInput, EvaluateHookReply, Verdict};
 
@@ -37,7 +37,7 @@ fn bad_verdict() -> CallError {
 // An explicit binary call judges an existing transcript. It never runs a
 // worker, discovers a different revision or calls a fallback model.
 #[cfg(hya_binary_driver)]
-pub(crate) fn register_binary(router: &mut hya_bundle_sdk::Router<crate::Goal>, handle: u64) {
+pub(crate) fn register_binary(router: &mut hya_bus::Router<crate::Goal>, handle: u64) {
     router.binary_driver(
         handle,
         binary_spec(),

@@ -1,8 +1,8 @@
 //! Domain values exchanged between the team supervisor and its host RPC client.
 
 use async_trait::async_trait;
-use hya_bundle_sdk::bundle::{ApiMethod, ApiScope, PreparedAgent};
-use hya_bundle_sdk::{
+use hya_bus::bundle::{ApiMethod, ApiScope, PreparedAgent};
+use hya_bus::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, ProjectId, Projection, SessionId, TokenUsage, ToolCallId,
     ToolName, ToolSchema, UsagePurpose,
@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-pub use hya_bundle_sdk::SESSION_FENCE_CLAIMS;
+pub use hya_bus::SESSION_FENCE_CLAIMS;
 
 /// Lightweight metadata summary for a persisted session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,11 +64,7 @@ pub struct AppendBatch {
     /// Events, each appended to its own session's log, in order.
     pub events: Vec<(SessionId, Event)>,
     /// Host grants for foreign events in this batch.
-    pub prepared: Vec<(
-        SessionId,
-        Event,
-        hya_bundle_sdk::wire::PreparedEventCapability,
-    )>,
+    pub prepared: Vec<(SessionId, Event, hya_bus::wire::PreparedEventCapability)>,
     /// Leases taken as [`HostBundleStorage::acquire_claim`] takes them.
     pub acquire: Vec<BundleClaimRequest>,
     /// Leases released as [`HostBundleStorage::release_claim`] releases them.
@@ -408,11 +404,7 @@ pub struct BundleApiInvocation {
 #[derive(Clone, Debug)]
 pub struct BundleApiResult {
     /// Host-minted grants for prepared foreign extension events.
-    pub prepared: Vec<(
-        SessionId,
-        Event,
-        hya_bundle_sdk::wire::PreparedEventCapability,
-    )>,
+    pub prepared: Vec<(SessionId, Event, hya_bus::wire::PreparedEventCapability)>,
     /// HTTP-style status code (`200..=599`).
     pub status: u16,
     /// JSON response body.
@@ -604,7 +596,7 @@ pub enum NativeTurnAdmitOutcome {
     },
 }
 
-use hya_bundle_sdk::ToolError;
+use hya_bus::ToolError;
 use std::fmt;
 
 /// Typed errors returned by [`HostRuntime`] services and native

@@ -11,7 +11,7 @@ use crate::formatter::{FormatterError, FormatterProvider, FormatterStatus};
 use crate::lsp_service::{LspError, LspProvider, LspRequest};
 use async_trait::async_trait;
 use hya_bundle_native_v3::testing::{Rule, TestToolContext as ToolCtx};
-use hya_bundle_sdk::{Action, SessionId};
+use hya_bus::{Action, SessionId};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 

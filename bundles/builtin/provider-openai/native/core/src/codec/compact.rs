@@ -5,8 +5,8 @@
 
 use serde_json::{Value, json};
 
-use hya_bundle_sdk::context::TODO_LIST_HEADER;
-pub use hya_bundle_sdk::context::{COMPACT_CONTEXT_MARKER, RESPONSES_COMPACT_ITEMS_MARKER};
+use hya_bus::context::TODO_LIST_HEADER;
+pub use hya_bus::context::{COMPACT_CONTEXT_MARKER, RESPONSES_COMPACT_ITEMS_MARKER};
 
 use super::ProviderError;
 

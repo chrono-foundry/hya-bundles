@@ -9,7 +9,7 @@ use crate::fixtures::{
     start_sse_server,
 };
 use futures::StreamExt as _;
-use hya_bundle_sdk::{Event, Message, MessageId, Part, PartId, SessionId};
+use hya_bus::{Event, Message, MessageId, Part, PartId, SessionId};
 use hya_provider_google::GoogleProtocol;
 use hya_provider_openai_core::codec::{CompletionRequest, ProviderError, ReasoningEffort};
 use serde_json::{Value, json};

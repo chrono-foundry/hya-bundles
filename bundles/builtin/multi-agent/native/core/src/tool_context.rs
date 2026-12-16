@@ -1,9 +1,9 @@
 //! Scoped tool inputs and dynamic permission checks.
 
 use async_trait::async_trait;
-use hya_bundle_sdk::dispatch::host::tool_host;
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{
+use hya_bus::dispatch::host::tool_host;
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{
     ActorClaim, CallContext, Packet, PermissionError, SessionId, ToolCallId, ToolError, ToolName,
     ToolSchema,
 };
@@ -60,8 +60,8 @@ impl ToolCtx<'_> {
             Some(Outcome::Permission(permission)) => match permission.decision() {
                 w::PermissionDecision::AllowOnce | w::PermissionDecision::AllowAlways => Ok(()),
                 _ => Err(ToolError::Permission(PermissionError::Denied {
-                    action: hya_bundle_sdk::Action::Task,
-                    resource: hya_bundle_sdk::Resource::Agent(agent.into()),
+                    action: hya_bus::Action::Task,
+                    resource: hya_bus::Resource::Agent(agent.into()),
                     reason: None,
                     feedback: permission.feedback,
                 })),

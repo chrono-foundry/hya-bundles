@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use hya_bundle_sdk::reducer::Reducer;
-use hya_bundle_sdk::{Envelope, EventSeq};
+use hya_bus::reducer::Reducer;
+use hya_bus::{Envelope, EventSeq};
 use hya_multi_agent_core::fold::TeamReducer;
 use hya_multi_agent_core::governor::configure_streams;
 use hya_multi_agent_core::model::{BUNDLE_ID, TeamState};
@@ -15,13 +15,13 @@ use serde_json::{Value, json};
 /// This compares the exact bytes returned by the ABI v3 reducer interface.
 #[tokio::test]
 async fn recorded_team_states_match_v2_bytes_and_reclaim_handles() {
-    use hya_bundle_sdk::Packet;
-    use hya_bundle_sdk::conversion::encode_envelope;
-    use hya_bundle_sdk::dispatch::bundle::reducer::Handler;
-    use hya_bundle_sdk::reducer::Reducers;
-    use hya_bundle_sdk::status::STATUS_NOT_FOUND;
-    use hya_bundle_sdk::test_host::TestHost;
-    use hya_bundle_sdk::wire::bundle as b;
+    use hya_bus::Packet;
+    use hya_bus::conversion::encode_envelope;
+    use hya_bus::dispatch::bundle::reducer::Handler;
+    use hya_bus::reducer::Reducers;
+    use hya_bus::status::STATUS_NOT_FOUND;
+    use hya_bus::test_host::TestHost;
+    use hya_bus::wire::bundle as b;
 
     const FIXTURE: &str = include_str!("fixtures/core_team_log.json");
     const EXPECTED: &[u8] = include_bytes!("fixtures/team_state_v2.json");
@@ -108,11 +108,11 @@ async fn recorded_team_states_match_v2_bytes_and_reclaim_handles() {
 
 #[test]
 fn member_generation_shares_unchanged_inbox_storage() {
-    let session = hya_bundle_sdk::SessionId::new();
+    let session = hya_bus::SessionId::new();
     let mut original = TeamState::default();
     Arc::make_mut(&mut original.inboxes).insert("main".into(), Default::default());
     let base = Arc::new(original);
-    let event = hya_bundle_sdk::Event::Extension {
+    let event = hya_bus::Event::Extension {
         session,
         bundle: BUNDLE_ID.into(),
         kind: "handoff_committed".into(),
@@ -138,8 +138,8 @@ fn member_generation_shares_unchanged_inbox_storage() {
 
 #[tokio::test]
 async fn stream_policy_configures_the_three_host_depth_pools() {
-    use hya_bundle_sdk::test_host::TestHost;
-    use hya_bundle_sdk::wire::host::{ConfigureRequest, StreamTier};
+    use hya_bus::test_host::TestHost;
+    use hya_bus::wire::host::{ConfigureRequest, StreamTier};
 
     let host = TestHost::new(BUNDLE_ID);
     configure_streams(&host.context()).await.unwrap();

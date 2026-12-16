@@ -4,14 +4,14 @@
 //! dispatchable as a hidden registry alias (same batch input shape).
 
 use hya_bundle_native_v3::obj_schema;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use hya_bundle_native_v3::ToolContext;
 use hya_bundle_native_v3::{apply_effect, effect_request};
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::wire::host::{self as h, question_answer::Answer as QuestionAnswer};
+use hya_bus::ToolError;
+use hya_bus::wire::host::{self as h, question_answer::Answer as QuestionAnswer};
 
 pub(crate) struct AskUserTool;
 
@@ -100,7 +100,7 @@ impl AskUserTool {
         )
         .await
         .map_err(|err| {
-            if err.code == hya_bundle_sdk::status::STATUS_CANCELLED {
+            if err.code == hya_bus::status::STATUS_CANCELLED {
                 ToolError::Cancelled
             } else {
                 ToolError::Other(format!("ask_user unavailable: {}", err.message))

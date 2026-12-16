@@ -12,14 +12,14 @@ pub use hya_bundle_iteration_driver::{
     wrap_up_directive,
 };
 use hya_bundle_native_v3::{bundle_config, session::get_bundle};
-use hya_bundle_sdk::conversion::{decode_body, model, model_ref};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_body, model, model_ref};
+use hya_bus::dispatch::{
     bundle::driver,
     host::{extension_registry, turn_runner},
 };
-use hya_bundle_sdk::wire::{bundle as b, host as h};
-use hya_bundle_sdk::{AgentName, ModelRef, SessionId};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::wire::{bundle as b, host as h};
+use hya_bus::{AgentName, ModelRef, SessionId};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -73,7 +73,7 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), CallError> {
     }
     if present < 4 {
         return Err(hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            hya_bus::status::STATUS_INVALID_ARGUMENT,
             format!(
                 "structured goal condition carries only {present}/5 contract sections \
              (objective, success criteria, verification, boundaries, stop conditions); \
@@ -100,7 +100,7 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), CallError> {
             .any(|line| line.trim_start().starts_with("$ "));
     if !has_executable_signal {
         return Err(hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            hya_bus::status::STATUS_INVALID_ARGUMENT,
             "structured goal condition has a `## Verification` section without an \
              executable signal; add the exact command (fenced block, backticks, or a \
              `$ ` line)"
@@ -136,7 +136,7 @@ impl IterationGate for GoalGate<'_> {
     ) -> Result<GateOutcome, CallError> {
         let verdict = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             verdict = self.evaluator.evaluate(&self.condition, transcript, cancel) => verdict?,
         };
         if verdict.met {
@@ -191,7 +191,7 @@ impl IterationExecutor for LeadTurnExecutor<'_> {
         let host = self.runtime.host();
         let outcome = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             outcome = host.call(turn_runner::RUN_TURN, Packet::new(h::TurnStartInput {
                     session: self.session.to_string(),
                     prompt: Some(directive.into()),
@@ -203,7 +203,7 @@ impl IterationExecutor for LeadTurnExecutor<'_> {
         };
         if let Some(message) = outcome.message.error {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INTERNAL,
+                hya_bus::status::STATUS_INTERNAL,
                 message,
             ));
         }
@@ -370,7 +370,7 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeGoalDriver {
         input: Packet<b::RunRequest, AttachmentData>,
     ) -> Result<Packet<b::RunResponse, AttachmentData>, CallError> {
         let args: GoalArgs = decode_body(&input, &input.message.args)?
-            .ok_or(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT)?;
+            .ok_or(hya_bus::status::STATUS_INVALID_ARGUMENT)?;
         let request = input.message;
         let cancel = runtime.cancellation().clone();
         let run = GoalRunRequest {
@@ -392,9 +392,6 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeGoalDriver {
 
 fn parse_session(session: &str) -> Result<SessionId, CallError> {
     session.parse::<SessionId>().map_err(|err| {
-        hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
-            err.to_string(),
-        )
+        hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT, err.to_string())
     })
 }

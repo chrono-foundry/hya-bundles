@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::runtime_types::{
     AppendBatch, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime,
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     ActorClaim, Envelope, Event, EventSeq, FinishCause, FinishReason, MemberId, MessageId, PartId,
     PartProjection, Projection, Role, SessionId, ToolPartState,
 };
@@ -411,7 +411,7 @@ pub struct Registration {
     /// `SessionCreated` and `MemberSpawned` events built by the caller.
     pub events: Vec<(SessionId, Event)>,
     /// Agent recorded on the roster.
-    pub agent: hya_bundle_sdk::AgentName,
+    pub agent: hya_bus::AgentName,
 }
 
 /// Directive mail a registration batch sends: `(handle, body)` from the
@@ -594,7 +594,7 @@ async fn revive_once(
         .ok_or_else(|| HostError::Internal("archived resident has no handoff".into()))?;
     let boundary = format!(
         "{}\nPRIOR HANDOFF (generation {})\n{}",
-        hya_bundle_sdk::context::COMPACT_CONTEXT_MARKER,
+        hya_bus::context::COMPACT_CONTEXT_MARKER,
         handoff.generation,
         handoff.doc
     );
@@ -777,7 +777,7 @@ pub struct Archive {
     /// Cursor and work observed before preparing the handoff.
     pub expected_work: Option<(u64, Option<ResidentWorkProjection>)>,
     /// Serving model and usage of the handoff's model call.
-    pub usage: Option<(hya_bundle_sdk::ModelRef, hya_bundle_sdk::TokenUsage)>,
+    pub usage: Option<(hya_bus::ModelRef, hya_bus::TokenUsage)>,
 }
 
 /// Result of [`finalize`].
@@ -972,7 +972,7 @@ pub async fn finalize(
                         message: None,
                         step: None,
                         model: model.clone(),
-                        purpose: hya_bundle_sdk::UsagePurpose::Compaction,
+                        purpose: hya_bus::UsagePurpose::Compaction,
                         tokens: *tokens,
                         cost: None,
                     },
@@ -1040,7 +1040,7 @@ pub enum Recovered {
 pub async fn recover_member(
     host: &dyn HostRuntime,
     claim: ActorClaim,
-    previous_epoch: hya_bundle_sdk::ActorEpoch,
+    previous_epoch: hya_bus::ActorEpoch,
     root: SessionId,
     handle: &str,
 ) -> Result<Recovered, HostError> {

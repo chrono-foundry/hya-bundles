@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::runtime_types::{HostError, HostRuntime};
-use hya_bundle_sdk::bundle::HandoffPolicy;
-use hya_bundle_sdk::{ActorClaim, FinishCause, SessionId};
+use hya_bus::bundle::HandoffPolicy;
+use hya_bus::{ActorClaim, FinishCause, SessionId};
 
 use super::episode::{ActivationResult, await_episode};
 use super::report::PendingReport;
@@ -75,7 +75,7 @@ impl Ending {
 async fn handoff_policy(
     host: &dyn HostRuntime,
     session: SessionId,
-    agent: &hya_bundle_sdk::AgentName,
+    agent: &hya_bus::AgentName,
 ) -> HandoffPolicy {
     match host.catalog_reader().get_agent(agent, Some(session)).await {
         Ok(Some(agent)) => agent.handoff,

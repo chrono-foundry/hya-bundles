@@ -1,7 +1,7 @@
 use super::*;
-use hya_bundle_sdk::conversion::{encode_message, json};
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::{AgentName, Message, ModelRef, Part, ToolCallId, ToolName, ToolPartState};
+use hya_bus::conversion::{encode_message, json};
+use hya_bus::test_host::TestHost;
+use hya_bus::{AgentName, Message, ModelRef, Part, ToolCallId, ToolName, ToolPartState};
 use serde_json::{Value, json as value};
 
 struct Round {
@@ -156,11 +156,23 @@ fn eviction(events: &[Event]) -> Option<ContextEvicted> {
     })
 }
 
+#[track_caller]
+fn required_eviction(events: &[Event]) -> ContextEvicted {
+    let Some(evicted) = eviction(events) else {
+        panic!(
+            "missing context eviction in {} planned events",
+            events.len()
+        );
+    };
+    evicted
+}
+
 fn status(events: &[Event]) -> ContextStatusProjection {
     let Some(Event::Extension { payload, .. }) = events.last() else {
         panic!("missing context status");
     };
-    serde_json::from_value(payload.clone()).unwrap()
+    serde_json::from_value(payload.clone())
+        .unwrap_or_else(|err| panic!("invalid context status: {err}"))
 }
 
 #[tokio::test]
@@ -174,10 +186,10 @@ async fn eviction_preserves_mail_notice_and_skips_it_on_a_later_pass() -> Result
     round.read(0)?;
     round.spill("scout-report")?;
     round.compact_reply(None)?;
-    let first = eviction(&round.plan(0).await?).unwrap();
+    let first = required_eviction(&round.plan(0).await?);
     let notice = &first.parts[0].notice;
     assert!(notice.starts_with("[tool output moved to artifact://scout-report"));
-    assert_eq!(notice.split_once('\n').unwrap().1, footer);
+    assert_eq!(notice.split_once('\n').map(|(_, body)| body), Some(footer));
 
     let Message::Assistant { parts, .. } = &mut round.messages[0] else {
         unreachable!()
@@ -209,7 +221,7 @@ async fn eviction_keeps_only_the_newest_todo_result_when_both_are_stale() -> Res
     ]);
     round.read(0)?;
     round.compact_reply(None)?;
-    let evicted = eviction(&round.plan(1).await?).unwrap();
+    let evicted = required_eviction(&round.plan(1).await?);
     assert_eq!(
         evicted.parts,
         [EvictedPart {
@@ -230,7 +242,7 @@ async fn eviction_spills_old_tool_steps_inside_active_assistant() -> Result<(), 
     round.spill("one")?;
     round.spill("two")?;
     round.compact_reply(None)?;
-    let evicted = eviction(&round.plan(2).await?).unwrap();
+    let evicted = required_eviction(&round.plan(2).await?);
     assert_eq!(evicted.evicted_parts, 2);
     let Message::Assistant { parts, .. } = &round.messages[0] else {
         unreachable!()
@@ -257,7 +269,7 @@ async fn small_bodies_use_the_lossy_notice_without_creating_an_artifact() -> Res
     let round = Round::new(vec![assistant(vec![tool("read", "small")])]);
     round.read(0)?;
     round.compact_reply(None)?;
-    let evicted = eviction(&round.plan(0).await?).unwrap();
+    let evicted = required_eviction(&round.plan(0).await?);
     assert_eq!(evicted.parts[0].notice, EVICTED_OUTPUT_NOTICE);
     assert!(evicted.tokens_after >= evicted.tokens_before);
     Ok(())
@@ -271,7 +283,7 @@ async fn eviction_falls_back_to_the_lossy_notice_when_a_spill_fails() -> Result<
         .host
         .script(rewrite_host::SPILL, Err(STATUS_INTERNAL.into()))?;
     round.compact_reply(None)?;
-    let evicted = eviction(&round.plan(0).await?).unwrap();
+    let evicted = required_eviction(&round.plan(0).await?);
     assert_eq!(evicted.parts[0].notice, EVICTED_OUTPUT_NOTICE);
     Ok(())
 }
@@ -306,7 +318,7 @@ async fn eviction_that_fits_the_budget_avoids_native_compaction() -> Result<(), 
     round.read(0)?;
     round.spill("fits")?;
     let events = round.plan(0).await?;
-    assert!(eviction(&events).unwrap().tokens_after <= 1_000);
+    assert!(required_eviction(&events).tokens_after <= 1_000);
     assert_eq!(events.len(), 2);
     Ok(())
 }
@@ -319,7 +331,7 @@ async fn native_compaction_follows_eviction_if_the_window_still_overflows() -> R
     round.spill("old-output")?;
     round.compact_reply(Some("native compressed window"))?;
     let events = round.plan(0).await?;
-    let evicted = eviction(&events).unwrap();
+    let evicted = required_eviction(&events);
     assert!(matches!(events[events.len() - 2], Event::ContextCompacted {
         strategy: CompactionStrategy::Native, input_tokens_est, folded_count: 1, ..
     } if input_tokens_est == evicted.tokens_after));
@@ -347,7 +359,7 @@ async fn context_status_reports_estimates_until_a_provider_reports_usage() -> Re
     let Message::Assistant { last_round, .. } = &mut round.messages[0] else {
         unreachable!()
     };
-    *last_round = Some(hya_bundle_sdk::TokenUsage {
+    *last_round = Some(hya_bus::TokenUsage {
         input: 400,
         ..Default::default()
     });
@@ -391,8 +403,14 @@ async fn eviction_copies_structured_output_footer_without_metadata() -> Result<(
     round.read(0)?;
     round.spill("structured")?;
     round.compact_reply(None)?;
-    let evicted = eviction(&round.plan(0).await?).unwrap();
-    assert_eq!(evicted.parts[0].notice.split_once('\n').unwrap().1, footer);
+    let evicted = required_eviction(&round.plan(0).await?);
+    assert_eq!(
+        evicted.parts[0]
+            .notice
+            .split_once('\n')
+            .map(|(_, body)| body),
+        Some(footer)
+    );
     Ok(())
 }
 
@@ -411,7 +429,7 @@ async fn eviction_preserves_steer_field_on_a_tool_result_without_text() -> Resul
     let round = Round::new(vec![assistant(vec![part])]);
     round.read(0)?;
     round.compact_reply(None)?;
-    let evicted = eviction(&round.plan(0).await?).unwrap();
+    let evicted = required_eviction(&round.plan(0).await?);
     assert_eq!(
         evicted.parts[0].notice,
         format!("{EVICTED_OUTPUT_NOTICE}\n{footer}")

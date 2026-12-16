@@ -4,6 +4,30 @@ This repository publishes the first-party, extra, and example bundles indexed
 by the official Hya registry. Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
+## Authoring with hya-bus
+
+Choose the interface that corresponds to the bundle manifest.
+
+- Native bundles import `hya_bus` for registration, host calls and routing.
+  Keep Native ABI v3 as the library boundary. Only
+  [hya-bus-transport](crates/hya-bus-transport/src/lib.rs) depends directly
+  on the wire crate for media constants, decoding and the service model stream.
+  Ordinary host calls and broadcast hooks do not need a capability directory.
+- JavaScript processes use [ProcessBus](bundles/shared/hya-bus-process/README.md)
+  over the host's process v1 JSON-RPC protocol. Source packages carry a copy
+  of the adapter as an asset. The Anthropic build inlines it.
+- Resource, agent, command, TUI and MCP-only bundles use the declarative
+  manifest. These have no backend entry to register or extra process to start.
+
+The [Goal](tests/hya-bus/README.md) and [Loop](tests/hya-bus/loop-evaluator/README.md)
+drivers optionally discover a provider through interface 16. Authorize the
+caller, provider, operation, revision and schema digest explicitly. Only grant
+a provider access to transcripts it is allowed to read. Missing routes keep
+the existing hook or model behavior. After selecting a provider, a failed
+invocation cannot trigger a second delivery through a fallback. Loop keeps
+its existing fail-open stop check. Both evaluator fixtures live outside the
+official inventory.
+
 ## Building the Native ABI v3 workspace
 
 Every official native bundle targets Native ABI v3 only; packaging rejects any
@@ -21,6 +45,7 @@ bash scripts/setup-abi-sdk.sh --host /path/to/hya --xtask "$XTASK" \
   --target "$(rustc -vV | sed -n 's/^host: //p')" --out sdk
 python3 scripts/package.py "$XTASK" portable dist
 python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
+python3 scripts/check-bus.py dist
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 ```
 
@@ -32,12 +57,25 @@ fixture, which exports a tool named `conformance`, a service, a diagnostic
 stream, and the SessionStore grant. The shipped bundles use package verification
 and the real-host suite to exercise their own interfaces.
 
-### Goal on hya-bus
+### SDK compatibility
 
-An optional [Goal evaluator](tests/hya-bus/README.md) can judge each iteration
-through hya-bus. The linked guide covers SDK compatibility, binary and JSON
-contracts, scoped authorization and a real command-line test. The fixture
-stays outside the published bundle inventory.
+The installed SDK manifest controls optional features. Layout 3 includes
+the public `hya-bus` crate and directory API. The additional
+`sdk_features` marker `binary_driver` enables direct typed driver calls.
+Regular driver invocations also work without that marker.
+
+For older layouts the setup script generates a local re-export of the
+original SDK in the unpacked build directory. It supplies the same import
+path without adding directory support. The pin and SDK archive are unchanged.
+Use the original archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
+The prepared legacy build directory contains an extra crate and cannot be
+used as a pristine `HYA_ABI_SDK_DIR`. Keep separate Cargo target directories
+when comparing SDKs that share package versions.
+
+Run `scripts/check-bus.py` after both package builds in a single-target output
+directory. It matches package IDs, runtime kinds, source directories and
+versions to the manifests, checks native dependencies and process assets,
+and includes all declarative bundles.
 
 ### Multi-agent stream governor defaults
 

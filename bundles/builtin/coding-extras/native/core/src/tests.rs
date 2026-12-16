@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::host::{catalog_reader, session_store, turn_runner};
-use hya_bundle_sdk::status::{STATUS_CANCELLED, STATUS_PERMISSION_DENIED};
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::host as h;
+use hya_bus::SessionId;
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::host::{catalog_reader, session_store, turn_runner};
+use hya_bus::status::{STATUS_CANCELLED, STATUS_PERMISSION_DENIED};
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::host as h;
 use serde_json::{Value, json};
 
 use super::*;
@@ -156,7 +156,7 @@ async fn lsp_symbols_respects_workspace_and_host_permission() -> Result<(), Call
 #[tokio::test]
 async fn project_activity_reads_paged_changes_and_memoizes_lineage() -> Result<(), CallError> {
     let [root, caller, child, sibling] = std::array::from_fn(|_| SessionId::new().to_string());
-    let project = hya_bundle_sdk::ProjectId::new().to_string();
+    let project = hya_bus::ProjectId::new().to_string();
     let host = TestHost::new(service::BUNDLE_ID);
     for (session, parent) in [
         (&caller, Some(&root)),

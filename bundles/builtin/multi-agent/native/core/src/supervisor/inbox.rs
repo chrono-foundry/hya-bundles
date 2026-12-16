@@ -1,7 +1,7 @@
 //! Which mail wakes a slot, and the team's reaction to new mail.
 
 use crate::runtime_types::HostRuntime;
-use hya_bundle_sdk::{ActorClaim, SessionId};
+use hya_bus::{ActorClaim, SessionId};
 
 use super::ending::Ending;
 use super::team::Team;
@@ -321,8 +321,8 @@ impl Team {
 /// The inbox acknowledgement event emitted under `hya/multi-agent`'s own
 /// namespace (both `hya/multi-agent` and `hya/agent-channels` reducers fold
 /// `mail_consumed` from either bundle for backward compatibility).
-pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_bundle_sdk::Event {
-    hya_bundle_sdk::Event::Extension {
+pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_bus::Event {
+    hya_bus::Event::Extension {
         session: root,
         bundle: crate::model::BUNDLE_ID.to_owned(),
         kind: "mail_consumed".to_owned(),

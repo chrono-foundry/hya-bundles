@@ -1,4 +1,4 @@
-use hya_bundle_sdk::{
+use hya_bus::{
     Packet, conversion, dispatch::provider::oauth_host, test_host::TestHost, wire::provider as p,
 };
 use serde_json::Value;

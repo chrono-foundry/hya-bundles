@@ -52,10 +52,10 @@ fn request_hash_is_deterministic_and_sensitive_to_fingerprint() {
 
 #[test]
 fn run_id_from_operation_keeps_its_namespace() {
-    let tool_call = hya_bundle_sdk::ToolCallId::from_uuid(
+    let tool_call = hya_bus::ToolCallId::from_uuid(
         uuid::Uuid::parse_str("018f032a-3d2f-7a21-a05c-2e61fc57dced").unwrap(),
     );
-    let run = WorkflowRunId::from_operation(hya_bundle_sdk::OperationId::from_tool_call(tool_call));
+    let run = WorkflowRunId::from_operation(hya_bus::OperationId::from_tool_call(tool_call));
     assert_eq!(run.to_string(), "wfrun_aca1b2cc13e959b7a9132634e71a804b");
     assert_eq!(run.to_string().parse::<WorkflowRunId>().unwrap(), run);
 }
@@ -111,14 +111,14 @@ use crate::model::{
 };
 use crate::reducer::extension_event_parts;
 use crate::service::{WorkflowInvocation, WorkflowService};
-use hya_bundle_sdk::conversion::{decode_body, json as attachment};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_body, json as attachment};
+use hya_bus::dispatch::{
     bundle::bundle_api::Handler,
     host::{busy_leases, catalog_reader, session_store},
 };
-use hya_bundle_sdk::test_host::{PeerReply, TestHost};
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{CallError, MemberId, OwnerRunId, Packet, SessionId};
+use hya_bus::test_host::{PeerReply, TestHost};
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{CallError, MemberId, OwnerRunId, Packet, SessionId};
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -162,8 +162,7 @@ impl WorkflowHarness {
     }
 
     fn snapshot(&self, value: Option<&WorkflowProjection>) -> Result<(), CallError> {
-        let mut packet =
-            Packet::<h::ReadProjectionResponse, hya_bundle_sdk::AttachmentData>::default();
+        let mut packet = Packet::<h::ReadProjectionResponse, hya_bus::AttachmentData>::default();
         let mut projection = h::ProjectionView {
             session: Some(h::SessionSummary {
                 session: self.session.to_string(),
@@ -539,7 +538,7 @@ async fn a_failed_predecessor_skips_its_successor_and_workflow_ends_failed() -> 
 #[tokio::test]
 async fn preflight_refuses_capacity_or_unauthorized_stages_before_durable_admission()
 -> Result<(), CallError> {
-    use hya_bundle_sdk::status::STATUS_PERMISSION_DENIED;
+    use hya_bus::status::STATUS_PERMISSION_DENIED;
     let f = WorkflowHarness::new("dag-preflight", DEMO_WORKFLOW);
     f.recovery_sessions(vec![])?;
     f.service.start(&f.host.context()).await?;
@@ -569,7 +568,7 @@ async fn preflight_refuses_capacity_or_unauthorized_stages_before_durable_admiss
 }
 
 fn script_peer(host: &TestHost, response: Value) -> Result<(), CallError> {
-    use hya_bundle_sdk::dispatch::host::extension_registry;
+    use hya_bus::dispatch::host::extension_registry;
     let mut packet = Packet::new(h::InvokeBundleApiResponse::default());
     packet.message.result = Some(w::BundleApiResult {
         status: 200,
@@ -790,7 +789,7 @@ async fn bundle_api_handler_serves_workflows_state_and_commands() -> Result<(), 
 
 #[tokio::test]
 async fn tool_without_a_started_service_reports_no_session() -> Result<(), CallError> {
-    use hya_bundle_sdk::tools::{Tool, ToolRequest};
+    use hya_bus::tools::{Tool, ToolRequest};
     let host = TestHost::new(WORKFLOW_BUNDLE_ID);
     let tool = WorkflowTool::new(Arc::new(WorkflowService::new()));
     let mut packet = Packet::new(w::Empty {});
@@ -810,7 +809,7 @@ async fn tool_without_a_started_service_reports_no_session() -> Result<(), CallE
         .await
         .err()
         .unwrap();
-    assert_eq!(error.code, hya_bundle_sdk::status::STATUS_INTERNAL);
+    assert_eq!(error.code, hya_bus::status::STATUS_INTERNAL);
     assert_eq!(error.message, "workflow tool requires a session");
     Ok(())
 }

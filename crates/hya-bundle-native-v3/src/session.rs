@@ -1,15 +1,13 @@
 //! Typed RPCs shared by consumers of native session and model services.
 
-use hya_bundle_sdk::bundle::Bundle;
-use hya_bundle_sdk::conversion::{
-    decode_body, decode_bundle, encode_event, encode_message, json, model,
-};
-use hya_bundle_sdk::dispatch::host::{
+use hya_bus::bundle::Bundle;
+use hya_bus::conversion::{decode_body, decode_bundle, encode_event, encode_message, json, model};
+use hya_bus::dispatch::host::{
     catalog_reader, event_bus, extension_registry, model_caller, session_store,
 };
-use hya_bundle_sdk::status::STATUS_INTERNAL;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{
+use hya_bus::status::STATUS_INTERNAL;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{
     AttachmentData, CallContext, CallError, Event, Message, MessageId, ModelRef, Packet, Part,
     PartId, SessionId,
 };
@@ -214,7 +212,7 @@ pub async fn resolve_scope_catalog(
                 .filter(|bundle| bundle.digest() == descriptor.digest)
                 .ok_or_else(|| {
                     crate::error(
-                        hya_bundle_sdk::status::STATUS_NOT_FOUND,
+                        hya_bus::status::STATUS_NOT_FOUND,
                         format!(
                             "prepared bundle {} is unavailable in this scope",
                             descriptor.id
@@ -246,7 +244,7 @@ pub async fn extension_projection(
     host: &CallContext<'_>,
     session: SessionId,
     observed: &[&str],
-) -> Result<hya_bundle_sdk::Projection, CallError> {
+) -> Result<hya_bus::Projection, CallError> {
     let mut reply = host
         .host()
         .call(
@@ -262,7 +260,7 @@ pub async fn extension_projection(
         )
         .await?;
     let view = reply.message.projection.take().ok_or(STATUS_INTERNAL)?;
-    hya_bundle_sdk::conversion::decode_projection(&reply, view, host.encoding())
+    hya_bus::conversion::decode_projection(&reply, view, host.encoding())
 }
 
 /// Call another bundle through the host's ABI-independent routing.

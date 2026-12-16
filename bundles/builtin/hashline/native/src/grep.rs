@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::closed_obj_schema;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolSchema;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ use crate::hashline::{
 use crate::read_media::{ReadFileKind, classify_file};
 use hya_bundle_native_v3::ToolContext;
 use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
-use hya_bundle_sdk::{Action, Resource, ToolError};
+use hya_bus::{Action, Resource, ToolError};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;

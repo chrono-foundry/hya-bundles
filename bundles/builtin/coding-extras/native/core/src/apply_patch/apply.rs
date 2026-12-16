@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::apply_patch::parse::{Hunk, UpdateChunk};
 use crate::utf8_bom;
 use hya_bundle_file_diff as file_diff;
-use hya_bundle_sdk::ToolError;
+use hya_bus::ToolError;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FileAction {

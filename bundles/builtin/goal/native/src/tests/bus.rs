@@ -1,8 +1,8 @@
 use super::*;
 use hya_bundle_goal_evaluation as contract;
-use hya_bundle_sdk::bus::{MAX_PAYLOAD, Spec};
-use hya_bundle_sdk::dispatch::host::capability_directory as dir;
-use hya_bundle_sdk::status::{
+use hya_bus::bus::{MAX_PAYLOAD, Spec};
+use hya_bus::dispatch::host::capability_directory as dir;
+use hya_bus::status::{
     STATUS_DATA_LOSS, STATUS_FAILED_PRECONDITION, STATUS_NOT_FOUND, STATUS_PERMISSION_DENIED,
     STATUS_RESOURCE_EXHAUSTED,
 };
@@ -43,7 +43,7 @@ fn respond(host: &TestHost, provider: &str, payload: &[u8]) -> Result<(), CallEr
 #[test]
 fn announces_only_an_optional_directory() {
     let desc = Goal::new().describe();
-    let requirement = hya_bundle_sdk::bus::requirement();
+    let requirement = hya_bus::bus::requirement();
     assert!(!desc.requires.contains(&requirement));
     assert_eq!(desc.optional, [requirement]);
 }

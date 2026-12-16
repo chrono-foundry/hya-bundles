@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::runtime_types::{HostError, HostRuntime};
-use hya_bundle_sdk::SessionId;
+use hya_bus::SessionId;
 
 use crate::claims::MULTI_AGENT_BUNDLE_ID;
 use crate::model::{ArchivedEntry, MemberProjection, RosterEntry, TeamState, scope};
@@ -236,7 +236,7 @@ impl SupervisorService {
                     .ok()
                     .copied()
                     .flatten()
-                    .unwrap_or(hya_bundle_sdk::FinishCause::Shutdown),
+                    .unwrap_or(hya_bus::FinishCause::Shutdown),
             )
             .await;
         cause.map(drop)

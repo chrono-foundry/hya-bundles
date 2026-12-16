@@ -12,11 +12,11 @@ use hya_bundle_native_v3::{
     bundle_config, decode_path,
     session::{get_bundle, publish_extension, session_metadata},
 };
-use hya_bundle_sdk::conversion::{decode_body, model, model_ref};
-use hya_bundle_sdk::dispatch::{bundle::driver, host::turn_runner};
-use hya_bundle_sdk::wire::{bundle as b, host as h};
-use hya_bundle_sdk::{AgentName, ModelRef, SessionId};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::conversion::{decode_body, model, model_ref};
+use hya_bus::dispatch::{bundle::driver, host::turn_runner};
+use hya_bus::wire::{bundle as b, host as h};
+use hya_bus::{AgentName, ModelRef, SessionId};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -75,7 +75,7 @@ impl IterationExecutor for WorkerSessionExecutor<'_> {
         let host = self.runtime.host();
         let outcome = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             outcome = host.call(turn_runner::SPAWN_SESSION_AND_RUN, Packet::new(h::SpawnSessionAndRunRequest {
                     parent: Some(self.lead_session.to_string()),
                     agent: self.agent.to_string(),
@@ -87,7 +87,7 @@ impl IterationExecutor for WorkerSessionExecutor<'_> {
         };
         if let Some(message) = outcome.message.error {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INTERNAL,
+                hya_bus::status::STATUS_INTERNAL,
                 message,
             ));
         }
@@ -278,14 +278,14 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeLoopDriver {
         input: Packet<b::RunRequest, AttachmentData>,
     ) -> Result<Packet<b::RunResponse, AttachmentData>, CallError> {
         let args: LoopArgs = decode_body(&input, &input.message.args)?
-            .ok_or(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT)?;
+            .ok_or(hya_bus::status::STATUS_INVALID_ARGUMENT)?;
         let request = input.message;
         let cancel = runtime.cancellation().clone();
         let workdir = hya_bundle_native_v3::decode_path(request.workdir);
         let predicate = match (args.while_command, args.until_command) {
             (Some(_), Some(_)) => {
                 return Err(hya_bundle_native_v3::error(
-                    hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                    hya_bus::status::STATUS_INVALID_ARGUMENT,
                     "--while and --until are mutually exclusive; give exactly one loop condition"
                         .to_string(),
                 ));
@@ -355,7 +355,7 @@ impl NativeLoopDriver {
         } else {
             serde_json::from_value(request.config.clone()).map_err(|error| {
                 hya_bundle_native_v3::error(
-                    hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                    hya_bus::status::STATUS_INVALID_ARGUMENT,
                     format!("invalid loop driver config: {error}"),
                 )
             })?
@@ -493,9 +493,6 @@ impl NativeLoopDriver {
 
 fn parse_session(session: &str) -> Result<SessionId, CallError> {
     session.parse::<SessionId>().map_err(|err| {
-        hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
-            err.to_string(),
-        )
+        hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT, err.to_string())
     })
 }

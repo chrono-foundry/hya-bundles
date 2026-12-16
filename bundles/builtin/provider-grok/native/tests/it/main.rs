@@ -16,7 +16,7 @@ use crate::fixtures::{
     catalog_headers, credential, request as req, sse_ok, start_scripted_server, start_sse_server,
 };
 use futures::StreamExt as _;
-use hya_bundle_sdk::{Event, FinishReason, MessageId, ModelRef, SessionId};
+use hya_bus::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider_grok::GrokBuildProtocol;
 use hya_provider_openai_core::codec::{ProviderError, ReasoningEffort};
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ fn registers_kind_grok_build() {
     assert_eq!(flows.len(), 1);
     assert_eq!(flows[0].protocol_handle, 1);
     assert_eq!(flows[0].oauth_type, "grok-build");
-    assert_eq!(flows[0].supports_loopback, false);
+    assert!(!flows[0].supports_loopback);
     assert_eq!(
         flows[0].default_base_url,
         "https://cli-chat-proxy.grok.com/v1"

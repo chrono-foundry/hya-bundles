@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_bundle_native_v3::session::{complete_prompt, invoke_hook};
-use hya_bundle_sdk::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
+use hya_bus::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -134,7 +134,7 @@ impl GoalEvaluator for ModelGoalEvaluator<'_> {
         cancel: &CancellationToken,
     ) -> Result<Verdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
         let prompt = format!(
             "## CONDITION\n{condition}\n\n## TRANSCRIPT\n{transcript}\n\nReply with ONLY \
@@ -143,7 +143,7 @@ impl GoalEvaluator for ModelGoalEvaluator<'_> {
         );
         let response = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             reply = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 256, UsagePurpose::Unspecified) => reply?,
         };
         match serde_json::from_str::<VerdictJson>(response.0.trim()) {
@@ -206,7 +206,7 @@ impl GoalEvaluator for PluginGoalEvaluator<'_> {
         cancel: &CancellationToken,
     ) -> Result<Verdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
         let input = EvaluateHookInput {
             condition,
@@ -216,7 +216,7 @@ impl GoalEvaluator for PluginGoalEvaluator<'_> {
         if self.session.is_some() {
             let verdict = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+                () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
                 result = via_bus::evaluate(self.runtime, &input) => result?,
             };
             if let Some(verdict) = verdict {
@@ -226,7 +226,7 @@ impl GoalEvaluator for PluginGoalEvaluator<'_> {
         let hook_result = if self.hook_enabled {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+                () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
                 res = invoke_hook(self.runtime, self.session, EVALUATE_HOOK, serde_json::json!(input)) => res,
             }
         } else {
@@ -244,8 +244,8 @@ impl GoalEvaluator for PluginGoalEvaluator<'_> {
                     reason: MALFORMED_VERDICT_REASON.to_string(),
                 }),
             },
-            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
-                Err(hya_bundle_sdk::status::STATUS_CANCELLED.into())
+            Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
+                Err(hya_bus::status::STATUS_CANCELLED.into())
             }
             Err(error) => {
                 tracing::warn!(

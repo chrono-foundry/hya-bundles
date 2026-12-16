@@ -69,15 +69,37 @@ jobs:
           cargo test --workspace
           python3 scripts/package.py "$xtask" portable dist
           python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
+          python3 scripts/check-bus.py dist
+          for archive in dist/*.hyabundle; do
+            "$HYA_BIN" bundle verify --strict "$archive"
+          done
           cargo build --manifest-path .abi-sdk-v3/Cargo.toml -p hya-bundle-sdk --example native_v3
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
           # The published pin still predates the directory. Run the migration
           # suite on layout 3 host overrides and once that SDK becomes the pin.
-          if [[ -f .abi-sdk-v3/crates/hya-bus/Cargo.toml ]]; then
+          if [[ -f .abi-sdk-v3/crates/hya-bus/src/lib.rs ]]; then
             bash tests/hya-bus/build.sh "$xtask" "$RUNNER_TEMP/goal-bus"
             python3 scripts/test-goal-bus.py "$HYA_BIN" "$RUNNER_TEMP/goal-bus"
+            bash tests/hya-bus/loop-evaluator/build.sh "$xtask" "$RUNNER_TEMP/goal-bus"
+            if [[ -f hya-host/crates/hya-backend/tests/fixtures/bus/adoption.rs ]]; then
+              (
+                cd hya-host
+                export CARGO_TARGET_DIR="$PWD/target"
+                cargo build --locked -p hya-backend --example test_v3_host_peer
+                for driver in goal loop; do
+                  prefix=""
+                  if [[ "$driver" == loop ]]; then prefix="loop-"; fi
+                  export HYA_BUS_CONSUMER="$PWD/../dist/hya--$driver-x86_64-unknown-linux-gnu.hyabundle"
+                  export HYA_BUS_PROVIDER="$RUNNER_TEMP/goal-bus/${prefix}evaluator.hyabundle"
+                  export HYA_BUS_SCENARIO="$RUNNER_TEMP/goal-bus/${prefix}scenario.json"
+                  cargo test --locked -p hya-backend --lib hya_bus_external_driver -- --ignored --nocapture \
+                    | tee "$RUNNER_TEMP/$driver-engine.log"
+                  grep -q '1 passed' "$RUNNER_TEMP/$driver-engine.log"
+                done
+              )
+            fi
           fi
           python3 scripts/test-providers-v3.py --hya "$HYA_BIN" --archives dist \
             --compaction-archive dist/hya--compaction-x86_64-unknown-linux-gnu.hyabundle
@@ -105,4 +127,6 @@ jobs:
           bun install --cwd bundles/builtin/provider-anthropic --frozen-lockfile --ignore-scripts --omit=optional
           bun run --cwd bundles/builtin/provider-anthropic typecheck
           bun run --cwd bundles/builtin/provider-anthropic build
+          bun bundles/shared/hya-bus-process/sync.ts --check
+          bun bundles/shared/hya-bus-process/smoke.ts
           bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/

@@ -6,8 +6,8 @@ use crate::runtime_types::HostError;
 use crate::tool_context::obj_schema;
 use crate::tool_context::{Notices, Tool, ToolCtx, ToolResultPolicy};
 use async_trait::async_trait;
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolError;
+use hya_bus::ToolSchema;
 use serde_json::{Value, json};
 
 use crate::model::ReportOutcome;
@@ -24,7 +24,7 @@ fn tool_error(error: HostError) -> ToolError {
     }
 }
 
-fn session(ctx: &ToolCtx<'_>, tool: &str) -> Result<hya_bundle_sdk::SessionId, ToolError> {
+fn session(ctx: &ToolCtx<'_>, tool: &str) -> Result<hya_bus::SessionId, ToolError> {
     ctx.session
         .ok_or_else(|| ToolError::Other(format!("{tool} requires a session")))
 }

@@ -1,7 +1,7 @@
 //! PKCE (RFC 7636) helpers for authorization-code OAuth.
 
 use base64::Engine as _;
-use hya_bundle_sdk::{CallError, status::STATUS_INTERNAL};
+use hya_bus::{CallError, status::STATUS_INTERNAL};
 use rand_core::{OsRng, TryRngCore as _};
 use sha2::{Digest, Sha256};
 

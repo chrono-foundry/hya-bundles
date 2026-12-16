@@ -6,15 +6,15 @@ mod title;
 
 use std::sync::{Arc, OnceLock};
 
-use hya_bundle_sdk::dispatch::bundle::{hook, service as service_api};
-use hya_bundle_sdk::status::{STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT};
-use hya_bundle_sdk::wire::{
+use hya_bus::dispatch::bundle::{hook, service as service_api};
+use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT};
+use hya_bus::wire::{
     self as w, bundle as b,
     handshake::{
         Concurrency, ConduitDeclaration, DescribeResponse, Export, Registration, registration,
     },
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, CallContext, CallError, NegotiateContext, Packet, Router,
     SessionId,
 };
@@ -33,7 +33,10 @@ struct SessionTitle {
 impl BundleAuthor for SessionTitle {
     fn new() -> Self {
         Self {
-            service: Arc::new(TitleService::new(model_stream::take_entry_stream())),
+            // SAFETY: TitleService owns the endpoint and joins its jobs before STOP.
+            service: Arc::new(TitleService::new(unsafe {
+                hya_bus_transport::model_stream::take_entry_stream()
+            })),
             observe: OnceLock::new(),
         }
     }
@@ -46,13 +49,11 @@ impl BundleAuthor for SessionTitle {
         DescribeResponse {
             concurrency: Concurrency::Concurrent as i32,
             requires: ["SessionStore", "CatalogReader", "ModelCaller", "BusyLeases"]
-                .map(
-                    |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
-                        interface: format!("hya.native.v3.host.{name}"),
-                        min_revision: 1,
-                        min_host_release: None,
-                    },
-                )
+                .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
+                    interface: format!("hya.native.v3.host.{name}"),
+                    min_revision: 1,
+                    min_host_release: None,
+                })
                 .into(),
             exports: vec![Export {
                 interface: "hya.native.v3.bundle.Service".into(),
@@ -120,8 +121,8 @@ impl BundleAuthor for SessionTitle {
     }
 
     fn route(router: &mut Router<Self>) {
-        hya_bundle_sdk::register_interface!(router, service_api);
-        hya_bundle_sdk::register_interface!(router, hook);
+        hya_bus::register_interface!(router, service_api);
+        hya_bus::register_interface!(router, hook);
     }
 }
 
@@ -149,17 +150,11 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for SessionTitle {
     }
 }
 
-#[cfg(panic = "abort")]
-compile_error!("native Rust bundles require panic unwinding for FFI isolation");
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn hya_v3_entry(
-    host: *const hya_native_v3_wire::ffi::HostTable,
-    out: *mut hya_native_v3_wire::ffi::BundleTable,
-) -> hya_native_v3_wire::ffi::StatusCode {
-    // SAFETY: the C ABI requires live host and return table prefixes.
-    unsafe { model_stream::enter(host, out) }
-}
+hya_bus_transport::export_streaming_service!(
+    SessionTitle,
+    id = "hya/session-title",
+    version = "0.2.3"
+);
 
 #[cfg(test)]
 mod tests;

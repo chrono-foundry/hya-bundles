@@ -2,20 +2,20 @@
 
 use std::path::PathBuf;
 
-use hya_bundle_sdk::dispatch::host::tool_host;
-use hya_bundle_sdk::status::STATUS_UNAVAILABLE;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{Packet, ToolError};
+use hya_bus::dispatch::host::tool_host;
+use hya_bus::status::STATUS_UNAVAILABLE;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{Packet, ToolError};
 use serde_json::json;
 
 use super::{coding_extras_registry, common::ctx_with};
 
 #[tokio::test]
-async fn ask_user_batch_multiselect_cancel_errors() -> Result<(), hya_bundle_sdk::CallError> {
+async fn ask_user_batch_multiselect_cancel_errors() -> Result<(), Box<dyn std::error::Error>> {
     use h::question_answer::Answer;
     let ask = coding_extras_registry()
         .get("ask_user")
-        .expect("ask_user registration");
+        .ok_or("missing ask_user registration")?;
     let ctx = ctx_with(vec![], PathBuf::from("."));
     let script = |answers: Vec<Answer>| {
         ctx.host.script(
@@ -53,7 +53,7 @@ async fn ask_user_batch_multiselect_cancel_errors() -> Result<(), hya_bundle_sdk
             }),
         )
         .await
-        .expect("batched question outcome");
+        .map_err(|e| format!("batched question outcome: {e:?}"))?;
     assert_eq!(out["title"], "Asked 2 questions");
     assert_eq!(out["metadata"]["answers"][0]["answer"], json!(["green"]));
     assert_eq!(
@@ -77,7 +77,7 @@ async fn ask_user_batch_multiselect_cancel_errors() -> Result<(), hya_bundle_sdk
     let out = ask
         .execute(&ctx, multi.clone())
         .await
-        .expect("multiple selections");
+        .map_err(|e| format!("multiple selections: {e:?}"))?;
     assert_eq!(
         out["metadata"]["answers"][0]["answer"],
         json!(["red", "blue"])

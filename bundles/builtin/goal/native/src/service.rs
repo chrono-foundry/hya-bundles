@@ -2,9 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hya_bundle_sdk::dispatch::bundle::service;
-use hya_bundle_sdk::wire::{self as w, bundle as b};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::dispatch::bundle::service;
+use hya_bus::wire::{self as w, bundle as b};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 
 /// Stable bundle identity for the built-in goal-mode bundle.
 pub const BUNDLE_ID: &str = "hya/goal";

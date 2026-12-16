@@ -19,7 +19,7 @@ use crate::runtime_types::{
     NativeTurnStopInput, SIDECAR_LOST, TurnOutcome, TurnStartRequest, TurnStatus,
 };
 use async_trait::async_trait;
-use hya_bundle_sdk::{AgentName, FinishCause, FinishReason, ModelRef, SessionId};
+use hya_bus::{AgentName, FinishCause, FinishReason, ModelRef, SessionId};
 use tokio_util::sync::CancellationToken;
 
 use crate::governor::SubagentLimits;
@@ -51,10 +51,7 @@ impl HostTurnRunner for LossHost {
         Ok(outcome)
     }
 
-    async fn stop_fenced_sidecar(
-        &self,
-        _claim: hya_bundle_sdk::ActorClaim,
-    ) -> Result<(), HostError> {
+    async fn stop_fenced_sidecar(&self, _claim: hya_bus::ActorClaim) -> Result<(), HostError> {
         if self.fail_stop.load(Ordering::SeqCst) {
             return Err(HostError::Internal("late loss stop failed".into()));
         }

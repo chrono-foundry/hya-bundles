@@ -9,9 +9,9 @@ use crate::runtime_types::{AgentCallOptions, HostError};
 use crate::tool_context::obj_schema;
 use crate::tool_context::{Tool, ToolCtx};
 use async_trait::async_trait;
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::bundle::PreparedAgent;
-use hya_bundle_sdk::{AgentName, ToolSchema};
+use hya_bus::ToolError;
+use hya_bus::bundle::PreparedAgent;
+use hya_bus::{AgentName, ToolSchema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 

@@ -10,6 +10,8 @@ runtime:
   entry: runtime.ts
   command: [bun, run, '${BUNDLE_ROOT}/runtime.ts', workflow]
   timeout_ms: 3600000
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
 resources:
   tools:
     - id: workflow

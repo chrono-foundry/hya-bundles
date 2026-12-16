@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::runtime_types::HostError;
-use hya_bundle_sdk::{ActorClaim, PartProjection, Projection, Role, SessionId};
+use hya_bus::{ActorClaim, PartProjection, Projection, Role, SessionId};
 
 use super::team::Team;
 use super::{Supervisor, handle_in, lineage, mail};

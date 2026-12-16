@@ -7,15 +7,14 @@ identity:
 check:
   command: [bun, test, --pass-with-no-tests]
   timeout_secs: 120
-# An explicit `runtime` with `mode: process` is spawned with its argv as-is (no Bun
-# adapter is injected), so summary.ts speaks the hya plugin protocol v1
-# (newline-delimited JSON-RPC 2.0 over stdio) itself.
+# hya-bus uses the host process v1 transport for this Bun entry point.
 runtime:
   kind: js
   mode: process
   entry: summary.ts
   command: [bun, run, '${BUNDLE_ROOT}/summary.ts']
 assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
   - id: usage-schema
     path: schemas/usage.json
 resources:

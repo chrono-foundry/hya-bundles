@@ -4,7 +4,7 @@
 use crate::fixtures::{
     assistant_tool_request, decode_frames as decode_with, request as req, requested_call,
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolName,
     ToolPartState,
 };

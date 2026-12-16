@@ -1,4 +1,4 @@
-use hya_bundle_sdk::{
+use hya_bus::{
     BundleAuthor,
     wire::{handshake::registration::Descriptor, provider},
 };

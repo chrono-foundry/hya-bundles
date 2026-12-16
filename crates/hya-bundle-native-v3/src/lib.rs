@@ -1,12 +1,12 @@
 //! Shared host calls and filesystem helpers for native ABI v3 bundles.
 
-use hya_bundle_sdk::conversion::decode_body;
-use hya_bundle_sdk::dispatch::host::{catalog_reader, tool_host};
-use hya_bundle_sdk::status::*;
-use hya_bundle_sdk::tools::{ToolOutput, ToolRequest};
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{Action, AttachmentData, CallContext, CallError, Packet, Resource, ToolError};
-use hya_bundle_sdk::{ToolName, ToolSchema};
+use hya_bus::conversion::decode_body;
+use hya_bus::dispatch::host::{catalog_reader, tool_host};
+use hya_bus::status::*;
+use hya_bus::tools::{ToolOutput, ToolRequest};
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{Action, AttachmentData, CallContext, CallError, Packet, Resource, ToolError};
+use hya_bus::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 
 /// Lexical workspace paths and LSP URI spelling.
@@ -190,7 +190,7 @@ pub async fn check_permission(
             ) {
                 Ok(())
             } else {
-                Err(hya_bundle_sdk::PermissionError::Denied {
+                Err(hya_bus::PermissionError::Denied {
                     action,
                     resource,
                     reason: None,
@@ -229,7 +229,7 @@ pub struct ToolContext<'a, 'host> {
     /// Project roots of the invocation.
     pub workspace_roots: Vec<std::path::PathBuf>,
     /// Session, when this tool was invoked in one.
-    pub session: Option<hya_bundle_sdk::SessionId>,
+    pub session: Option<hya_bus::SessionId>,
     /// Cancellation tied to the invocation.
     pub cancel: tokio_util::sync::CancellationToken,
     pub(crate) test: Option<&'a testing::TestToolContext>,
@@ -242,15 +242,16 @@ impl<'a, 'host> ToolContext<'a, 'host> {
         item: &w::bundle::ToolBatchItem,
     ) -> Result<Self, CallError> {
         let context = item.context.as_ref().ok_or(STATUS_INVALID_ARGUMENT)?;
-        let session = if context.session.is_empty() {
-            None
-        } else {
-            Some(context.session.parse().map_err(
-                |err: hya_bundle_sdk::ids::SessionIdParseError| {
-                    error(STATUS_INVALID_ARGUMENT, err.to_string())
-                },
-            )?)
-        };
+        let session =
+            if context.session.is_empty() {
+                None
+            } else {
+                Some(context.session.parse().map_err(
+                    |err: hya_bus::ids::SessionIdParseError| {
+                        error(STATUS_INVALID_ARGUMENT, err.to_string())
+                    },
+                )?)
+            };
         Ok(Self {
             host,
             workdir: decode_path(context.workdir.clone()),
@@ -297,8 +298,8 @@ pub mod testing {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use hya_bundle_sdk::SessionId;
-    use hya_bundle_sdk::test_host::TestHost;
+    use hya_bus::SessionId;
+    use hya_bus::test_host::TestHost;
     use tokio_util::sync::CancellationToken;
 
     use super::*;

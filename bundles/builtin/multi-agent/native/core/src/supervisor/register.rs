@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::runtime_types::{HostError, HostRuntime, ResolvedModelRoute};
-use hya_bundle_sdk::{ActorClaim, AgentName, Event, MemberId, ModelRef, SessionId, ToolCallId};
+use hya_bus::{ActorClaim, AgentName, Event, MemberId, ModelRef, SessionId, ToolCallId};
 use serde_json::json;
 use tokio::sync::oneshot;
 

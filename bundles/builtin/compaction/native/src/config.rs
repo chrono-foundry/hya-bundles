@@ -3,7 +3,7 @@
 //! `HYA_COMPACTION_KEEP_RECENT`.
 
 use hya_bundle_native_v3::error;
-use hya_bundle_sdk::{CallError, status::STATUS_INVALID_ARGUMENT};
+use hya_bus::{CallError, status::STATUS_INVALID_ARGUMENT};
 use serde::Deserialize;
 use serde_json::Value;
 

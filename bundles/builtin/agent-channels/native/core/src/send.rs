@@ -9,7 +9,7 @@ use crate::model::{
     BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, TeamProjection, scope, team_projection,
 };
 use crate::team_reducer::ChannelsTeamReducer;
-use hya_bundle_sdk::{AgentName, CallContext, CallError, EventSeq, SessionId};
+use hya_bus::{AgentName, CallContext, CallError, EventSeq, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -149,8 +149,7 @@ pub async fn send(
             // The team's own writes (registrations, activity) move the root
             // log while members start; decide again on the new log.
             Err(err)
-                if err.code == hya_bundle_sdk::status::STATUS_ABORTED
-                    && conflicts < MAX_CONFLICTS =>
+                if err.code == hya_bus::status::STATUS_ABORTED && conflicts < MAX_CONFLICTS =>
             {
                 conflicts += 1
             }
@@ -188,7 +187,7 @@ async fn attempt(
     } else if from_session == root {
         crate::MAIN_HANDLE.to_owned()
     } else {
-        return Err(hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+        return Err(hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT,
             "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
                 .to_string(),
         ));
@@ -209,7 +208,7 @@ async fn attempt(
         }
         Decision::Revive { target, .. } => {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INTERNAL,
+                hya_bus::status::STATUS_INTERNAL,
                 format!("`{target}` is still archived after its revival"),
             ));
         }
@@ -282,7 +281,7 @@ async fn decide(
         && team_contract::stopped_by_user(host, root, peer).await?
     {
         return Err(hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            hya_bus::status::STATUS_INVALID_ARGUMENT,
             format!(
                 "the user stopped `{peer}`; it stays stopped until the user prompts or steers it. Do not try to restart it: tell the user what you need from it instead"
             ),
@@ -388,10 +387,7 @@ pub async fn prepare(
             .map(serde_json::from_value)
             .transpose()
             .map_err(|err| {
-                hya_bundle_native_v3::error(
-                    hya_bundle_sdk::status::STATUS_INTERNAL,
-                    err.to_string(),
-                )
+                hya_bundle_native_v3::error(hya_bus::status::STATUS_INTERNAL, err.to_string())
             })?
             .unwrap_or_default();
         for member in &request.pending {
@@ -416,7 +412,7 @@ pub async fn prepare(
         None if from_session == root => scope::ROOT_HANDLE.to_owned(),
         None => {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                hya_bus::status::STATUS_INVALID_ARGUMENT,
                 "the sender has no team handle",
             ));
         }
@@ -426,7 +422,7 @@ pub async fn prepare(
     for mail in &request.mails {
         if mail.harness {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                hya_bus::status::STATUS_INVALID_ARGUMENT,
                 "a harness notice cannot be prepared",
             ));
         }
@@ -452,7 +448,7 @@ pub async fn prepare(
         .map(|event| serde_json::to_value(event.into_event()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| {
-            hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INTERNAL, error.to_string())
+            hya_bundle_native_v3::error(hya_bus::status::STATUS_INTERNAL, error.to_string())
         })?;
     Ok(json!({
         "events": events,

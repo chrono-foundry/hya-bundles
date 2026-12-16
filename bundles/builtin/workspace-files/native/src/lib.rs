@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 
 use hya_bundle_native_v3::ProjectScope;
 use hya_bundle_native_v3::decode_path;
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::{
     bundle::{bundle_api, hook},
     host::session_store,
 };
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs};
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::wire::{self as w, bundle as b, handshake as hs};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 use serde_json::{Value, json};
 
 mod files;
@@ -214,8 +214,8 @@ impl BundleAuthor for WorkspaceApi {
     }
 
     fn route(router: &mut Router<Self>) {
-        hya_bundle_sdk::register_interface!(router, bundle_api);
-        hya_bundle_sdk::register_interface!(router, hook);
+        hya_bus::register_interface!(router, bundle_api);
+        hya_bus::register_interface!(router, hook);
     }
 }
 
@@ -275,11 +275,7 @@ fn parse_directory(requested: Option<&str>) -> Result<&Path, WorkspaceError> {
     Ok(path)
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(
-    WorkspaceApi,
-    id = "hya/workspace-files",
-    version = "0.2.3"
-);
+hya_bus::export_native_bundle_v3!(WorkspaceApi, id = "hya/workspace-files", version = "0.2.3");
 
 #[cfg(test)]
 mod tests;

@@ -1,14 +1,14 @@
 //! Measure the scoped transcript and read only messages needed for eviction or usage.
 
 use hya_bundle_native_v3::{bundle_config, error};
-use hya_bundle_sdk::context::tool_result_text;
-use hya_bundle_sdk::context_tokens::{CalibratedTokenizer, Tokenizer};
-use hya_bundle_sdk::conversion::{decode_body, decode_usage, encode_event};
-use hya_bundle_sdk::dispatch::host::{rewrite_host, session_store};
-use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
-use hya_bundle_sdk::tokens::{TokenAccountingMode, TokenSource};
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{
+use hya_bus::context::tool_result_text;
+use hya_bus::context_tokens::{CalibratedTokenizer, Tokenizer};
+use hya_bus::conversion::{decode_body, decode_usage, encode_event};
+use hya_bus::dispatch::host::{rewrite_host, session_store};
+use hya_bus::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bus::tokens::{TokenAccountingMode, TokenSource};
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{
     AttachmentData, CallContext, CallError, CompactionStrategy, Event, FinishReason, MessageId,
     Packet, PartId, Role, SessionId,
 };
@@ -265,7 +265,7 @@ fn stale_outputs<'a>(
                 && part.bytes > 0
                 && !previous.evicted_parts.contains_key(&part.part_id)
             {
-                if part.tool.as_deref() == Some(hya_bundle_sdk::context::TODO_TOOL) {
+                if part.tool.as_deref() == Some(hya_bus::context::TODO_TOOL) {
                     latest_todo = Some(&part.part_id);
                 }
                 candidates.push((index, part));
@@ -376,12 +376,11 @@ async fn compact(
     let body = String::from_utf8(reply.attachment(&body)?.bytes.clone())
         .map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
     let message = MessageId::new();
-    let tokens = hya_bundle_sdk::context_tokens::TokenAccounting::default().estimate(&[
-        hya_bundle_sdk::Message::System {
+    let tokens =
+        hya_bus::context_tokens::TokenAccounting::default().estimate(&[hya_bus::Message::System {
             id: message,
             content: body.clone(),
-        },
-    ]) as u64;
+        }]) as u64;
     let mut events = marker_events(session, message, body);
     events.push(Event::ContextCompacted {
         session,
@@ -442,7 +441,7 @@ fn marker_events(session: SessionId, message: MessageId, text: String) -> Vec<Ev
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_bundle_sdk::test_host::TestHost;
+    use hya_bus::test_host::TestHost;
 
     #[test]
     fn selects_stale_steps_inside_the_current_message_and_keeps_latest_todo() {

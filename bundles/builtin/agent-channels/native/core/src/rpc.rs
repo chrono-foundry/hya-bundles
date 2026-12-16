@@ -1,11 +1,9 @@
 use hya_bundle_native_v3::session::extension_projection;
-use hya_bundle_sdk::conversion::{decode_envelope, encode_event};
-use hya_bundle_sdk::dispatch::host::{bundle_storage, session_store};
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{
-    CallContext, CallError, Envelope, Event, EventSeq, Packet, Projection, SessionId,
-};
+use hya_bus::conversion::{decode_envelope, encode_event};
+use hya_bus::dispatch::host::{bundle_storage, session_store};
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{CallContext, CallError, Envelope, Event, EventSeq, Packet, Projection, SessionId};
 
 pub(crate) fn parse_session(id: &str) -> Result<SessionId, CallError> {
     id.parse::<SessionId>()
@@ -28,7 +26,7 @@ pub(crate) async fn read_claim(
         .call(
             bundle_storage::READ_CLAIM,
             Packet::new(h::ReadClaimRequest {
-                bundle: hya_bundle_sdk::SESSION_FENCE_CLAIMS.into(),
+                bundle: hya_bus::SESSION_FENCE_CLAIMS.into(),
                 resource_key: session.to_string(),
             }),
         )

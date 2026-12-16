@@ -1,12 +1,12 @@
 //! Session-scoped reads of mail history through the channel URI schema.
 
 use crate::service::AgentChannelsService;
-use hya_bundle_sdk::conversion::json as attach_json;
-use hya_bundle_sdk::dispatch::bundle::uri_handler;
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::wire::bundle as b;
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
-use hya_native_v3_wire::ffi::MEDIA_TEXT;
+use hya_bus::conversion::json as attach_json;
+use hya_bus::dispatch::bundle::uri_handler;
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::wire::bundle as b;
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus_transport::media::MEDIA_TEXT;
 use serde_json::json;
 
 /// Parse `channel://<id>[?last=N]` into `(channel_id, Option<last>)`.
@@ -17,7 +17,7 @@ use serde_json::json;
 pub fn parse_channel_uri(uri: &str) -> Result<(String, Option<usize>), CallError> {
     let rest = uri.strip_prefix("channel://").ok_or_else(|| {
         hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            hya_bus::status::STATUS_INVALID_ARGUMENT,
             format!("invalid channel URI `{uri}`"),
         )
     })?;
@@ -33,7 +33,7 @@ pub fn parse_channel_uri(uri: &str) -> Result<(String, Option<usize>), CallError
     let id = id.trim().to_string();
     if id.is_empty() {
         return Err(hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            hya_bus::status::STATUS_INVALID_ARGUMENT,
             "channel:// URI requires a non-empty channel id".to_string(),
         ));
     }

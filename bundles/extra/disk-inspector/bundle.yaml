@@ -10,6 +10,7 @@ runtime:
   entry: backend/main.ts
   command: [bun, run, '${BUNDLE_ROOT}/backend/main.ts']
 assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
   - { id: backend-main, path: backend/main.ts }
   - { id: backend-provider, path: backend/provider.ts }
   - { id: contract, path: shared/contracts.ts }

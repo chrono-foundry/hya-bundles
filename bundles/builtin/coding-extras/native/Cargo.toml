@@ -12,4 +12,4 @@ workspace = true
 
 [dependencies]
 hya-coding-extras-core = { workspace = true }
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }

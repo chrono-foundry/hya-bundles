@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::runtime_types::HostError;
-use hya_bundle_sdk::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId, ToolCallId};
+use hya_bus::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId, ToolCallId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

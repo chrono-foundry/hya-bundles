@@ -4,9 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use hya_bundle_sdk::dispatch::bundle::service;
-use hya_bundle_sdk::wire::{self as w, bundle as b};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::dispatch::bundle::service;
+use hya_bus::wire::{self as w, bundle as b};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::json;
 
 /// Lifecycle and health service for `hya/loop`.
@@ -88,7 +88,7 @@ impl service::Handler<CallContext<'_>, AttachmentData> for LoopService {
             details: None,
         });
         let mut reply = reply;
-        reply.message.details = Some(hya_bundle_sdk::conversion::json(
+        reply.message.details = Some(hya_bus::conversion::json(
             &mut reply,
             &json!({ "active_runs": self.active_runs(), "completed_runs": self.completed_runs() }),
         )?);

@@ -12,7 +12,9 @@ runtime:
   mode: process
   entry: fallback.ts
   command: [bun, run, '${BUNDLE_ROOT}/fallback.ts']
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
 resources:
   hooks:
     - id: model.fallback
-      path: hooks/model-fallback.json
+      path: fallback.ts

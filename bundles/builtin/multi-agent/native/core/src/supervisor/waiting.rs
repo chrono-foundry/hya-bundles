@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::runtime_types::{HostError, HostRuntime};
-use hya_bundle_sdk::{ActorClaim, Event, MessageId, SessionId, ToolCallId};
+use hya_bus::{ActorClaim, Event, MessageId, SessionId, ToolCallId};
 
 use super::ending::resolve_member;
 use super::{Supervisor, handle_in, lineage, lock};

@@ -4,16 +4,30 @@ use super::*;
 use crate::types::{PLANNER_HOOK, SHOULD_STOP_HOOK, VERIFIER_HOOK};
 use async_trait::async_trait;
 use hya_bundle_iteration_driver::DriverRunOutcome;
-use hya_bundle_sdk::dispatch::host::model_caller;
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::host::CompleteResponse;
-use hya_bundle_sdk::{CallError, ModelRef, Packet};
+use hya_bus::dispatch::host::model_caller;
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::host::CompleteResponse;
+use hya_bus::{CallError, ModelRef, Packet};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(hya_bus)]
+mod bus;
+
+fn legacy_host() -> TestHost {
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    #[cfg(hya_bus)]
+    let host = {
+        let mut legacy = host;
+        legacy.remove_interface(hya_bus::dispatch::host::capability_directory::ID);
+        legacy
+    };
+    host
+}
 
 fn model_host(reply: Result<String, CallError>) -> TestHost {
     let host = TestHost::new("hya/loop");
@@ -236,7 +250,7 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
             reason_needle: "verifier returned malformed output",
         },
         VerifierCase {
-            reply: Err(hya_bundle_sdk::status::STATUS_UNAVAILABLE.into()),
+            reply: Err(hya_bus::status::STATUS_UNAVAILABLE.into()),
             satisfied: false,
             score: 0,
             quality: EvidenceQuality::Missing,
@@ -601,14 +615,14 @@ async fn loop_predicate_unit_evaluation_outcomes() {
     }
 }
 
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::SessionId;
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::{
     bundle::{driver::Handler as _, service::Handler as _},
     host::{extension_registry, session_store, turn_runner},
 };
-use hya_bundle_sdk::status::{STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_UNAVAILABLE};
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
+use hya_bus::status::{STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_UNAVAILABLE};
+use hya_bus::wire::{self as w, bundle as b, host as h};
 use serde_json::{Value, json};
 
 fn script_worker(host: &TestHost, child: SessionId) -> Result<(), CallError> {
@@ -643,7 +657,7 @@ fn script_worker(host: &TestHost, child: SessionId) -> Result<(), CallError> {
 fn loop_args(
     session: SessionId,
     args: Value,
-) -> Result<Packet<b::RunRequest, hya_bundle_sdk::AttachmentData>, CallError> {
+) -> Result<Packet<b::RunRequest, hya_bus::AttachmentData>, CallError> {
     let mut request = Packet::new(b::RunRequest {
         session: session.to_string(),
         agent: Some("hya-main".into()),
@@ -656,7 +670,7 @@ fn loop_args(
 
 #[tokio::test]
 async fn hook_evaluators_take_priority_and_failures_use_fallback() -> Result<(), CallError> {
-    let host = TestHost::new("hya/loop");
+    let host = legacy_host();
     let session = SessionId::new();
     let fallback = ScriptedLoop::constant(true);
     host.hook(
@@ -748,6 +762,14 @@ async fn native_loop_driver_runs_a_child_and_reports_service_health() -> Result<
     let host = model_host(Ok(
         r#"{"score":99,"satisfied":true,"evidence_quality":"verified","reason":"evidence"}"#.into(),
     ));
+    // Both the stop consult and the verifier observe an empty directory.
+    #[cfg(hya_bus)]
+    for _ in 0..2 {
+        host.script(
+            hya_bus::dispatch::host::capability_directory::DISCOVER,
+            Err(hya_bus::status::STATUS_NOT_FOUND.into()),
+        )?;
+    }
     let context = host.context();
     let service = Arc::new(LoopService::new());
     assert!(
@@ -793,7 +815,7 @@ async fn native_loop_driver_runs_a_child_and_reports_service_health() -> Result<
 #[tokio::test]
 async fn native_loop_driver_honors_stop_hook_and_rejects_conflicting_flags() -> Result<(), CallError>
 {
-    let host = TestHost::new("hya/loop");
+    let host = legacy_host();
     let context = host.context();
     let service = Arc::new(LoopService::new());
     let driver = NativeLoopDriver::new(service.clone());
@@ -843,7 +865,7 @@ async fn broken_cli_predicate_is_reported_as_a_nonzero_exit() -> Result<(), Call
 #[tokio::test]
 async fn should_stop_hook_failures_and_invalid_replies_do_not_end_the_loop() -> Result<(), CallError>
 {
-    let host = TestHost::new("hya/loop");
+    let host = legacy_host();
     let context = host.context();
     let hook = RuntimeShouldStopHook::new(&context, SessionId::new());
     host.hook(SHOULD_STOP_HOOK, json!({"stop":"not a boolean"}));
@@ -864,7 +886,7 @@ async fn should_stop_hook_failures_and_invalid_replies_do_not_end_the_loop() -> 
 #[tokio::test]
 async fn prepared_loop_prompt_overrides_defaults_only_for_the_matching_skill()
 -> Result<(), CallError> {
-    use hya_bundle_sdk::dispatch::host::catalog_reader;
+    use hya_bus::dispatch::host::catalog_reader;
     let host = TestHost::new("hya/loop");
     for _ in 0..2 {
         let mut reply = Packet::new(h::GetBundleResponse::default());

@@ -2,8 +2,4 @@
 
 pub use hya_agent_channels_core::*;
 
-hya_bundle_sdk::export_native_bundle_v3!(
-    AgentChannels,
-    id = "hya/agent-channels",
-    version = "0.2.3"
-);
+hya_bus::export_native_bundle_v3!(AgentChannels, id = "hya/agent-channels", version = "0.2.3");

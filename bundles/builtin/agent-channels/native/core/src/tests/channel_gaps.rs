@@ -3,8 +3,8 @@ use crate::mail::{ChannelKind, ChannelPolicySnapshot, MAIL_PREVIEW_CHARS, MailEn
 use crate::model::{ExtensionEvent, RosterStatus, SubagentMode, TeamProjection};
 use crate::send::{self, SendRequest};
 use crate::team_reducer::ChannelsTeamReducer;
-use hya_bundle_sdk::test_host::PeerReply;
-use hya_bundle_sdk::{AgentName, Envelope, EventSeq};
+use hya_bus::test_host::PeerReply;
+use hya_bus::{AgentName, Envelope, EventSeq};
 
 const ROOT: &str = "main";
 const CHILD: &str = "main/scout-1";
@@ -240,7 +240,7 @@ async fn send_enforces_policy_user_stop_claim_and_revival() -> Result<(), CallEr
         .send(team.root, &format!("#{DM}"), "full")
         .await
         .unwrap_err();
-    assert_eq!(err.code, hya_bundle_sdk::status::STATUS_ABORTED);
+    assert_eq!(err.code, hya_bus::status::STATUS_ABORTED);
     assert_eq!(err.message, "member capacity exceeded");
 
     let sent = json!({"from": ROOT, "to":{"kind":"channel","id":DM}, "recipients":2});
@@ -287,7 +287,7 @@ async fn contract_send_retries_a_moved_sequence_without_duplicate_channels() -> 
     let team = Team::new(false, false);
     team.host.script(
         session_store::APPEND_BATCH,
-        Err(hya_bundle_sdk::status::STATUS_ABORTED.into()),
+        Err(hya_bus::status::STATUS_ABORTED.into()),
     )?;
     team.snapshot()?;
     let result = team.send(team.root, CHILD, "once").await?;
@@ -335,11 +335,7 @@ async fn send_refuses_unknown_targets_and_unregistered_senders() -> Result<(), C
             .send(team.root, target, "never delivered")
             .await
             .unwrap_err();
-        assert_eq!(
-            err.code,
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
-            "{err}"
-        );
+        assert_eq!(err.code, hya_bus::status::STATUS_INVALID_ARGUMENT, "{err}");
     }
     let stranger = SessionId::new();
     team.host.seed(stranger, Vec::new());
@@ -355,7 +351,7 @@ async fn send_refuses_unknown_targets_and_unregistered_senders() -> Result<(), C
 #[tokio::test]
 async fn prepare_decides_mail_for_pending_member_without_writing_and_offers_exact_events()
 -> Result<(), CallError> {
-    use hya_bundle_sdk::dispatch::bundle::bundle_api::Handler;
+    use hya_bus::dispatch::bundle::bundle_api::Handler;
     let team = Team::new(false, false);
     let new_child = SessionId::new();
     let before = team.host.events(team.root).len();
@@ -524,7 +520,7 @@ async fn tool_call(
     handle: u64,
     args: Value,
 ) -> Result<Value, CallError> {
-    use hya_bundle_sdk::tools::{Tool, ToolRequest};
+    use hya_bus::tools::{Tool, ToolRequest};
     let mut packet = Packet::new(w::Empty {});
     let arguments = Some(attach_json(&mut packet, &args)?);
     let request = ToolRequest {
@@ -567,7 +563,7 @@ async fn send_default_routes_leader_to_group_and_child_to_parent() -> Result<(),
 
 #[tokio::test]
 async fn send_list_and_channel_uri_handler_round_trip() -> Result<(), CallError> {
-    use hya_bundle_sdk::dispatch::bundle::uri_handler::Handler;
+    use hya_bus::dispatch::bundle::uri_handler::Handler;
     let team = Team::new(false, true);
     team.scope(team.child)?;
     let sent = tool_call(
@@ -610,7 +606,7 @@ async fn send_list_and_channel_uri_handler_round_trip() -> Result<(), CallError>
 #[tokio::test]
 async fn bundle_api_serves_read_only_channels_messages_inbox_and_team_status()
 -> Result<(), CallError> {
-    use hya_bundle_sdk::dispatch::bundle::bundle_api::Handler;
+    use hya_bus::dispatch::bundle::bundle_api::Handler;
     let team = Team::new(false, true);
     team.mail(CHILD, MailEndpoint::Channel(DM.into()), "check result");
     team.push(ExtensionEvent::AgentHeartbeat {
@@ -692,8 +688,9 @@ async fn an_archived_member_cannot_steer_and_a_self_sent_message_is_silent() -> 
 #[tokio::test]
 async fn a_live_resident_claim_allows_private_mail() -> Result<(), CallError> {
     let team = Team::new(true, true);
-    let mut reply = h::ReadClaimResponse::default();
-    reply.lease = Some(h::ClaimLease::default());
+    let reply = h::ReadClaimResponse {
+        lease: Some(h::ClaimLease::default()),
+    };
     team.host
         .script(bundle_storage::READ_CLAIM, Ok(Packet::new(reply)))?;
     let receipt = team.send(team.root, CHILD, "claimed").await?;
@@ -707,8 +704,7 @@ async fn send_still_delivers_after_the_service_stopped() -> Result<(), CallError
     let team = Team::new(false, true);
     let bundle = AgentChannels::new();
     let context = team.host.context();
-    hya_bundle_sdk::dispatch::bundle::service::Handler::stop(&bundle, &context, Packet::default())
-        .await?;
+    hya_bus::dispatch::bundle::service::Handler::stop(&bundle, &context, Packet::default()).await?;
     team.scope(team.root)?;
     let result = tool_call(
         &team,
@@ -723,7 +719,7 @@ async fn send_still_delivers_after_the_service_stopped() -> Result<(), CallError
 }
 
 use crate::{ChannelParticipant, ChannelRetention, ChannelScope, ChannelTemplateKind};
-use hya_bundle_sdk::bundle::Bundle;
+use hya_bus::bundle::Bundle;
 
 fn restriction_catalog(identity: &str, templates: &[(&str, &str)]) -> Vec<Bundle> {
     vec![serde_json::from_value(json!({
@@ -951,7 +947,7 @@ async fn a_send_racing_an_archive_decides_again_and_revives_the_member() -> Resu
     team.scope(team.root)?;
     team.host.script(
         session_store::APPEND_BATCH,
-        Err(hya_bundle_sdk::status::STATUS_ABORTED.into()),
+        Err(hya_bus::status::STATUS_ABORTED.into()),
     )?;
     team.push(ExtensionEvent::AgentArchived {
         session: team.root,

@@ -1,8 +1,8 @@
 //! Native ABI v3 implementation of `hya/goal`.
 
-use hya_bundle_sdk::dispatch::bundle::{driver as driver_api, service as service_api};
-use hya_bundle_sdk::wire::handshake::{Concurrency, DescribeResponse, Export};
-use hya_bundle_sdk::{BundleAuthor, Router};
+use hya_bus::dispatch::bundle::{driver as driver_api, service as service_api};
+use hya_bus::wire::handshake::{Concurrency, DescribeResponse, Export};
+use hya_bus::{BundleAuthor, Router};
 /// Goal-mode iteration driver, safety caps, contract validation, and [`NativeGoalDriver`].
 pub mod driver;
 /// Independent goal evaluators ([`ModelGoalEvaluator`] and [`PluginGoalEvaluator`]).
@@ -48,16 +48,14 @@ impl BundleAuthor for Goal {
                 "ModelCaller",
                 "ExtensionRegistry",
             ]
-            .map(
-                |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
-                    interface: format!("hya.native.v3.host.{name}"),
-                    min_revision: 1,
-                    min_host_release: None,
-                },
-            )
+            .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
+                interface: format!("hya.native.v3.host.{name}"),
+                min_revision: 1,
+                min_host_release: None,
+            })
             .into(),
             // The same manifest must also load when built with the pinned SDK.
-            optional: vec![hya_bundle_sdk::wire::handshake::InterfaceRequirement {
+            optional: vec![hya_bus::wire::handshake::InterfaceRequirement {
                 interface: "hya.native.v3.host.CapabilityDirectory".into(),
                 min_revision: 1,
                 min_host_release: None,
@@ -111,7 +109,7 @@ impl BundleAuthor for Goal {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.3");
+hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.3");
 
 #[cfg(test)]
 mod tests;

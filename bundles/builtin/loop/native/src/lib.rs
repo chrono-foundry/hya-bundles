@@ -1,8 +1,11 @@
 //! Native ABI v3 implementation of `hya/loop`.
 
-use hya_bundle_sdk::dispatch::bundle::{driver as driver_api, service as service_api};
-use hya_bundle_sdk::wire::handshake::{Concurrency, DescribeResponse, Export};
-use hya_bundle_sdk::{BundleAuthor, Router};
+use hya_bus::dispatch::bundle::{driver as driver_api, service as service_api};
+use hya_bus::wire::handshake::{Concurrency, DescribeResponse, Export};
+use hya_bus::{BundleAuthor, Router};
+#[cfg(hya_bus)]
+mod via_bus;
+
 /// Loop driver, worker session executor, and iteration runner.
 pub mod driver;
 /// Model-backed and hook-backed verifiers, planners, and stop hooks.
@@ -37,6 +40,8 @@ pub use types::{
     validate_budget, wrap_up_directive,
 };
 
+const DRIVER_HANDLE: u64 = 1;
+
 struct Loop {
     service: std::sync::Arc<LoopService>,
     driver: NativeLoopDriver,
@@ -47,7 +52,7 @@ impl BundleAuthor for Loop {
         let service = std::sync::Arc::new(LoopService::new());
         Self {
             driver: NativeLoopDriver::new(service.clone()),
-            service: service,
+            service,
         }
     }
 
@@ -62,20 +67,24 @@ impl BundleAuthor for Loop {
                 "ExtensionRegistry",
                 "EventBus",
             ]
-            .map(
-                |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
-                    interface: format!("hya.native.v3.host.{name}"),
-                    min_revision: 1,
-                    min_host_release: None,
-                },
-            )
+            .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
+                interface: format!("hya.native.v3.host.{name}"),
+                min_revision: 1,
+                min_host_release: None,
+            })
             .into(),
+            // Keep the installed manifest and Describe identical on pre-directory SDKs.
+            optional: vec![hya_bus::wire::handshake::InterfaceRequirement {
+                interface: "hya.native.v3.host.CapabilityDirectory".into(),
+                min_revision: 1,
+                min_host_release: None,
+            }],
             exports: vec![
                 Export {
                     interface: "hya.native.v3.bundle.Driver".into(),
                     interface_id: driver_api::ID,
                     revision: driver_api::REVISION,
-                    handle: 1,
+                    handle: DRIVER_HANDLE,
                     name: LOOP_DRIVER_ID.into(),
                     ..Default::default()
                 },
@@ -106,6 +115,8 @@ impl BundleAuthor for Loop {
                 packet,
             ))
         });
+        #[cfg(hya_binary_driver)]
+        via_bus::register_binary(router, DRIVER_HANDLE);
         router.register(service_api::ID, |bundle, ctx, req, packet| {
             Box::pin(service_api::dispatch(
                 bundle.service.as_ref(),
@@ -119,7 +130,7 @@ impl BundleAuthor for Loop {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.3");
+hya_bus::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.3");
 
 #[cfg(test)]
 mod tests;

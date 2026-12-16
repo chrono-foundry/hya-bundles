@@ -2,7 +2,7 @@
 use super::*;
 use async_trait::async_trait;
 use hya_bundle_iteration_driver::DriverRunOutcome;
-use hya_bundle_sdk::{
+use hya_bus::{
     CallError,
     status::{STATUS_CANCELLED, STATUS_UNAVAILABLE},
 };
@@ -105,20 +105,20 @@ async fn wrap_up_failure_propagates_error_and_preserves_cancellation() {
 
 #[tokio::test]
 async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(), CallError> {
-    use hya_bundle_sdk::conversion::json as attach_json;
-    use hya_bundle_sdk::dispatch::{
+    use hya_bus::conversion::json as attach_json;
+    use hya_bus::dispatch::{
         bundle::driver::Handler,
         host::{model_caller, session_store, turn_runner},
     };
-    use hya_bundle_sdk::test_host::TestHost;
-    use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-    use hya_bundle_sdk::{Packet, SessionId};
+    use hya_bus::test_host::TestHost;
+    use hya_bus::wire::{self as w, bundle as b, host as h};
+    use hya_bus::{Packet, SessionId};
 
     let host = TestHost::new(BUNDLE_ID);
     #[cfg(hya_bus)]
     host.script(
-        hya_bundle_sdk::dispatch::host::capability_directory::DISCOVER,
-        Err(hya_bundle_sdk::status::STATUS_NOT_FOUND.into()),
+        hya_bus::dispatch::host::capability_directory::DISCOVER,
+        Err(hya_bus::status::STATUS_NOT_FOUND.into()),
     )?;
     let session = SessionId::new().to_string();
     host.script(
@@ -173,12 +173,10 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
     Ok(())
 }
 
-use hya_bundle_sdk::dispatch::host::{
-    extension_registry, model_caller, session_store, turn_runner,
-};
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{Packet, SessionId};
+use hya_bus::dispatch::host::{extension_registry, model_caller, session_store, turn_runner};
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{Packet, SessionId};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -420,8 +418,8 @@ fn cli_evaluator_model_override_outranks_bundle_config() {
 
 #[tokio::test]
 async fn goal_service_tracks_start_stop_and_health() -> Result<(), CallError> {
-    use hya_bundle_sdk::dispatch::bundle::service::Handler;
-    use hya_bundle_sdk::wire::bundle as b;
+    use hya_bus::dispatch::bundle::service::Handler;
+    use hya_bus::wire::bundle as b;
     let host = TestHost::new(BUNDLE_ID);
     let service = GoalDriverService::new();
     let context = host.context();
@@ -456,10 +454,10 @@ async fn goal_service_tracks_start_stop_and_health() -> Result<(), CallError> {
 #[tokio::test]
 async fn goal_prefers_the_prepared_evaluator_skill_without_its_frontmatter() -> Result<(), CallError>
 {
-    use hya_bundle_sdk::dispatch::host::catalog_reader;
+    use hya_bus::dispatch::host::catalog_reader;
     let host = TestHost::new(BUNDLE_ID);
     let mut reply = Packet::new(h::GetBundleResponse::default());
-    let manifest = hya_bundle_sdk::conversion::json(
+    let manifest = hya_bus::conversion::json(
         &mut reply,
         &json!({
             "format_version":5, "identity":{"id":"hya/goal","version":"0.2.0","publisher":"hya"},

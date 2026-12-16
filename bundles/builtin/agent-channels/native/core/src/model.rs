@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use hya_bundle_sdk::CallError;
-use hya_bundle_sdk::{ActorEpoch, AgentName, Event, Projection, SessionId};
+use hya_bus::CallError;
+use hya_bus::{ActorEpoch, AgentName, Event, Projection, SessionId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -203,7 +203,7 @@ impl TeamProjection {
         let mut team: Self = match state {
             Some(value) => Self::deserialize(value).map_err(|error| {
                 hya_bundle_native_v3::error(
-                    hya_bundle_sdk::status::STATUS_INTERNAL,
+                    hya_bus::status::STATUS_INTERNAL,
                     format!("undecodable {BUNDLE_CHANNELS} state: {error}"),
                 )
             })?,

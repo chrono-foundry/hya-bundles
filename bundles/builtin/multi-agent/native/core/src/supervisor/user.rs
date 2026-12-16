@@ -1,7 +1,7 @@
 //! User actions on subagents: archive and steer.
 
 use crate::runtime_types::HostError;
-use hya_bundle_sdk::SessionId;
+use hya_bus::SessionId;
 use serde_json::Value;
 
 use super::{Supervisor, lineage, mail};

@@ -1,6 +1,4 @@
-use hya_bundle_sdk::{
-    AgentName, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState, ToolSchema,
-};
+use hya_bus::{AgentName, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState, ToolSchema};
 
 use super::*;
 

@@ -1,14 +1,14 @@
 //! Native ABI v3 CLI driver and Global and Session BundleApi endpoints.
 
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::bundle::{bundle_api, driver};
-use hya_bundle_sdk::serde_json::{Value, json};
-use hya_bundle_sdk::status::{STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND};
-use hya_bundle_sdk::wire::{
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::bundle::{bundle_api, driver};
+use hya_bus::serde_json::{Value, json};
+use hya_bus::status::{STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND};
+use hya_bus::wire::{
     self as w, bundle as b,
     handshake::{Concurrency, DescribeResponse, Export, Registration, registration},
 };
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
 type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 
@@ -57,8 +57,8 @@ impl BundleAuthor for Example {
     }
 
     fn route(router: &mut Router<Self>) {
-        hya_bundle_sdk::register_interface!(router, driver);
-        hya_bundle_sdk::register_interface!(router, bundle_api);
+        hya_bus::register_interface!(router, driver);
+        hya_bus::register_interface!(router, bundle_api);
     }
 }
 
@@ -126,14 +126,14 @@ impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Example {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Example, id = "hya/cli-driver-example", version = "0.2.3");
+hya_bus::export_native_bundle_v3!(Example, id = "hya/cli-driver-example", version = "0.2.3");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bundle_api::Handler as _;
     use driver::Handler as _;
-    use hya_bundle_sdk::test_host::TestHost;
+    use hya_bus::test_host::TestHost;
 
     #[tokio::test]
     async fn driver_and_session_endpoint_use_v3_attachments() -> Result<(), CallError> {

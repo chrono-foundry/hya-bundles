@@ -8,7 +8,7 @@ use crate::runtime_types::{
     NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput, ToolVisibilityInput,
     ToolVisibilityOutcome,
 };
-use hya_bundle_sdk::{AgentName, Event, FinishCause, ModelRef, Role, SessionId};
+use hya_bus::{AgentName, Event, FinishCause, ModelRef, Role, SessionId};
 use serde_json::json;
 
 use crate::governor::SubagentLimits;
@@ -60,7 +60,7 @@ fn user_texts(host: &FakeHost, session: SessionId) -> Vec<String> {
                 .parts
                 .iter()
                 .filter_map(|part| match part {
-                    hya_bundle_sdk::PartProjection::Text { text, .. } => Some(text.clone()),
+                    hya_bus::PartProjection::Text { text, .. } => Some(text.clone()),
                     _ => None,
                 })
                 .collect()
@@ -205,7 +205,7 @@ async fn archive_cancels_the_member_and_records_the_parent_archive() {
         member.session,
         Script {
             text: String::new(),
-            finish: hya_bundle_sdk::FinishReason::Cancelled,
+            finish: hya_bus::FinishReason::Cancelled,
         },
     );
     let receipt = archiving.await.unwrap().unwrap();
@@ -277,7 +277,7 @@ async fn wait_returns_the_report_of_a_member_finishing_during_the_call() {
 #[tokio::test]
 async fn wait_times_out_on_a_working_member_and_aborts_promptly_on_cancellation() {
     use crate::tool_context::Tool as _;
-    use hya_bundle_sdk::ToolError;
+    use hya_bus::ToolError;
 
     let host = FakeHost::new();
     host.hold_turns.store(true, Ordering::SeqCst);
@@ -500,7 +500,7 @@ async fn closing_refuses_member_deletion_and_tears_down_the_root_team() {
         member.session,
         Script {
             text: String::new(),
-            finish: hya_bundle_sdk::FinishReason::Cancelled,
+            finish: hya_bus::FinishReason::Cancelled,
         },
     );
     closing.await.unwrap().unwrap();
@@ -556,7 +556,7 @@ async fn tool_visibility_hides_report_at_the_root_and_orchestration_at_the_cap()
 
 #[test]
 fn stream_permits_use_no_bundle_hooks() {
-    use hya_bundle_sdk::{
+    use hya_bus::{
         BundleAuthor,
         wire::{
             bundle::{HookMode, HookPoint},
@@ -656,7 +656,7 @@ async fn restore_text_names_members_the_shutdown_interrupted() {
         host.running.lock().unwrap().contains(&member.session)
     })
     .await;
-    let message = hya_bundle_sdk::MessageId::new();
+    let message = hya_bus::MessageId::new();
     for event in [
         Event::MessageStarted {
             session: member.session,
@@ -669,7 +669,7 @@ async fn restore_text_names_members_the_shutdown_interrupted() {
             session: member.session,
             message,
             role: Role::Assistant,
-            finish: hya_bundle_sdk::FinishReason::Cancelled,
+            finish: hya_bus::FinishReason::Cancelled,
             tokens: None,
             cause: Some(FinishCause::Shutdown),
         },
@@ -719,7 +719,7 @@ async fn headless_runs_hold_the_root_and_list_live_subagents() {
     let line = hooks
         .headless_run(
             phase(HeadlessRunPhase::TurnEnded {
-                finish: hya_bundle_sdk::FinishReason::Stop,
+                finish: hya_bus::FinishReason::Stop,
             }),
             false,
         )
@@ -920,7 +920,7 @@ async fn the_service_stop_ends_members_with_the_drain_cause() {
         member.session,
         Script {
             text: "still working".into(),
-            finish: hya_bundle_sdk::FinishReason::Length,
+            finish: hya_bus::FinishReason::Length,
         },
     );
     host.until("the member is idle", || {
@@ -1028,7 +1028,7 @@ async fn a_dropped_spawn_call_still_completes_its_admission() {
 /// failed result drops it instead of keeping it.
 #[tokio::test]
 async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
-    use hya_bundle_sdk::ToolCallId;
+    use hya_bus::ToolCallId;
     let host = FakeHost::new();
     let root = host.root("build");
     let supervisor = started(&host).await;
@@ -1063,7 +1063,7 @@ async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
         .await
         .unwrap();
     let committed = host.sdk.finish(token, true).unwrap();
-    assert!(matches!(&committed[..], [hya_bundle_sdk::Envelope {
+    assert!(matches!(&committed[..], [hya_bus::Envelope {
         event: Event::Extension { session, payload, .. }, ..
     }] if *session == root && *payload == json!({ "handle": "main", "through": 3 })));
 

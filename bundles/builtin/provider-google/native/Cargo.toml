@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 serde = { workspace = true }
 hya-provider-openai-core = { workspace = true }
 

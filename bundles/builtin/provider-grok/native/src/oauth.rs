@@ -1,7 +1,7 @@
 //! xAI OAuth device authorization over the host control plane.
 use std::time::{Duration, Instant};
 
-use hya_bundle_sdk::{
+use hya_bus::{
     CallContext, CallError,
     status::{STATUS_DEADLINE_EXCEEDED, STATUS_INVALID_ARGUMENT},
     wire::provider::{self as p, OAuthOperation, o_auth_step_response::Outcome},
@@ -57,7 +57,10 @@ impl Auth for GrokAuthFlow {
                     &[],
                 )
                 .await?;
-                Ok((None, save(context, flow, response, Some(token), None).await?))
+                Ok((
+                    None,
+                    save(context, flow, response, Some(token), None).await?,
+                ))
             }
             OAuthOperation::OauthOperationLogin if !input.loopback => {
                 let response = post(
@@ -144,9 +147,7 @@ impl Auth for GrokAuthFlow {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_bundle_sdk::{
-        BundleAuthor, Packet, dispatch::provider::oauth::Handler, test_host::TestHost,
-    };
+    use hya_bus::{BundleAuthor, Packet, dispatch::provider::oauth::Handler, test_host::TestHost};
     use serde_json::json;
 
     mod auth_host {
@@ -233,7 +234,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.code, hya_bundle_sdk::status::STATUS_NOT_FOUND);
+        assert_eq!(error.code, hya_bus::status::STATUS_NOT_FOUND);
     }
 
     #[tokio::test]

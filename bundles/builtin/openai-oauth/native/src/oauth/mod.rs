@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use hya_bundle_sdk::{
+use hya_bus::{
     CallContext, CallError, Packet, conversion,
     dispatch::provider::oauth_host,
     now_millis,

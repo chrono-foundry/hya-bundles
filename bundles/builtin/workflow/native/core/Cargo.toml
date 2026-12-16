@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

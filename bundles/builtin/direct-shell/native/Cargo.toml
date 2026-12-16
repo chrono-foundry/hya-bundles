@@ -11,6 +11,6 @@ crate-type = ["rlib", "cdylib"]
 workspace = true
 
 [dependencies]
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }

@@ -2,9 +2,9 @@
 
 pub use super::media::image_url;
 /// Which stored tool-result images a request may carry.
-pub use hya_bundle_sdk::context::ToolImageReplay as ToolImages;
-use hya_bundle_sdk::context::{tool_attachment_limit_notice, tool_result_text};
-use hya_bundle_sdk::{PartId, ToolCallId, ToolPartState};
+pub use hya_bus::context::ToolImageReplay as ToolImages;
+use hya_bus::context::{tool_attachment_limit_notice, tool_result_text};
+use hya_bus::{PartId, ToolCallId, ToolPartState};
 use serde_json::Value;
 
 /// Tool arguments in any tool state.
@@ -164,17 +164,17 @@ impl ToolAsm {
     /// Append argument text and return its `ToolInputDelta` event.
     pub fn delta(
         &mut self,
-        session: hya_bundle_sdk::SessionId,
-        message: hya_bundle_sdk::MessageId,
+        session: hya_bus::SessionId,
+        message: hya_bus::MessageId,
         delta: &str,
-    ) -> hya_bundle_sdk::Event {
+    ) -> hya_bus::Event {
         self.args.push_str(delta);
-        hya_bundle_sdk::Event::ToolInputDelta {
+        hya_bus::Event::ToolInputDelta {
             session,
             message,
             part: self.part,
             call: self.call,
-            name: hya_bundle_sdk::ToolName::new(&self.name),
+            name: hya_bus::ToolName::new(&self.name),
             delta: delta.to_string(),
         }
     }
@@ -205,7 +205,7 @@ pub fn wire_tool_call_id<'a>(
 /// # Errors
 /// The first error of `media_block`.
 pub fn user_content(
-    parts: &[hya_bundle_sdk::Part],
+    parts: &[hya_bus::Part],
     text_block: impl Fn(&str) -> Value,
     media_block: impl Fn(&str, &str) -> Result<Value, super::ProviderError>,
 ) -> Result<(String, Vec<Value>, bool), super::ProviderError> {
@@ -214,13 +214,13 @@ pub fn user_content(
     let mut has_media = false;
     for part in parts {
         match part {
-            hya_bundle_sdk::Part::Text { text: value, .. } => {
+            hya_bus::Part::Text { text: value, .. } => {
                 text.push_str(value);
                 if !value.is_empty() {
                     blocks.push(text_block(value));
                 }
             }
-            hya_bundle_sdk::Part::Media {
+            hya_bus::Part::Media {
                 media_type, data, ..
             } => {
                 has_media = true;
@@ -236,21 +236,21 @@ pub fn user_content(
 /// Protocol-specific reasoning admission determines whether it is a boundary.
 #[must_use]
 pub fn assistant_clusters(
-    parts: &[hya_bundle_sdk::Part],
-    reasoning_boundary: impl Fn(&hya_bundle_sdk::Part) -> bool,
-) -> Vec<&[hya_bundle_sdk::Part]> {
+    parts: &[hya_bus::Part],
+    reasoning_boundary: impl Fn(&hya_bus::Part) -> bool,
+) -> Vec<&[hya_bus::Part]> {
     let mut clusters = Vec::new();
     let mut start = 0;
     let mut tools = false;
     for (index, part) in parts.iter().enumerate() {
-        let boundary = matches!(part, hya_bundle_sdk::Part::Text { .. })
-            || (matches!(part, hya_bundle_sdk::Part::Reasoning { .. }) && reasoning_boundary(part));
+        let boundary = matches!(part, hya_bus::Part::Text { .. })
+            || (matches!(part, hya_bus::Part::Reasoning { .. }) && reasoning_boundary(part));
         if tools && boundary {
             clusters.push(&parts[start..index]);
             start = index;
             tools = false;
         }
-        if matches!(part, hya_bundle_sdk::Part::Tool { .. }) {
+        if matches!(part, hya_bus::Part::Tool { .. }) {
             tools = true;
         }
     }

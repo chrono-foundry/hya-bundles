@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_bundle_sdk::{
-    Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName,
-};
+use hya_bus::{Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName};
 use serde_json::Value;
 
 use crate::codec::stream_error::classify_error_frame;
@@ -691,7 +689,7 @@ fn removed_reasoning_reasons(event: &Value) -> Vec<&str> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_bundle_sdk::{Event, FinishReason, MessageId, PartId, SessionId};
+    use hya_bus::{Event, FinishReason, MessageId, PartId, SessionId};
     use serde_json::json;
 
     use super::{OpenAiResponsesDecoder, removed_reasoning_reasons};

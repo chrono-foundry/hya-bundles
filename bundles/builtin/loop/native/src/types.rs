@@ -7,7 +7,7 @@ pub use hya_bundle_iteration_driver::{
     DEFAULT_MAX_WALL_CLOCK_SECS, GateOutcome, IterationExecutor, IterationGate, SafetyCaps,
     render_transcript, skill_prompt_body, wrap_up_directive,
 };
-use hya_bundle_sdk::CallError;
+use hya_bus::CallError;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +24,11 @@ pub const LOOP_SERVICE_ID: &str = "loop";
 
 /// Hook points `hya/loop` declares, as local names; other bundles implement
 /// them as `hya/loop:<name>`.
-pub const LOOP_HOOK_POINTS: [&str; 3] = ["verifier", "planner", "should_stop"];
+pub const LOOP_HOOK_POINTS: [&str; 3] = [
+    hya_bundle_loop_contract::VERIFIER.operation,
+    hya_bundle_loop_contract::PLANNER.operation,
+    hya_bundle_loop_contract::SHOULD_STOP.operation,
+];
 
 /// `hya/loop:verifier`: `{target, transcript}` → [`VerdictWire`].
 pub const VERIFIER_HOOK: &str = "hya/loop:verifier";
@@ -296,7 +300,7 @@ pub fn clamp_budget(requested: u32) -> u32 {
 pub fn validate_budget(config: &LoopConfig) -> Result<(), CallError> {
     if config.budget == 0 || config.budget > HARD_MAX_ITERATIONS {
         return Err(hya_bundle_native_v3::error(
-            hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+            hya_bus::status::STATUS_INVALID_ARGUMENT,
             format!(
                 "loop budget must be 1..={HARD_MAX_ITERATIONS}, got {}",
                 config.budget

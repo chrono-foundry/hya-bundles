@@ -5,27 +5,28 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hya_bundle_native_v3::session::{append_events, model_prompt, session_metadata};
-use hya_bundle_sdk::conversion::{decode_projection, model_ref};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_projection, model_ref};
+use hya_bus::dispatch::{
     bundle::service,
     host::{busy_leases, catalog_reader, session_store},
 };
-use hya_bundle_sdk::status::{
+use hya_bus::status::{
     STATUS_CANCELLED, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
     STATUS_NOT_FOUND,
 };
-use hya_bundle_sdk::title::is_default_or_fallback_title;
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h, stream::HookObservation};
-use hya_bundle_sdk::{
+use hya_bus::title::is_default_or_fallback_title;
+use hya_bus::wire::{self as w, bundle as b, host as h, stream::HookObservation};
+use hya_bus::{
     AttachmentData, CallContext, CallError, Envelope, Event, ModelRef, Packet, Role, ServiceTask,
     SessionId, UsagePurpose,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::model_stream::{ModelStream, TitleReply};
+use crate::model_stream::TitleReply;
 use crate::title::{clean_title_output, only_user_text};
 use crate::{SessionTitle, TITLE_SERVICE};
+use hya_bus_transport::model_stream::ModelStream;
 
 /// Agent whose prompt, model, and reasoning make the title call.
 const TITLE_AGENT: &str = "hya-title";
@@ -230,10 +231,8 @@ impl TitleService {
         host: &CallContext<'_>,
         payload: &[u8],
     ) -> Result<Option<(SessionId, ModelRef)>, CallError> {
-        let row = hya_native_v3_wire::rpc::decode_message::<HookObservation>(
-            payload,
-            host.encoding() as u32,
-        )?;
+        let row =
+            hya_bus_transport::decode_message::<HookObservation>(payload, host.encoding() as u32)?;
         if row.hook_point_id == "session.end" {
             if let Some(session) = row.session {
                 self.evict_session(parse_session(&session)?);
@@ -375,7 +374,9 @@ impl TitleService {
         let result = match self.model_stream {
             Some(stream) => {
                 stream
-                    .call(host.encoding() as u32, request, token, &mut reply)
+                    .call(host.encoding() as u32, request, token, |frame| {
+                        reply.push(frame)
+                    })
                     .await
             }
             #[cfg(test)]
@@ -436,12 +437,12 @@ async fn test_model_call(
     let response = tokio::select! {
         biased;
         () = token.cancelled() => return Err(STATUS_CANCELLED.into()),
-        response = clients.call(hya_bundle_sdk::dispatch::host::model_caller::COMPLETE, request) => response?,
+        response = clients.call(hya_bus::dispatch::host::model_caller::COMPLETE, request) => response?,
     };
     reply.usage = response
         .message
         .usage
-        .map(hya_bundle_sdk::conversion::decode_usage);
+        .map(hya_bus::conversion::decode_usage);
     reply.text = match response.message.text_body {
         Some(reference) => std::str::from_utf8(&response.attachment(&reference)?.bytes)
             .map_err(|_| STATUS_INTERNAL)?

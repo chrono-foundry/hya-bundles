@@ -1,13 +1,13 @@
 //! The lead's unread mail as headless pending work.
 
 use crate::model::{scope, team_projection};
-use hya_bundle_sdk::CallError;
+use hya_bus::CallError;
 
 /// Unread mail of the lead (`main`) on `root`'s log.
 ///
 /// # Errors
 /// [`CallError`] when the folded team state does not decode.
-pub fn unread_root_mail(projection: &hya_bundle_sdk::Projection) -> Result<u64, CallError> {
+pub fn unread_root_mail(projection: &hya_bus::Projection) -> Result<u64, CallError> {
     let team = team_projection(projection)?;
     let cursor = team
         .roster

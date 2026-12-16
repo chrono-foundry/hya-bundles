@@ -1,9 +1,9 @@
 //! Network bundle service and tool visibility interception.
 
-use hya_bundle_sdk::conversion::json as attach_json;
-use hya_bundle_sdk::dispatch::bundle::{hook, service};
-use hya_bundle_sdk::wire::{self as w, bundle as b};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::conversion::json as attach_json;
+use hya_bus::dispatch::bundle::{hook, service};
+use hya_bus::wire::{self as w, bundle as b};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::json;
 
 use crate::NetworkService;

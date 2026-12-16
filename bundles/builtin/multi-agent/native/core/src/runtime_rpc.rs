@@ -8,14 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
-use hya_bundle_sdk::conversion::{decode_body, decode_projection, encode_event, json, model_ref};
-use hya_bundle_sdk::dispatch::host::{bundle_storage, session_store};
-use hya_bundle_sdk::status::*;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{ActorClaim, Envelope, EventSeq, OwnerRunId, Projection, SessionId};
-use hya_bundle_sdk::{
-    AttachmentData, CallContext, CallError, Method, Packet, ServiceTask, WireMessage,
-};
+use hya_bus::conversion::{decode_body, decode_projection, encode_event, json, model_ref};
+use hya_bus::dispatch::host::{bundle_storage, session_store};
+use hya_bus::status::*;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{ActorClaim, Envelope, EventSeq, OwnerRunId, Projection, SessionId};
+use hya_bus::{AttachmentData, CallContext, CallError, Method, Packet, ServiceTask, WireMessage};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
@@ -599,9 +597,7 @@ impl HostSessionStore for Runtime {
         let mut reply = self.call(session_store::APPEND_BATCH, packet).await?;
         let envelopes = std::mem::take(&mut reply.message.envelopes)
             .into_iter()
-            .map(|row| {
-                hya_bundle_sdk::conversion::decode_envelope(&reply, row).map_err(HostError::from)
-            })
+            .map(|row| hya_bus::conversion::decode_envelope(&reply, row).map_err(HostError::from))
             .collect::<Result<Vec<Envelope>, _>>()?;
         let acquired = reply
             .message
@@ -805,14 +801,14 @@ impl HostBundleStorage for Runtime {
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use hya_bundle_sdk::conversion::{
+use hya_bus::conversion::{
     decode_agent, decode_cause, decode_finish, decode_usage, encode_message, model,
 };
-use hya_bundle_sdk::dispatch::host::{
+use hya_bus::dispatch::host::{
     catalog_reader, event_bus, extension_registry, model_caller, turn_runner,
 };
-use hya_bundle_sdk::{ActorEpoch, AgentName, MessageId, ModelRef};
-use hya_native_v3_wire::rpc::decode_message;
+use hya_bus::{ActorEpoch, AgentName, MessageId, ModelRef};
+use hya_bus_transport::decode_message;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -1037,7 +1033,7 @@ impl HostTurnRunner for Runtime {
         )
     }
 
-    async fn drain_cause(&self) -> Result<Option<hya_bundle_sdk::FinishCause>, HostError> {
+    async fn drain_cause(&self) -> Result<Option<hya_bus::FinishCause>, HostError> {
         let reply = self
             .call(turn_runner::DRAIN_CAUSE, Packet::default())
             .await?;
@@ -1058,7 +1054,7 @@ impl HostModelCaller for Runtime {
             temperature: input.temperature,
             max_tokens: input.max_tokens,
             reasoning_effort: input.reasoning_effort,
-            purpose: input.purpose.map_or(0, hya_bundle_sdk::conversion::purpose),
+            purpose: input.purpose.map_or(0, hya_bus::conversion::purpose),
             ..Default::default()
         });
         for message in &input.messages {
@@ -1141,7 +1137,7 @@ impl HostCatalogReader for Runtime {
         &self,
         name: &AgentName,
         session: Option<SessionId>,
-    ) -> Result<Option<hya_bundle_sdk::bundle::PreparedAgent>, HostError> {
+    ) -> Result<Option<hya_bus::bundle::PreparedAgent>, HostError> {
         let reply = self
             .call(
                 catalog_reader::GET_AGENT,
@@ -1213,8 +1209,8 @@ impl HostCatalogReader for Runtime {
     }
 }
 
-pub(crate) fn http_method(method: hya_bundle_sdk::bundle::ApiMethod) -> i32 {
-    use hya_bundle_sdk::bundle::ApiMethod as M;
+pub(crate) fn http_method(method: hya_bus::bundle::ApiMethod) -> i32 {
+    use hya_bus::bundle::ApiMethod as M;
     let method = match method {
         M::Get => w::HttpMethod::Get,
         M::Post => w::HttpMethod::Post,
@@ -1259,7 +1255,7 @@ impl HostExtensionRegistry for Runtime {
         let mut prepared = Vec::new();
         for row in &reply.message.prepared_events {
             let session = parse(&row.session)?;
-            let event = hya_bundle_sdk::conversion::decode_event(
+            let event = hya_bus::conversion::decode_event(
                 &reply,
                 session,
                 required(row.event.clone(), "prepared event")?,
@@ -1383,7 +1379,7 @@ async fn pump_events(
     events: &broadcast::Sender<Envelope>,
     hooks: &crate::MultiAgentHooks,
 ) -> Result<(), CallError> {
-    use hya_bundle_sdk::conversion::decode_envelope;
+    use hya_bus::conversion::decode_envelope;
     let conduit = host.conduit(id)?;
     let result = async {
         loop {

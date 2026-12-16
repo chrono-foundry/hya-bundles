@@ -1,10 +1,5 @@
-// hya-extra/token-summary — a self-contained Bun script that speaks the hya
-// plugin protocol v1 (newline-delimited JSON-RPC 2.0 over stdio) directly.
-//
-// Declared with `extensions.process: { kind: bun, command: [...] }`, so it
-// does NOT get the `hya-plugin-bun` adapter injected (that only happens for
-// implicit JavaScript Plugins) — this file owns the whole wire surface it
-// needs: `initialize`, `api/request` (the session-scoped `GET /usage`
+// hya-extra/token-summary uses the hya-bus process adapter for protocol v1.
+// It handles `initialize`, `api/request` (the session-scoped `GET /usage`
 // endpoint `usage`, served at
 // `GET /v1/sessions/{session}/bundles/hya-extra%2Ftoken-summary/usage`), and
 // `tool/call` (tool `token_summary`). Both answer by reading the
@@ -27,7 +22,7 @@
 // the process loop is guarded by `import.meta.main` so importing this file
 // for tests never starts it.
 
-import { createInterface } from "node:readline";
+import { ProcessBus, sendFrame } from "./hya-bus";
 
 const PLUGIN_ID = "token-summary";
 const PLUGIN_VERSION = "1.0.0";
@@ -450,15 +445,11 @@ const INITIALIZE_RESULT = {
 
 // --- stdio JSON-RPC loop (skipped when this file is imported for tests) ---
 
-function writeFrame(frame: Record<string, unknown>, then?: () => void): void {
-  process.stdout.write(`${JSON.stringify(frame)}\n`, then);
-}
-
 async function handleRequest(message: Record<string, unknown>, cap: CapabilityClient): Promise<void> {
   const id = message.id;
   const hasId = typeof id === "number";
   const respond = (result: unknown, then?: () => void) => {
-    if (hasId) writeFrame({ jsonrpc: "2.0", id, result }, then);
+    if (hasId) sendFrame({ jsonrpc: "2.0", id, result }, then);
   };
   const method = message.method;
   try {
@@ -491,24 +482,17 @@ async function handleRequest(message: Record<string, unknown>, cap: CapabilityCl
 }
 
 async function main(): Promise<void> {
-  const cap = new CapabilityClient(writeFrame);
-  const rl = createInterface({ input: process.stdin, terminal: false });
-  for await (const rawLine of rl) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      logError("ignoring a non-JSON line");
-      continue;
-    }
-    if (!isRecord(message)) continue;
-    if (cap.handleFrame(message)) continue;
-    // Answer concurrently: a slow `api/request`/`tool/call` (or its capability
-    // round trip) must never block reading the next line.
-    void handleRequest(message, cap);
-  }
+  const cap = new CapabilityClient(sendFrame);
+  await new ProcessBus().serve({
+    malformed(kind) {
+      if (kind === "json") logError("ignoring a non-JSON line");
+    },
+    response(frame) { cap.handleFrame(frame); },
+    request(message) {
+      // Keep reading while a tool or API request awaits a capability reply.
+      void handleRequest(message, cap);
+    },
+  });
 }
 
 if (import.meta.main) {

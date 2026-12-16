@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 
 use crate::runtime_types::{BundleApiInvocation, HostError, HostRuntime};
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::bundle::ApiMethod;
+use hya_bus::SessionId;
+use hya_bus::bundle::ApiMethod;
 use serde_json::{Value, json};
 
-use hya_bundle_sdk::{Event, EventSeq};
+use hya_bus::{Event, EventSeq};
 
 use crate::contract::{SEND_PATH, SEND_PREPARE_PATH};
 use crate::model::CHANNELS_BUNDLE_ID;
@@ -115,11 +115,7 @@ pub struct Prepared {
     /// Root-log events sending the mail.
     pub events: Vec<Event>,
     /// Host-issued grants for these events.
-    pub grants: Vec<(
-        SessionId,
-        Event,
-        hya_bundle_sdk::wire::PreparedEventCapability,
-    )>,
+    pub grants: Vec<(SessionId, Event, hya_bus::wire::PreparedEventCapability)>,
     /// The root sequence the mail was decided on.
     pub expect: (SessionId, EventSeq),
     /// Each mail's `/send` reply, in order.

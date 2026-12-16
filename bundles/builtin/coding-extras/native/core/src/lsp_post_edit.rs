@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use hya_bundle_native_v3::path::display_path;
-use hya_bundle_sdk::ToolError;
+use hya_bus::ToolError;
 
 use crate::service::CodingExtrasState;
 use crate::utf8_bom;
@@ -93,10 +93,10 @@ pub(crate) async fn format_file(
     state: &CodingExtrasState,
     workdir: &Path,
     path: &Path,
-) -> hya_bundle_sdk::wire::bundle::NormalizeResponse {
+) -> hya_bus::wire::bundle::NormalizeResponse {
     let formatter = state.formatter();
     if !formatter.is_configured() {
-        return hya_bundle_sdk::wire::bundle::NormalizeResponse::default();
+        return hya_bus::wire::bundle::NormalizeResponse::default();
     }
     let had_bom = tokio::fs::read(path)
         .await
@@ -110,15 +110,15 @@ pub(crate) async fn format_file(
                     display_path(path)
                 ));
             }
-            hya_bundle_sdk::wire::bundle::NormalizeResponse {
+            hya_bus::wire::bundle::NormalizeResponse {
                 modified: true,
                 warnings,
             }
         }
-        Ok(false) => hya_bundle_sdk::wire::bundle::NormalizeResponse::default(),
+        Ok(false) => hya_bus::wire::bundle::NormalizeResponse::default(),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "post-edit formatter failed");
-            hya_bundle_sdk::wire::bundle::NormalizeResponse {
+            hya_bus::wire::bundle::NormalizeResponse {
                 modified: false,
                 warnings: vec![format!("Formatter failed: {error}")],
             }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hya_bundle_native_v3::obj_schema;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,8 +9,8 @@ use crate::lsp_service::{LspOperation, LspRequest};
 use crate::service::CodingExtrasState;
 use hya_bundle_native_v3::ToolContext;
 use hya_bundle_native_v3::path::{absolutize, display_path, file_uri, normalize, resolve_file};
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::{Action, Resource};
+use hya_bus::ToolError;
+use hya_bus::{Action, Resource};
 
 /// Read-only LSP code-intelligence tool (`lsp`).
 pub struct LspTool {

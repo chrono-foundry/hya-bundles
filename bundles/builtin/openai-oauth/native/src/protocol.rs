@@ -1,4 +1,4 @@
-use hya_bundle_sdk::{Event, Message, MessageId, SessionId};
+use hya_bus::{Event, Message, MessageId, SessionId};
 use hya_provider_openai_core::{
     OpenAiResponsesProtocol,
     codec::{

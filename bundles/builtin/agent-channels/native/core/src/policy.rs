@@ -8,7 +8,7 @@ use crate::template::{
     ChannelCapability, ChannelParticipant, ChannelParticipantRole, ChannelTemplate,
     ChannelTemplateKind, bundle_templates, own_templates,
 };
-use hya_bundle_sdk::bundle::Bundle;
+use hya_bus::bundle::Bundle;
 
 /// Stable identity of the trusted first-party `hya/agent-channels` bundle.
 pub const AGENT_CHANNELS_PRESET_ID: &str = "hya/agent-channels";

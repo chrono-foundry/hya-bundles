@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use super::{Registry as ToolRegistry, Tool};
 use hya_bundle_native_v3::testing::TestToolContext as ToolCtx;
-use hya_bundle_sdk::Action;
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::ToolError;
+use hya_bus::Action;
+use hya_bus::SessionId;
+use hya_bus::ToolError;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 

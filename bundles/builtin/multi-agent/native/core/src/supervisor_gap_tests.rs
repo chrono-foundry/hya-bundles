@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::runtime_types::NativeSessionLifecycleInput;
-use hya_bundle_sdk::{
+use hya_bus::{
     ActorClaim, ActorEpoch, AgentName, FinishCause, FinishReason, ModelRef, OwnerRunId, SessionId,
 };
 
@@ -395,17 +395,17 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
         async fn read_events(
             &self,
             session: SessionId,
-            after_seq: Option<hya_bundle_sdk::EventSeq>,
+            after_seq: Option<hya_bus::EventSeq>,
             limit: Option<usize>,
-        ) -> Result<Vec<hya_bundle_sdk::Envelope>, HostError> {
+        ) -> Result<Vec<hya_bus::Envelope>, HostError> {
             self.inner.read_events(session, after_seq, limit).await
         }
         async fn append_events(
             &self,
             session: SessionId,
-            claim: Option<hya_bundle_sdk::ActorClaim>,
-            events: Vec<hya_bundle_sdk::Event>,
-        ) -> Result<Vec<hya_bundle_sdk::Envelope>, HostError> {
+            claim: Option<hya_bus::ActorClaim>,
+            events: Vec<hya_bus::Event>,
+        ) -> Result<Vec<hya_bus::Envelope>, HostError> {
             self.inner.append_events(session, claim, events).await
         }
         async fn append_extension_event(
@@ -414,8 +414,8 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
             bundle: &str,
             kind: &str,
             payload: serde_json::Value,
-            claim: Option<hya_bundle_sdk::ActorClaim>,
-        ) -> Result<hya_bundle_sdk::Envelope, HostError> {
+            claim: Option<hya_bus::ActorClaim>,
+        ) -> Result<hya_bus::Envelope, HostError> {
             self.inner
                 .append_extension_event(session, bundle, kind, payload, claim)
                 .await
@@ -423,7 +423,7 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
         async fn read_projection(
             &self,
             session: SessionId,
-        ) -> Result<Arc<hya_bundle_sdk::Projection>, HostError> {
+        ) -> Result<Arc<hya_bus::Projection>, HostError> {
             if session == self.fail_root && self.armed.load(Ordering::SeqCst) {
                 return Err(HostError::Storage(
                     "injected read failure for root_a".into(),
@@ -461,7 +461,7 @@ async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entrie
         ) -> Result<crate::runtime_types::AppendedBatch, HostError> {
             self.inner.append_batch(batch).await
         }
-        async fn runtime_owner_id(&self) -> Result<Option<hya_bundle_sdk::OwnerRunId>, HostError> {
+        async fn runtime_owner_id(&self) -> Result<Option<hya_bus::OwnerRunId>, HostError> {
             self.inner.runtime_owner_id().await
         }
     }
@@ -593,7 +593,7 @@ async fn batch_registration_is_atomic_when_fifth_member_mail_fails() {
         async fn read_projection(
             &self,
             session: SessionId,
-        ) -> Result<Arc<hya_bundle_sdk::Projection>, HostError> {
+        ) -> Result<Arc<hya_bus::Projection>, HostError> {
             self.inner.session_store().read_projection(session).await
         }
         async fn read_extension_state(
@@ -610,7 +610,7 @@ async fn batch_registration_is_atomic_when_fifth_member_mail_fails() {
             &self,
             session: SessionId,
             bundle: &str,
-        ) -> Result<(Option<serde_json::Value>, hya_bundle_sdk::EventSeq), HostError> {
+        ) -> Result<(Option<serde_json::Value>, hya_bus::EventSeq), HostError> {
             self.inner
                 .session_store()
                 .read_extension_state_with_seq(session, bundle)
@@ -760,7 +760,7 @@ async fn batch_registration_is_atomic_when_fifth_member_mail_fails() {
     assert!(
         inner
             .bundle_storage()
-            .list_claims(hya_bundle_sdk::SESSION_FENCE_CLAIMS)
+            .list_claims(hya_bus::SESSION_FENCE_CLAIMS)
             .await
             .unwrap()
             .is_empty(),
@@ -800,7 +800,7 @@ async fn batch_registration_commits_in_one_transaction_and_rejects_oversized_up_
         async fn read_projection(
             &self,
             session: SessionId,
-        ) -> Result<Arc<hya_bundle_sdk::Projection>, HostError> {
+        ) -> Result<Arc<hya_bus::Projection>, HostError> {
             self.inner.session_store().read_projection(session).await
         }
         async fn read_extension_state(
@@ -817,7 +817,7 @@ async fn batch_registration_commits_in_one_transaction_and_rejects_oversized_up_
             &self,
             session: SessionId,
             bundle: &str,
-        ) -> Result<(Option<serde_json::Value>, hya_bundle_sdk::EventSeq), HostError> {
+        ) -> Result<(Option<serde_json::Value>, hya_bus::EventSeq), HostError> {
             self.inner
                 .session_store()
                 .read_extension_state_with_seq(session, bundle)
@@ -1013,8 +1013,8 @@ async fn broadcast_lag_reloads_nested_member_report_and_handoff_gen_for_wait() {
         .into_event(root),
     );
     for tick in 1..=32_u64 {
-        host.publish(hya_bundle_sdk::Envelope {
-            seq: hya_bundle_sdk::EventSeq(0),
+        host.publish(hya_bus::Envelope {
+            seq: hya_bus::EventSeq(0),
             ts_millis: 0,
             event: Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
                 handle: child.handle.clone(),

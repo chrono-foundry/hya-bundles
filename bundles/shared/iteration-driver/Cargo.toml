@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hya-bundle-sdk = { workspace = true }
-hya-native-v3-wire = { workspace = true }
+hya-bus = { workspace = true }
+hya-bus-transport = { workspace = true }
 async-trait = { workspace = true }
 tokio-util = { workspace = true }

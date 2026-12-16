@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 
 use hya_bundle_native_v3::bundle_config;
 use hya_bundle_native_v3::external_directory_grant_matches;
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::{
     bundle::hook,
     host::{catalog_reader, session_store},
 };
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{Action, AttachmentData, CallContext, CallError, Packet};
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{Action, AttachmentData, CallContext, CallError, Packet};
 use serde_json::{Map, Value, json};
 
 use crate::{BUNDLE_ID, WorkspaceApi, decode_path};

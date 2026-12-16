@@ -13,9 +13,9 @@ use crate::runtime_types::{
 use crate::testkit::{allow_task, tool_context};
 use crate::tool_context::{AgentDef, Tool};
 use async_trait::async_trait;
-use hya_bundle_sdk::bundle::PreparedAgent;
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::{
+use hya_bus::bundle::PreparedAgent;
+use hya_bus::test_host::TestHost;
+use hya_bus::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef,
     OwnerRunId, PartId, Projection, Role, SessionId, SessionKind, now_millis,
 };
@@ -877,7 +877,7 @@ async fn spawn_and_lifecycle_tools_session_requirement_overload_and_input_classi
     use crate::spawn::TaskTool;
     use crate::supervisor::Supervisor;
     use crate::testkit::FakeHost;
-    use hya_bundle_sdk::ToolError;
+    use hya_bus::ToolError;
 
     let sdk = TestHost::new(BUNDLE_MULTI_AGENT);
     allow_task(&sdk);
@@ -1014,5 +1014,5 @@ async fn spawn_and_lifecycle_tools_session_requirement_overload_and_input_classi
         "unknown archive target must classify as ToolError::Input, got {bad_archive:?}"
     );
 
-    supervisor.stop(hya_bundle_sdk::FinishCause::Shutdown).await;
+    supervisor.stop(hya_bus::FinishCause::Shutdown).await;
 }

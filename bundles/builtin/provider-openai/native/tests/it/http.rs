@@ -11,7 +11,7 @@ use crate::fixtures::{
     start_scripted_server, start_sse_server,
 };
 use futures::StreamExt as _;
-use hya_bundle_sdk::{
+use hya_bus::{
     AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, Part, PartId,
     PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage, ToolCallId, ToolName,
     ToolPartState, ToolSchema,

@@ -16,8 +16,8 @@ use crate::runtime_types::{
     SessionSummaryMeta, TurnOutcome, TurnStartRequest, TurnStatus,
 };
 use async_trait::async_trait;
-use hya_bundle_sdk::bundle::PreparedAgent;
-use hya_bundle_sdk::{
+use hya_bus::bundle::PreparedAgent;
+use hya_bus::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef,
     OwnerRunId, PartId, Projection, Role, SessionId, SessionKind,
 };
@@ -44,11 +44,8 @@ impl Script {
     }
 }
 
-pub(crate) fn fold_log(
-    host: &hya_bundle_sdk::test_host::TestHost,
-    session: SessionId,
-) -> Projection {
-    use hya_bundle_sdk::reducer::Reducer;
+pub(crate) fn fold_log(host: &hya_bus::test_host::TestHost, session: SessionId) -> Projection {
+    use hya_bus::reducer::Reducer;
 
     let mut projection = host.projection(session);
     let reducer = TeamReducer;
@@ -65,8 +62,8 @@ pub(crate) fn fold_log(
     projection
 }
 
-pub(crate) fn allow_task(host: &hya_bundle_sdk::test_host::TestHost) {
-    use hya_bundle_sdk::{
+pub(crate) fn allow_task(host: &hya_bus::test_host::TestHost) {
+    use hya_bus::{
         Packet,
         dispatch::host::tool_host,
         wire::{self as w, host as h},
@@ -92,14 +89,14 @@ pub(crate) fn allow_task(host: &hya_bundle_sdk::test_host::TestHost) {
 }
 
 pub(crate) fn tool_context<'a>(
-    host: &'a hya_bundle_sdk::CallContext<'a>,
+    host: &'a hya_bus::CallContext<'a>,
     session: Option<SessionId>,
 ) -> crate::tool_context::ToolCtx<'a> {
     crate::tool_context::ToolCtx {
         host,
         session,
         roster: Vec::new(),
-        call: hya_bundle_sdk::ToolCallId::new(),
+        call: hya_bus::ToolCallId::new(),
         actor_claim: None,
         guidance: None,
         cancel: host.cancellation().clone(),
@@ -109,7 +106,7 @@ pub(crate) fn tool_context<'a>(
 type TransientKey = (String, SessionId, String);
 
 pub struct FakeHost {
-    pub(crate) sdk: hya_bundle_sdk::test_host::TestHost,
+    pub(crate) sdk: hya_bus::test_host::TestHost,
     owner: Mutex<OwnerRunId>,
     bus: broadcast::Sender<Envelope>,
     seq: AtomicU64,
@@ -133,7 +130,7 @@ pub struct FakeHost {
     pub channels: AtomicBool,
     pub denied: Mutex<HashSet<String>>,
     /// The host's drain cause ([`HostTurnRunner::drain_cause`]).
-    pub drain: Mutex<Option<hya_bundle_sdk::FinishCause>>,
+    pub drain: Mutex<Option<hya_bus::FinishCause>>,
     /// Sessions whose wake text passed [`HostTurnRunner::user_text`], which
     /// appends ` [hooked]`.
     pub hooked: Mutex<Vec<SessionId>>,
@@ -165,7 +162,7 @@ impl FakeHost {
 
     pub fn with_bus_capacity(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            sdk: hya_bundle_sdk::test_host::TestHost::new(BUNDLE_ID),
+            sdk: hya_bus::test_host::TestHost::new(BUNDLE_ID),
             owner: Mutex::new(OwnerRunId::new()),
             bus: broadcast::channel(capacity).0,
             seq: AtomicU64::new(0),
@@ -198,7 +195,7 @@ impl FakeHost {
     pub fn push(&self, session: SessionId, event: Event) -> Envelope {
         let envelope = Envelope {
             seq: EventSeq(self.seq.fetch_add(1, Ordering::SeqCst) + 1),
-            ts_millis: hya_bundle_sdk::now_millis(),
+            ts_millis: hya_bus::now_millis(),
             event,
         };
         {
@@ -645,7 +642,7 @@ impl HostBundleStorage for FakeHost {
 
 #[async_trait]
 impl HostTurnRunner for FakeHost {
-    async fn drain_cause(&self) -> Result<Option<hya_bundle_sdk::FinishCause>, HostError> {
+    async fn drain_cause(&self) -> Result<Option<hya_bus::FinishCause>, HostError> {
         Ok(*self.drain.lock().unwrap())
     }
 
@@ -734,11 +731,11 @@ impl HostModelCaller for FakeHost {
             text: "HANDOFF".into(),
             reasoning: None,
             tool_calls: Vec::new(),
-            finish_reason: hya_bundle_sdk::FinishReason::Stop,
-            usage: Some(hya_bundle_sdk::TokenUsage {
+            finish_reason: hya_bus::FinishReason::Stop,
+            usage: Some(hya_bus::TokenUsage {
                 input: 30,
                 output: 7,
-                ..hya_bundle_sdk::TokenUsage::default()
+                ..hya_bus::TokenUsage::default()
             }),
         })
     }
