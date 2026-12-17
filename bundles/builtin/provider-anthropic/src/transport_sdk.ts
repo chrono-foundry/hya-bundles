@@ -125,7 +125,7 @@ export function createHyaMcpServer(
             respond({
               protocolVersion,
               capabilities: { tools: {} },
-              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.2" },
+              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.3" },
             });
             return;
           }

@@ -332,7 +332,7 @@ impl Tool for HashlineTools {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Hashline, id = "hya/hashline", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(Hashline, id = "hya/hashline", version = "0.2.7");
 
 #[cfg(test)]
 #[path = "../tests/contracts/main.rs"]
