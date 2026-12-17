@@ -175,6 +175,22 @@ pub struct ScopeCatalog {
     pub diagnostics: Vec<String>,
 }
 
+/// Explain why a catalog entry could not be loaded. A present bundle with a
+/// different digest means the installed bundle changed after this host read
+/// its catalog, which happens when an older server outlives `hya update`.
+fn stale_bundle_error(id: &str, present: bool) -> CallError {
+    let message = if present {
+        format!(
+            "prepared bundle {id} changed after this scope was resolved (digest mismatch); \
+             the bundle was probably upgraded while this server kept running. \
+             Run `/reload` or `hya server restart`, then retry"
+        )
+    } else {
+        format!("prepared bundle {id} is unavailable in this scope")
+    };
+    crate::error(hya_bus::status::STATUS_NOT_FOUND, message)
+}
+
 /// Fetch one scope's prepared catalog across all pages.
 pub async fn resolve_scope_catalog(
     host: &CallContext<'_>,
@@ -207,18 +223,11 @@ pub async fn resolve_scope_catalog(
             )
             .await?;
         for descriptor in &reply.message.bundles {
-            let bundle = get_bundle(host, &descriptor.id)
-                .await?
-                .filter(|bundle| bundle.digest() == descriptor.digest)
-                .ok_or_else(|| {
-                    crate::error(
-                        hya_bus::status::STATUS_NOT_FOUND,
-                        format!(
-                            "prepared bundle {} is unavailable in this scope",
-                            descriptor.id
-                        ),
-                    )
-                })?;
+            let found = get_bundle(host, &descriptor.id).await?;
+            let bundle = match found {
+                Some(bundle) if bundle.digest() == descriptor.digest => bundle,
+                found => return Err(stale_bundle_error(&descriptor.id, found.is_some())),
+            };
             bundles.push(bundle);
         }
         cursor = reply.message.next_cursor;
@@ -294,4 +303,29 @@ pub async fn invoke_bundle_api(
         result.status,
         decode_body(&reply, &result.body)?.unwrap_or(Value::Null),
     ))
+}
+
+#[cfg(test)]
+mod stale_bundle_tests {
+    use super::stale_bundle_error;
+    use hya_bus::status::STATUS_NOT_FOUND;
+
+    #[test]
+    fn digest_mismatch_names_the_upgrade_and_the_recovery() {
+        let changed = stale_bundle_error("hya/agent-channels", true);
+        assert_eq!(changed.code, STATUS_NOT_FOUND);
+        assert!(
+            changed.message.contains("digest mismatch"),
+            "{}",
+            changed.message
+        );
+        assert!(
+            changed.message.contains("hya server restart"),
+            "{}",
+            changed.message
+        );
+        let missing = stale_bundle_error("hya/agent-channels", false);
+        assert_eq!(missing.code, STATUS_NOT_FOUND);
+        assert!(missing.message.ends_with("is unavailable in this scope"));
+    }
 }

@@ -1,18 +1,28 @@
-//! Generation-owned title jobs and their push busy leases.
+//! Generation-owned background title jobs.
+//!
+//! A title job does not take a host busy lease. The host treats leased service
+//! work as part of the session's turn: the prompt turn does not end and the
+//! next prompt is refused until the lease is released. A title must not hold
+//! the user's turn open, so a job only answers the host's push-service
+//! `CancelSession` and `WaitSessionIdle` calls. Deletion and cancelled prompts
+//! use those calls to stop and drain a job. The job then re-checks the session
+//! before it writes the title.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hya_bundle_native_v3::session::{append_events, model_prompt, session_metadata};
 use hya_bus::conversion::{decode_projection, model_ref};
 use hya_bus::dispatch::{
     bundle::service,
-    host::{busy_leases, catalog_reader, session_store},
+    host::{catalog_reader, session_store},
 };
 use hya_bus::status::{
-    STATUS_CANCELLED, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
-    STATUS_NOT_FOUND,
+    STATUS_CANCELLED, STATUS_DEADLINE_EXCEEDED, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL,
+    STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND,
 };
 use hya_bus::title::is_default_or_fallback_title;
 use hya_bus::wire::{self as w, bundle as b, host as h, stream::HookObservation};
@@ -23,13 +33,22 @@ use hya_bus::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::SessionTitle;
 use crate::model_stream::TitleReply;
 use crate::title::{clean_title_output, only_user_text};
-use crate::{SessionTitle, TITLE_SERVICE};
 use hya_bus_transport::model_stream::ModelStream;
 
 /// Agent whose prompt, model, and reasoning make the title call.
 const TITLE_AGENT: &str = "hya-title";
+
+/// Upper bound on one title job, measured from its start to the end of the
+/// model call. The provider's own timeouts do not bound a slowly trickling
+/// stream.
+const TITLE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// After the deadline cancels the model call, time allowed for the host's
+/// terminal frame (and any usage it carries) before the call is dropped.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// Default upper bound per session tracking set so long-lived daemons cannot leak memory.
 const DEFAULT_TRACKED_CAP: usize = 4_096;
@@ -119,9 +138,34 @@ pub(crate) struct TitleService {
     work: Mutex<Work>,
     idle: Notify,
     model_stream: Option<ModelStream>,
+    #[cfg(test)]
+    pub(crate) test_model: Mutex<TestModel>,
+}
+
+/// Test-only control of the scripted model call.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestModel {
+    /// Model calls never finish on their own, like a trickling stream.
+    pub stall: bool,
+    /// Overrides [`TITLE_DEADLINE`].
+    pub deadline: Option<Duration>,
 }
 
 impl TitleService {
+    fn deadline(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(deadline) = self
+            .test_model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .deadline
+        {
+            return deadline;
+        }
+        TITLE_DEADLINE
+    }
+
     pub(super) fn new(model_stream: Option<ModelStream>) -> Self {
         Self {
             model_stream,
@@ -131,6 +175,11 @@ impl TitleService {
 
     fn work(&self) -> MutexGuard<'_, Work> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending(&self, session: SessionId) -> bool {
+        self.work().pending.contains_key(&session)
     }
 
     /// Record a known child session synchronously so later `MessageStarted`
@@ -203,7 +252,7 @@ impl TitleService {
                 match result {
                     Ok(Some((session, model))) => {
                         if let Some(token) = self.queue(session) {
-                            tasks.push(self.title_with_lease(host, session, model, token).map(move |result| {
+                            tasks.push(self.title_session(host, session, model, token).map(move |result| {
                                 if let Err(err) = result
                                     && err.code != STATUS_CANCELLED
                                 {
@@ -261,43 +310,19 @@ impl TitleService {
         Ok(None)
     }
 
-    async fn title_with_lease(
+    /// Title `session` when it is an interactive root whose transcript holds
+    /// exactly one user message and whose title is unset or a default. Runs
+    /// without a host busy lease (see the module docs) and gives up after
+    /// [`TITLE_DEADLINE`].
+    async fn title_session(
         &self,
         host: &CallContext<'_>,
         session: SessionId,
         turn_model: ModelRef,
         token: CancellationToken,
     ) -> Result<(), CallError> {
-        let lease = host
-            .host()
-            .call(
-                busy_leases::ACQUIRE,
-                Packet::new(h::AcquireRequest {
-                    service_handle: TITLE_SERVICE,
-                    session: session.to_string(),
-                }),
-            )
-            .await?
-            .message
-            .lease;
-        let result = self.title_session(host, session, turn_model, &token).await;
-        let release = host
-            .host()
-            .call(
-                busy_leases::RELEASE,
-                Packet::new(h::ReleaseRequest { lease }),
-            )
-            .await;
-        result.and(release.map(|_| ()))
-    }
-
-    async fn title_session(
-        &self,
-        host: &CallContext<'_>,
-        session: SessionId,
-        turn_model: ModelRef,
-        token: &CancellationToken,
-    ) -> Result<(), CallError> {
+        let deadline = tokio::time::Instant::now() + self.deadline();
+        let token = &token;
         let Some(meta) = session_metadata(host, session).await? else {
             return Ok(());
         };
@@ -371,21 +396,79 @@ impl TitleService {
         )?;
         request.message.reasoning_effort = options.reasoning;
         let mut reply = TitleReply::default();
-        let result = match self.model_stream {
-            Some(stream) => {
-                stream
-                    .call(host.encoding() as u32, request, token, |frame| {
-                        reply.push(frame)
-                    })
-                    .await
-            }
-            #[cfg(test)]
-            None => test_model_call(host, request, token, &mut reply).await,
-            #[cfg(not(test))]
-            None => Err(STATUS_FAILED_PRECONDITION.into()),
+        // The deadline cancels only this call; `token` stays the job's
+        // cancellation by the host.
+        let call_token = token.child_token();
+        let result = {
+            let call = async {
+                match self.model_stream {
+                    Some(stream) => {
+                        stream
+                            .call(host.encoding() as u32, request, &call_token, |frame| {
+                                reply.push(frame)
+                            })
+                            .await
+                    }
+                    #[cfg(test)]
+                    None => {
+                        self.test_model_call(host, request, &call_token, &mut reply)
+                            .await
+                    }
+                    #[cfg(not(test))]
+                    None => Err(STATUS_FAILED_PRECONDITION.into()),
+                }
+            };
+            within_deadline(deadline, &call_token, token, call).await
         };
         finish_title(host, session, target_model, token, reply, result).await
     }
+
+    #[cfg(test)]
+    async fn test_model_call(
+        &self,
+        host: &CallContext<'_>,
+        request: Packet<h::ModelCall, AttachmentData>,
+        token: &CancellationToken,
+        reply: &mut TitleReply,
+    ) -> Result<(), CallError> {
+        let stall = self
+            .test_model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stall;
+        if stall {
+            // A stream that keeps trickling until the call is cancelled.
+            token.cancelled().await;
+            return Err(STATUS_CANCELLED.into());
+        }
+        test_model_call(host, request, token, reply).await
+    }
+}
+
+/// Run a model call until it ends or `deadline` passes. At the deadline,
+/// cancel the call through `call_token` and give it [`CANCEL_GRACE`] to report
+/// its terminal frame (so partial usage is kept) before dropping it, which
+/// also cancels it. A deadline failure is `DEADLINE_EXCEEDED`, unless the job
+/// itself was cancelled through `job_token`.
+pub(super) async fn within_deadline(
+    deadline: tokio::time::Instant,
+    call_token: &CancellationToken,
+    job_token: &CancellationToken,
+    call: impl Future<Output = Result<(), CallError>>,
+) -> Result<(), CallError> {
+    tokio::pin!(call);
+    if let Ok(result) = tokio::time::timeout_at(deadline, &mut call).await {
+        return result;
+    }
+    call_token.cancel();
+    let _ = tokio::time::timeout(CANCEL_GRACE, call).await;
+    if job_token.is_cancelled() {
+        return Err(STATUS_CANCELLED.into());
+    }
+    Err(hya_bundle_native_v3::error(
+        STATUS_DEADLINE_EXCEEDED,
+        "title model call passed its deadline",
+    ))
 }
 
 pub(super) async fn finish_title(

@@ -1113,3 +1113,159 @@ async fn root_deletion_is_refused_at_the_drain_deadline_when_a_turn_never_ends()
     assert!(host.claim_of(member.session).is_some());
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+/// The `background_work` values published on `root`, after the `false` a
+/// new team may publish before its first work.
+fn wake_signal(host: &FakeHost, root: SessionId) -> Vec<Option<serde_json::Value>> {
+    let mut writes = host.transient_history(
+        crate::model::BUNDLE_ID,
+        root,
+        crate::supervisor::BACKGROUND_WORK_KEY,
+    );
+    if writes.first() == Some(&Some(json!(false))) {
+        writes.remove(0);
+    }
+    writes
+}
+
+#[tokio::test]
+async fn the_wake_signal_holds_from_a_spawn_until_the_leads_wake_up_turn_ends() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("look around")])
+        .await
+        .unwrap()[0]
+        .clone();
+    host.until("the team signals pending work", || {
+        wake_signal(&host, root).last() == Some(&Some(json!(true)))
+    })
+    .await;
+    host.script(member.session, Script::answer("found it"));
+    host.until("the lead's wake-up turn runs", || {
+        host.running.lock().unwrap().contains(&root)
+    })
+    .await;
+    // Nothing between the member's end and the lead's wake-up told the
+    // host that the team was done.
+    assert_eq!(wake_signal(&host, root), vec![Some(json!(true))]);
+    host.script(root, Script::answer("synthesized"));
+    host.until("the team signals no pending work", || {
+        wake_signal(&host, root).last() == Some(&Some(json!(false)))
+    })
+    .await;
+    assert_eq!(
+        wake_signal(&host, root),
+        vec![Some(json!(true)), Some(json!(false))]
+    );
+    supervisor.stop(FinishCause::Shutdown).await;
+    assert_eq!(
+        wake_signal(&host, root).last(),
+        Some(&None),
+        "a stopped supervisor withdraws its signal"
+    );
+}
+
+#[tokio::test]
+async fn the_leads_own_turn_holds_the_signal_only_while_it_holds_back_work() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    // The lead spawns from its own turn (a `task` call).
+    host.running.lock().unwrap().insert(root);
+    let supervisor = started(&host).await;
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("look around")])
+        .await
+        .unwrap()[0]
+        .clone();
+    host.script(member.session, Script::answer("found it"));
+    host.until("the member archives", || {
+        team(&host, root).archived.contains_key(&member.handle)
+    })
+    .await;
+    // The member is done, but the lead's turn holds back the report
+    // delivery that its end fires: the wake is still pending.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(wake_signal(&host, root), vec![Some(json!(true))]);
+    host.running.lock().unwrap().remove(&root);
+    host.until("the synthesis turn runs", || {
+        host.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|turn| turn.session == root)
+    })
+    .await;
+    assert_eq!(wake_signal(&host, root).last(), Some(&Some(json!(true))));
+    host.script(root, Script::answer("synthesized"));
+    host.until("the team signals no pending work", || {
+        wake_signal(&host, root).last() == Some(&Some(json!(false)))
+    })
+    .await;
+
+    // A later lead turn with nothing new to synthesize keeps the signal
+    // `false`: a prompt over an idle team waits for nothing.
+    let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
+    let writes = wake_signal(&host, root).len();
+    host.running.lock().unwrap().insert(root);
+    hooks
+        .turn_admit(NativeTurnAdmitInput {
+            session: root,
+            root,
+            agent: None,
+            actor_claim: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    host.running.lock().unwrap().remove(&root);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(wake_signal(&host, root).len(), writes);
+    assert_eq!(wake_signal(&host, root).last(), Some(&Some(json!(false))));
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+#[tokio::test]
+async fn a_synthesis_held_back_by_the_leads_turn_is_a_pending_wake() {
+    let host = FakeHost::new();
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    host.running.lock().unwrap().insert(root);
+    let team = supervisor.team_for(root);
+    supervisor.watch_foreign_turn(root);
+    {
+        let mut state = team.lock();
+        state.last_synth_work_seq = state.work_seq;
+    }
+    assert!(
+        !team.wake.load(Ordering::Acquire),
+        "nothing new to synthesize"
+    );
+    // New work that already finished during the lead's turn: its end owes
+    // the lead a synthesis turn.
+    team.lock().work_seq += 1;
+    assert!(team.wake.load(Ordering::Acquire));
+    host.running.lock().unwrap().remove(&root);
+    host.until("the synthesis turn runs and ends", || {
+        host.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|turn| turn.session == root)
+            && !team.wake.load(Ordering::Acquire)
+    })
+    .await;
+    host.until("the signal is published", || {
+        wake_signal(&host, root).last() == Some(&Some(json!(false)))
+    })
+    .await;
+    assert_eq!(
+        wake_signal(&host, root),
+        vec![Some(json!(true)), Some(json!(false))]
+    );
+    drop(team);
+    supervisor.stop(FinishCause::Shutdown).await;
+}

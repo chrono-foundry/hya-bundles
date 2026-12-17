@@ -48,7 +48,7 @@ impl BundleAuthor for SessionTitle {
             .collect::<Vec<_>>();
         DescribeResponse {
             concurrency: Concurrency::Concurrent as i32,
-            requires: ["SessionStore", "CatalogReader", "ModelCaller", "BusyLeases"]
+            requires: ["SessionStore", "CatalogReader", "ModelCaller"]
                 .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
                     interface: format!("hya.native.v3.host.{name}"),
                     min_revision: 1,
@@ -153,7 +153,7 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for SessionTitle {
 hya_bus_transport::export_streaming_service!(
     SessionTitle,
     id = "hya/session-title",
-    version = "0.2.3"
+    version = "0.2.5"
 );
 
 #[cfg(test)]
