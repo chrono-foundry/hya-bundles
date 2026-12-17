@@ -29,7 +29,7 @@ feature and a live grant.
 ## Local verification
 
 This provider accepts only scripted test data and remains outside the inventory.
-Use a disposable checkout with a layout 3 SDK. From the bundles repository root
+Use a disposable checkout with a layout 4 SDK. From the bundles repository root
 on macOS or Linux, run the following with the matching host build.
 
 ```sh
@@ -37,11 +37,11 @@ export HOST=/absolute/path/to/hya
 export PACKAGES="$PWD/target/loop-bus-test"
 bash tests/hya-bus/loop-evaluator/build.sh "$HOST/target/debug/xtask" "$PACKAGES"
 cd "$HOST"
-cargo build --locked -p hya-backend --example test_v3_host_peer
+cargo build --locked -p hya-app --example test_v3_host_peer
 HYA_BUS_CONSUMER="$PACKAGES/loop.hyabundle" \
 HYA_BUS_PROVIDER="$PACKAGES/loop-evaluator.hyabundle" \
 HYA_BUS_SCENARIO="$PACKAGES/loop-scenario.json" \
-cargo test --locked -p hya-backend --lib hya_bus_external_driver -- --ignored --nocapture
+cargo test --locked -p hya-app --lib hya_bus_external_driver -- --ignored --nocapture
 ```
 
 The first worker yields a draft. The planner checks the verifier's exact

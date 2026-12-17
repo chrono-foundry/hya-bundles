@@ -43,9 +43,12 @@ export HYA_BIN=/path/to/hya/target/debug/hya
 XTASK=/path/to/hya/target/debug/xtask
 bash scripts/setup-abi-sdk.sh --host /path/to/hya --xtask "$XTASK" \
   --target "$(rustc -vV | sed -n 's/^host: //p')" --out sdk
+python3 scripts/prepare-bus-sdk.py --require-release
 python3 scripts/package.py "$XTASK" portable dist
 python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
 python3 scripts/check-bus.py dist
+python3 scripts/test-process-bundles.py dist
+python3 scripts/test-bus-drivers.py /path/to/hya dist "$(mktemp -d)"
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 ```
 
@@ -59,14 +62,19 @@ and the real-host suite to exercise their own interfaces.
 
 ### SDK compatibility
 
-The installed SDK manifest controls optional features. Layout 3 includes
-the public `hya-bus` crate and directory API. The additional
-`sdk_features` marker `binary_driver` enables direct typed driver calls.
-Regular driver invocations also work without that marker.
+Production builds require SDK layout 4, the packaged `hya-bus` crate and the
+`binary_driver` entry in `sdk_features`. CI and release builds check the
+actual Goal and Loop archives on the host. Both direct binary calls and
+ordinary driver invocations must succeed with a grant, fall back or return
+a missing provider after revocation, and succeed again after reauthorization.
+The JavaScript check needs 7-Zip and Bun. It extracts each process into its
+own directory before exercising the installed adapter and reverse calls.
 
-For older layouts the setup script generates a local re-export of the
-original SDK in the unpacked build directory. It supplies the same import
-path without adding directory support. The pin and SDK archive are unchanged.
+The compatibility job tests older SDKs separately. The released 0.67.0 SDK
+uses layout 3 without the directory. Some experimental layout 3 archives
+already include the facade. For SDKs without it the setup script generates
+a local re-export of the original SDK inside the unpacked build directory.
+The import path stays the same and directory calls remain disabled.
 Use the original archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
 The prepared legacy build directory contains an extra crate and cannot be
 used as a pristine `HYA_ABI_SDK_DIR`. Keep separate Cargo target directories
