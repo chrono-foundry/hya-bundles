@@ -25,6 +25,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from turn_wait import wait_turn
+
 
 MIGRATED = [
     "hya/hashline", "hya/coding-extras", "hya/network", "hya/plan",
@@ -332,13 +334,7 @@ def test(hya, dist, count):
 
                 def run_turn(session_id, payload):
                     turn = request(f"{base}/v2/sessions/{session_id}/turns", payload)["turn"]
-                    return wait_turn(session_id, turn)
-
-                def wait_turn(session_id, turn):
-                    result = request(f"{base}/v2/sessions/{session_id}/turns/{turn['id']}/wait",
-                                     {"timeoutMs": "300000"})
-                    assert result["state"] == "TURN_STATE_FINISHED", result
-                    return result
+                    return wait_turn(f"{base}/v2/sessions/{session_id}/turns/{turn['id']}", 300_000)
 
                 sid = session("")
                 run_turn(sid, {"shell": {"command": "printf direct-shell > shell.txt"}})
@@ -384,7 +380,7 @@ def test(hya, dist, count):
                 assert len(pending) == 1 and pending[0]["options"] == ["Yes", "No"], pending
                 interaction = pending[0]["id"]
                 assert request(f"{base}/v2/interactions/{interaction}/respond", {"question": {"answer": "Yes"}})["applied"]
-                wait_turn(sid, turn)
+                wait_turn(f"{base}/v2/sessions/{sid}/turns/{turn['id']}", 300_000)
                 assert rounds["plan approval"] == 2, rounds
                 print("Plan approval and LSP Global API passed.", flush=True)
                 # A headless entry point has no interactive question handler.
@@ -615,8 +611,7 @@ def test_stateful(hya, dist):
 
                 def turn(sid, prompt):
                     started = request(f"{base}/v2/sessions/{sid}/turns", {"prompt": {"text": prompt}})["turn"]
-                    reply = request(f"{base}/v2/sessions/{sid}/turns/{started['id']}/wait", {"timeoutMs": "30000"})
-                    assert reply["state"] == "TURN_STATE_FINISHED", reply
+                    wait_turn(f"{base}/v2/sessions/{sid}/turns/{started['id']}", 30_000)
 
                 def events(sid):
                     reply = request(f"{base}/v2/sessions/{sid}/events?includeRaw=true")
@@ -810,12 +805,10 @@ def check_stream_capacity(hya, env, workdir, cfg, root, requested):
                         bundle = quote("hya/multi-agent", safe="")
                         assert request(f"{sid}/bundles/{bundle}/members")["archived"] == []
                     turn = request(f"{sid}/turns", {"prompt": {"text": f"Governor stream {index}"}})["turn"]["id"]
-                    return f"{sid}/turns/{turn}/wait"
+                    return f"{sid}/turns/{turn}"
 
                 def finish(url):
-                    reply = request(url, {"timeoutMs": "30000"})
-                    assert reply["state"] == "TURN_STATE_FINISHED", reply
-                    return reply
+                    return wait_turn(url, 30_000)
 
                 with ThreadPoolExecutor(max_workers=32) as workers:
                     try:
@@ -993,8 +986,7 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
 
                 def turn(sid, text):
                     tid = begin(sid, text)
-                    reply = request(f"{base}/v2/sessions/{sid}/turns/{tid}/wait", {"timeoutMs": "30000"})
-                    assert reply["state"] == "TURN_STATE_FINISHED", reply
+                    wait_turn(f"{base}/v2/sessions/{sid}/turns/{tid}", 30_000)
 
                 def api(sid, bundle, path, body=None, method=None):
                     return request(f"{base}/v2/sessions/{sid}/bundles/{quote(bundle, safe='')}{path}", body, method)

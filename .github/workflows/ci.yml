@@ -60,6 +60,7 @@ jobs:
           bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" \
             --target x86_64-unknown-linux-gnu --out sdk
           python3 scripts/test-bus-gates.py
+          python3 scripts/test-turn-wait.py
           python3 scripts/prepare-bus-sdk.py --require-release
           export HYA_BIN="$PWD/hya-host/target/debug/hya"
           export CARGO_TARGET_DIR="$PWD/target"
