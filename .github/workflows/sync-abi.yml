@@ -77,7 +77,8 @@ jobs:
           git commit -m "$title"
           git push --force-with-lease origin "$BRANCH"
           body="Pins \`chrono-foundry/hya@${HYA_REF}\` (\`${HYA_REF_NAME}\`): Native ABI \`v${ABI_SEMVER}\`, \`hya-bundle-sdk\` \`${SDK_VERSION}\`. Once CI passes, merge and tag a new \`v*\` release to publish signed bundles for this ABI."
-          if gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+          pr_number="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          if [[ "$pr_number" =~ ^[0-9]+$ ]]; then
             gh pr edit "$BRANCH" --title "$title" --body "$body"
           else
             gh pr create --base main --head "$BRANCH" --title "$title" --body "$body"
