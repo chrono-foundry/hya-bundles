@@ -110,7 +110,19 @@ impl Round {
 
     async fn plan(&self, keep_recent: usize) -> Result<Vec<Event>, CallError> {
         self.measure()?;
-        plan(&self.host.context(), &self.context, Config { keep_recent }).await
+        let (Some(used), Some(threshold)) =
+            (self.context.pressure_used, self.context.pressure_threshold)
+        else {
+            unreachable!()
+        };
+        plan(
+            &self.host.context(),
+            &self.context,
+            Config { keep_recent },
+            used,
+            threshold,
+        )
+        .await
     }
 }
 
@@ -327,22 +339,28 @@ async fn native_compaction_follows_eviction_if_the_window_still_overflows() -> R
     Ok(())
 }
 
+/// One eviction that fits the budget, so the status keeps its usage source.
+async fn pass(round: &Round) -> Result<ContextStatusProjection, CallError> {
+    round.read(0)?;
+    round.spill("fits")?;
+    let events = round.plan(0).await?;
+    assert_eq!(events.len(), 2);
+    Ok(status(&events))
+}
+
 #[tokio::test]
 async fn context_status_reports_estimates_until_a_provider_reports_usage() -> Result<(), CallError>
 {
-    let mut round = Round::new(vec![assistant(vec![])]);
-    round.context.pressure_used = Some(400);
+    let mut round = Round::new(vec![assistant(vec![tool(
+        "read",
+        "old output ".repeat(550),
+    )])]);
+    round.context.pressure_used = Some(1_800);
     round.context.usage_reporting = true;
-    round.read(0)?;
-    let first = status(&round.plan(0).await?);
+    let first = pass(&round).await?;
     assert_eq!(
-        first,
-        ContextStatusProjection {
-            tokens: 400,
-            source: TokenSource::Estimate,
-            mode: TokenAccountingMode::Auto,
-            threshold: 1_000
-        }
+        (first.source, first.mode, first.threshold),
+        (TokenSource::Estimate, TokenAccountingMode::Auto, 1_000)
     );
     let Message::Assistant { last_round, .. } = &mut round.messages[0] else {
         unreachable!()
@@ -351,10 +369,9 @@ async fn context_status_reports_estimates_until_a_provider_reports_usage() -> Re
         input: 400,
         ..Default::default()
     });
-    round.read(0)?;
-    assert_eq!(status(&round.plan(0).await?).source, TokenSource::Provider);
+    assert_eq!(pass(&round).await?.source, TokenSource::Provider);
     round.context.token_accounting = b::TokenAccounting::Estimate as i32;
-    assert_eq!(status(&round.plan(0).await?).source, TokenSource::Estimate);
+    assert_eq!(pass(&round).await?.source, TokenSource::Estimate);
     Ok(())
 }
 
@@ -365,9 +382,7 @@ async fn native_compaction_failure_leaves_the_remaining_rewrite_to_the_kernel()
     round
         .host
         .script(rewrite_host::COMPACT_WINDOW, Err(STATUS_INTERNAL.into()))?;
-    let events = round.plan(0).await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(status(&events).tokens, 4_000);
+    assert!(round.plan(0).await?.is_empty());
     Ok(())
 }
 
@@ -420,15 +435,16 @@ async fn eviction_preserves_steer_field_on_a_tool_result_without_text() -> Resul
 }
 
 #[tokio::test]
-async fn an_under_budget_window_does_not_transfer_tool_results() -> Result<(), CallError> {
+async fn an_under_budget_window_neither_measures_nor_appends() -> Result<(), CallError> {
+    // Nothing is scripted: a measure, read or append would fail the call.
     let mut round = Round::new(vec![assistant(vec![tool(
         "read",
         "old output ".repeat(450),
     )])]);
-    round.context.pressure_used = Some(999);
-    let events = round.plan(0).await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(status(&events).tokens, 999);
+    round.context.pressure_used = Some(1_000);
+    assert!(!walk(&round.host.context(), round.context.clone()).await?);
+    round.context.pressure_used = None;
+    assert!(!walk(&round.host.context(), round.context).await?);
     Ok(())
 }
 
