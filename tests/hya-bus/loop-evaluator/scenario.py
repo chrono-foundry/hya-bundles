@@ -24,8 +24,8 @@ def text(value):
 
 def scenario():
     manifest = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_bytes())
-    if manifest.get("sdk_layout", 1) < 3:
-        raise SystemExit("Install a layout 3 SDK before running this test")
+    if manifest.get("sdk_layout", 1) < 3 or not Path(".abi-sdk-v3/crates/hya-bus/src/lib.rs").is_file():
+        raise SystemExit("Install an SDK with the hya-bus directory before running this test")
     rules = [rule(op) for op in ("verifier", "planner", "should_stop")]
     target = "finish the loop"
     authorized = {

@@ -403,19 +403,22 @@ STATEFUL = ["hya/goal", "hya/loop", "hya/workflow", "hya/compaction",
 def official_test_signature(hya, scratch, archive, env):
     # StreamGovernor is deliberately granted only after provenance verification.
     # The host's own test fixture generates an isolated trust root and proof.
-    source = Path(hya).parents[2]
+    source = Path(os.environ.get("HYA_HOST_SRC", Path(hya).parents[2]))
     # Some hosts have both the CLI signer and a release-only fixture.
     # Prefer the CLI signer until the host consolidates them.
-    shared = source / "crates/hya-backend/tests/fixtures/sigstore.rs"
+    shared = (
+        source / "tests/fixtures/sigstore.rs",
+        source / "crates/hya-backend/tests/fixtures/sigstore.rs",
+    )
     fixtures = (
         source / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
         source / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs",
-        shared,
+        *shared,
     )
     fixture = next((p for p in fixtures if p.is_file()), None)
     if fixture is None:
         raise FileNotFoundError(f"No Sigstore test fixture under {source}. Use the host's target/debug/hya.")
-    if fixture == shared:
+    if fixture in shared:
         sign = (
             '    let signer = sigstore_fixture::FixtureSigner::new();\n'
             '    let root = signer.root();\n'

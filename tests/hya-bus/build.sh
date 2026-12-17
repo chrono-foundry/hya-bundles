@@ -17,8 +17,8 @@ python3 - <<'PY'
 from pathlib import Path
 import hashlib, json
 sdk = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_bytes())
-if sdk.get("sdk_layout", 1) < 3:
-    raise SystemExit("Install a layout 3 SDK with scripts/setup-abi-sdk.sh first")
+if sdk.get("sdk_layout", 1) < 3 or not Path(".abi-sdk-v3/crates/hya-bus/src/lib.rs").is_file():
+    raise SystemExit("Install an SDK with the hya-bus directory with scripts/setup-abi-sdk.sh first")
 policy = json.loads(Path("tests/hya-bus/policy.json").read_bytes())
 if sorted(rule["revision"] for rule in policy["rules"]) != [1, 2]:
     raise SystemExit("Goal policy needs both exact revisions")
@@ -56,7 +56,11 @@ pack() {
 pack bundles/builtin/goal hya_goal goal
 pack "$provider" goal_evaluator_fixture evaluator
 pack bundles/builtin/provider-openai hya_provider_openai openai
-"$xtask" package-bundle bundles/builtin/core-agents "$out/agents.hyabundle"
+if [[ -n "${HYA_BIN:-}" ]]; then
+    "$HYA_BIN" bundle pack bundles/builtin/core-agents "$out/agents.hyabundle"
+else
+    "$xtask" package-bundle bundles/builtin/core-agents "$out/agents.hyabundle"
+fi
 python3 - "$out/scenario.json" <<'PY'
 import json, sys
 from pathlib import Path
