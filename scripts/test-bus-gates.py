@@ -64,6 +64,8 @@ class DriverGate(unittest.TestCase):
             "test result: ok. 1 passed; 0 failed;",
         ]
         check_grants("goal", scenario, "\n".join(lines))
+        with self.assertRaises(ValueError):
+            check_grants("goal", {"runs": scenario["runs"]}, "\n".join(lines))
         for index in range(len(lines)):
             with self.subTest(omitted=index), self.assertRaises(ValueError):
                 check_grants("goal", scenario, "\n".join(lines[:index] + lines[index + 1:]))

@@ -10,7 +10,8 @@ import sys
 def check_grants(driver, scenario, log):
     revision = {"goal": 2, "loop": 1}[driver]
     runs = scenario["runs"]
-    if scenario["binary"]["revision"] != revision or [r["grant"] for r in runs] != [True, False, True]:
+    if (scenario.get("binary", {}).get("revision") != revision
+            or [r["grant"] for r in runs] != [True, False, True]):
         raise ValueError(f"{driver}: missing binary case or grant/revoke/regrant scenario")
     expected = []
     for run in runs:

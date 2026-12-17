@@ -79,9 +79,14 @@ jobs:
           xtask="$PWD/hya-host/target/debug/xtask"
           export HYA_BIN="$PWD/hya-host/target/debug/hya"
           mkdir dist
+          # Validate the host pin before any lane can attest an artifact.
+          sdk_target="$TARGET"
+          if [[ "$MODE" == portable ]]; then
+            sdk_target="$(rustc -vV | sed -n 's/^host: //p')"
+          fi
+          bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" --target "$sdk_target" --out sdk
+          python3 scripts/prepare-bus-sdk.py --require-release
           if [[ "$MODE" == native ]]; then
-            bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" --target "$TARGET" --out sdk
-            python3 scripts/prepare-bus-sdk.py --require-release
             python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
             python3 scripts/test-bus-drivers.py hya-host dist "$RUNNER_TEMP/goal-bus"
             cp sdk/hya-abi-v3-sdk-*.tar.gz dist/
