@@ -30,7 +30,7 @@ fn schema_identity_covers_both_directions() -> Result<(), serde_json::Error> {
         assert_eq!(schema["operation"], contract.operation);
         assert_eq!(schema["major"], MAJOR);
         assert_eq!(schema["revision"], REVISION);
-        assert_eq!(schema["max_bytes_per_message"], MAX_PAYLOAD);
+        assert!(schema.get("max_bytes_per_message").is_none());
         assert_eq!(schema["request"], request);
         assert_eq!(schema["response"], response);
     }
@@ -60,7 +60,6 @@ fn check_frame<T: std::fmt::Debug + Eq>(
         assert_eq!(decode(&wire[..end]), Err(Error::Invalid));
     }
     assert_eq!(decode(&[wire, &[0]].concat()), Err(Error::Invalid));
-    assert_eq!(decode(&vec![0; MAX_PAYLOAD + 1]), Err(Error::TooLarge));
 }
 
 #[test]
@@ -170,24 +169,40 @@ fn rejects_invalid_utf8_lengths_counts_and_domain_values() {
 }
 
 #[test]
-fn encoded_limits_include_headers_and_count_empty_items() -> Result<(), Error> {
-    let full = "x".repeat(MAX_PAYLOAD - 4);
-    let bytes = Input::encode_parts("", &full)?;
-    assert_eq!(bytes.len(), MAX_PAYLOAD);
+fn each_field_retains_its_wire_width_without_a_message_cutoff() -> Result<(), Error> {
+    let full = "初".repeat(usize::from(u16::MAX) / 3);
+    let bytes = Input::encode_parts(&full, &full)?;
+    assert_eq!(bytes.len(), 4 + 2 * full.len());
     Input::validate(&bytes)?;
-    assert_eq!(Input::encode_parts("!", &full), Err(Error::TooLarge));
+    let request = Input::decode(&bytes)?;
+    assert_eq!(request.target, full);
+    assert_eq!(request.transcript, full);
     let mut last = verdict();
-    last.reason = "x".repeat(MAX_PAYLOAD - (VERDICT.len() - 1));
+    last.reason.clone_from(&full);
     let bytes = last.encode()?;
-    assert_eq!(bytes.len(), MAX_PAYLOAD);
     Verdict::validate(&bytes)?;
-    assert_eq!(Plan::encode_parts("", &[], &last, ""), Err(Error::TooLarge));
-    last.reason.push('!');
-    assert_eq!(last.encode(), Err(Error::TooLarge));
-    let many = vec![String::new(); MAX_PAYLOAD / 2];
+    assert_eq!(Verdict::decode(&bytes)?, last);
+    let history = vec![full.clone(), full.clone()];
+    let plan = Plan::decode(&Plan::encode_parts("goal", &history, &last, &full)?)?;
+    assert_eq!(plan.last, last);
+    assert_eq!(plan.history, history);
+    assert_eq!(plan.planner_notes, full);
+    Ok(())
+}
+
+#[test]
+fn reject_unrepresentable_field_lengths_and_counts_instead_of_wrapping() {
+    let too_many = usize::from(u16::MAX) + 1;
+    let text = "x".repeat(too_many);
+    assert_eq!(Input::encode_parts("", &text), Err(Error::TooLarge));
+    assert_eq!(Input::encode_parts(&text, ""), Err(Error::TooLarge));
+    let stop = Stop {
+        stop: false,
+        reason: text,
+    };
+    assert_eq!(stop.encode(), Err(Error::TooLarge));
     assert_eq!(
-        Plan::encode_parts("", &many, &verdict(), ""),
+        Plan::encode_parts("", &vec![String::new(); too_many], &verdict(), ""),
         Err(Error::TooLarge)
     );
-    Ok(())
 }

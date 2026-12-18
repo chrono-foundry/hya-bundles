@@ -13,11 +13,12 @@ fixture=tests/hya-bus/loop-evaluator
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 mkdir -p "$CARGO_TARGET_DIR"
 CARGO_TARGET_DIR=$(realpath "$CARGO_TARGET_DIR")
-python3 "$fixture/scenario.py" >"$out/loop-scenario.json"
+python3 "$fixture/scenario.py" "$out/loop-large-scenario.json" >"$out/loop-scenario.json"
 cp .abi-sdk-v3/Cargo.lock.abi "$fixture/native/Cargo.lock"
 cargo build -p hya-loop
 cargo test --locked -p hya-loop -p hya-bundle-loop-contract
 cargo build --manifest-path "$fixture/native/Cargo.toml"
+cargo test --locked --manifest-path "$fixture/native/Cargo.toml"
 case "$(uname -s)" in
     Darwin) suffix=dylib ;;
     Linux) suffix=so ;;

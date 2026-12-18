@@ -120,7 +120,12 @@ async fn no_replay_after_selection_or_denial() -> Result<(), CallError> {
         })),
     )?;
     assert_eq!(call().await.unwrap_err().code, STATUS_FAILED_PRECONDITION);
-    for status in [STATUS_CANCELLED, STATUS_NOT_FOUND, STATUS_UNAVAILABLE] {
+    for status in [
+        STATUS_CANCELLED,
+        STATUS_NOT_FOUND,
+        STATUS_UNAVAILABLE,
+        STATUS_RESOURCE_EXHAUSTED,
+    ] {
         discover(&host, VERIFIER)?;
         host.script(directory::INVOKE, Err(status.into()))?;
         assert_eq!(call().await.unwrap_err().code, status);
@@ -144,7 +149,7 @@ async fn no_replay_after_selection_or_denial() -> Result<(), CallError> {
 }
 
 #[tokio::test]
-async fn size_limit_is_applied_after_selection_and_cancellation_precedes_work()
+async fn field_width_is_checked_after_selection_and_cancellation_precedes_work()
 -> Result<(), CallError> {
     let host = TestHost::new(LOOP_BUNDLE_ID);
     let ctx = host.context();
@@ -155,7 +160,8 @@ async fn size_limit_is_applied_after_selection_and_cancellation_precedes_work()
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     let token = CancellationToken::new();
-    let large = "x".repeat(contract::MAX_PAYLOAD);
+    // Revision 1 cannot represent this field, even when it fits the bus budget.
+    let large = "x".repeat(usize::from(u16::MAX) + 1);
     let last = verdict(70, false, &[]);
     discover(&host, VERIFIER)?;
     discover(&host, PLANNER)?;
@@ -190,6 +196,9 @@ async fn size_limit_is_applied_after_selection_and_cancellation_precedes_work()
             .code,
         STATUS_RESOURCE_EXHAUSTED
     );
+    assert_eq!(stub.v_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
+    // Only an absent provider permits the original verifier to see the evidence.
     assert!(verify.grade("target", &large, &token).await?.satisfied);
     assert_eq!(stub.v_calls.load(Ordering::Relaxed), 1);
     Ok(())
