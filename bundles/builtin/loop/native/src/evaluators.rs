@@ -10,7 +10,8 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{
-    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerifierVerdict,
+    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerdictWire,
+    VerifierVerdict,
 };
 
 /// Default system prompt for [`ModelLoopVerifier`]: an independent grader with
@@ -147,7 +148,7 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
             return Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string()));
         };
         match serde_json::from_str::<VerifierReplyJson>(json) {
-            Ok(reply) => Ok(VerifierVerdict {
+            Ok(reply) if reply.score.is_none_or(|score| score <= 100) => Ok(VerifierVerdict {
                 score: reply.score.unwrap_or(0),
                 satisfied: reply.satisfied.unwrap_or(false),
                 evidence_quality: EvidenceQuality::from_wire(reply.evidence_quality.as_deref()),
@@ -157,7 +158,7 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
                     .reason
                     .unwrap_or_else(|| "no reason given".to_string()),
             }),
-            Err(_) => Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string())),
+            _ => Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string())),
         }
     }
 }
@@ -321,7 +322,12 @@ impl LoopVerifier for HookLoopVerifier<'_> {
                 serde_json::json!({ "target": target, "transcript": transcript }),
             ) => res,
         };
-        match hook_result.map(|reply| reply.and_then(|value| serde_json::from_value(value).ok())) {
+        // A score outside 0..=100 is not a verdict, as on the bus contract.
+        match hook_result.map(|reply| {
+            reply
+                .and_then(|value| serde_json::from_value::<VerdictWire>(value).ok())
+                .filter(|wire| wire.score <= 100)
+        }) {
             Ok(Some(wire)) => Ok(VerifierVerdict::from_wire(wire)),
             Ok(None) => self.fallback.grade(target, transcript, cancel).await,
             Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {

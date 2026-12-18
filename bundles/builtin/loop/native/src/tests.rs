@@ -241,6 +241,15 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
             reason_needle: "unfinished",
         },
         VerifierCase {
+            reply: Ok(r#"{"score": 150, "satisfied": true, "evidence_quality": "verified"}"#.into()),
+            satisfied: false,
+            score: 0,
+            quality: EvidenceQuality::Missing,
+            gaps: &[],
+            summary: "",
+            reason_needle: "verifier returned malformed output",
+        },
+        VerifierCase {
             reply: Ok("I think it looks done!".into()),
             satisfied: false,
             score: 0,
