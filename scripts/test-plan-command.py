@@ -90,9 +90,9 @@ with tempfile.TemporaryDirectory() as scratch:
                     "agent": agent, "model": "fake/model", "workdir": str(project),
                     "projectId": project_id})["session"]["id"]
 
-            def plan_run(sid, answer):
+            def plan_run(sid, answer, before={"status": "idle"}):
                 api = f"{base}/v2/sessions/{sid}/bundles/hya%2Fplan"
-                assert request(f"{api}/state") == {"status": "idle"}
+                assert request(f"{api}/state") == before
                 counts.clear()
                 started = request(f"{api}/start", {"request": "add a retry"})
                 assert started == {"status": "running", "summary": "add a retry"}, started
@@ -107,8 +107,14 @@ with tempfile.TemporaryDirectory() as scratch:
                             assert pending[0]["options"] == ["Yes", "No"], pending
                             assert "Approve it and start implementing?" in json.dumps(pending[0]), pending
                             assert "1. add the retry loop" in json.dumps(pending[0]), pending
-                            reply = {"question": {"answer": answer}}
-                            assert request(f"{base}/v2/interactions/{pending[0]['id']}/respond", reply)["applied"]
+                            if answer is None:
+                                # Stop the plan agent's turn while it waits, as Esc does.
+                                child = f"{base}/v2/sessions/{pending[0]['session']}"
+                                turn = request(f"{child}/messages")["messages"][0]["id"]
+                                request(f"{child}/turns/{turn}/cancel", {})
+                            else:
+                                reply = {"question": {"answer": answer}}
+                                assert request(f"{base}/v2/interactions/{pending[0]['id']}/respond", reply)["applied"]
                             answered = True
                     state = request(f"{api}/state")
                     if state["status"] != "running":
@@ -127,7 +133,16 @@ with tempfile.TemporaryDirectory() as scratch:
             assert dict(counts) == {"plan": 1, "after_refusal": 1}, dict(counts)
             print(f"ok /plan refused: {state['outcome']}", flush=True)
 
-            # A session whose own agent is the plan agent has nobody to implement.
+            # A stopped plan turn is no failure, and the session plans again right away.
+            stopped = session("")
+            state, _ = plan_run(stopped, None)
+            assert state["status"] == "finished", state
+            assert state["outcome"] == "planning was stopped before a plan was approved: nothing was changed", state
+            assert dict(counts) == {"plan": 1}, dict(counts)
+            again, _ = plan_run(stopped, "Yes", state)
+            assert again["outcome"] == "plan approved and implemented", again
+            print(f"ok /plan stopped: {state['outcome']}; then {again['outcome']}", flush=True)
+
             state, _ = plan_run(session("hya-plan"), "Yes")
             assert state["outcome"].startswith("plan approved, but this session runs the read-only"), state
             assert counts["implement"] == 0, dict(counts)
