@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -288,6 +289,15 @@ class ReleaseFixture(unittest.TestCase):
     def test_manifest_disagreements_are_rejected(self):
         manifest_path = self.dist / "sdk-manifest.json"
         original = json.loads(manifest_path.read_text())
+        checksums = self.dist / "SHA256SUMS"
+
+        def resign(manifest):
+            previous = sha256(manifest_path)
+            manifest_path.write_text(json.dumps(manifest))
+            checksums.write_text(checksums.read_text().replace(previous, sha256(manifest_path)))
+            self.sign(manifest_path)
+            self.sign(checksums)
+
         for mutate in (
             lambda m: m.update(sdk_version="2.0.0"),
             lambda m: m["assets"][0].update(target="aarch64-apple-darwin"),
@@ -300,16 +310,13 @@ class ReleaseFixture(unittest.TestCase):
             with self.subTest():
                 manifest = json.loads(json.dumps(original))
                 mutate(manifest)
-                manifest_path.write_text(json.dumps(manifest))
-                (self.dist / "SHA256SUMS").write_text(
-                    f"{sha256(manifest_path)}  sdk-manifest.json\n"
-                    + "".join(f"{row['sha256']}  {row['filename']}\n"
-                              for row in manifest.get("assets", []) if isinstance(row, dict)
-                              and isinstance(row.get("filename"), str))
-                )
-                self.sign(manifest_path)
-                with self.assertRaises(ValueError):
+                resign(manifest)
+                with self.assertRaisesRegex(ValueError, "sdk-manifest.json"):
                     self.verify()
+
+        resign([])
+        with self.assertRaisesRegex(ValueError, "must be an object"):
+            self.verify()
 
     def test_native_layout_target_and_crate_identity_are_checked(self):
         bad_cases = {
@@ -361,6 +368,51 @@ class ReleaseFixture(unittest.TestCase):
         write_tar(archive, tui_files(manifest=False))
         with self.assertRaises(ValueError):
             release["install_tui"](archive, self.root / "tui-bad", VERSION)
+
+    def test_legacy_packages_link_is_preserved_until_tui_is_ready(self):
+        legacy = self.root / "host-packages"
+        legacy.mkdir()
+        packages = self.root / "packages"
+        packages.symlink_to(legacy)
+        destination = packages / "hya-tui-sdk"
+        archive = self.root / "tui.tar.gz"
+        install = release["install_tui"]
+        from unittest.mock import patch
+        with patch.dict(install.__globals__, ROOT=self.root):
+            write_tar(archive, tui_files(manifest=False))
+            with self.assertRaisesRegex(ValueError, "missing sdk-manifest"):
+                install(archive, destination, VERSION)
+            self.assertEqual(packages.readlink(), legacy)
+            write_tar(archive, tui_files())
+            install(archive, destination, VERSION)
+        self.assertFalse(packages.is_symlink())
+        self.assertTrue((destination / "src/index.ts").is_file())
+        self.assertEqual(list(legacy.iterdir()), [])
+
+    def test_link_tui_overrides_an_installed_sdk_without_nesting(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for name in ("link-hya.sh", "sdk-release.py"):
+            shutil.copy(Path("scripts", name), scripts)
+        installed = self.root / "packages/hya-tui-sdk"
+        installed.mkdir(parents=True)
+        (installed / "original").touch()
+        override = self.root / "override"
+        (override / "node_modules").mkdir(parents=True)
+        (override / "package.json").write_text("{}")
+        for _ in range(2):
+            subprocess.run(["bash", scripts / "link-hya.sh"], check=True,
+                           env=dict(os.environ, HYA_TUI_SDK=str(override)))
+        self.assertTrue(installed.samefile(override))
+        self.assertEqual(len(list(installed.parent.glob("*.previous/original"))), 1)
+
+    def test_custom_tui_path_leaves_parent_link_untouched(self):
+        custom = self.root / "custom"
+        custom.symlink_to(self.root)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            release["install_tui"](self.dist / f"hya-tui-sdk-{VERSION}.tar.gz",
+                                   custom / "tui", VERSION)
+        self.assertTrue(custom.is_symlink())
 
     def test_unsafe_archives_are_rejected(self):
         for label, files in {

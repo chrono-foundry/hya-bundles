@@ -14,12 +14,32 @@ else
   echo "link-hya: unpack the signed TUI SDK first (scripts/setup-abi-sdk.sh --components tui)" >&2
   exit 1
 fi
-target=$(cd "$target" && pwd)
-mkdir -p packages
-if [ "$target" != "$PWD/packages/hya-tui-sdk" ]; then
-  ln -sfn "$target" packages/hya-tui-sdk
+target=$(cd "$target" && pwd -P)
+if [ ! -d "$target/node_modules" ]; then
+  bun install --cwd "$target" --frozen-lockfile
 fi
-if [ ! -d packages/hya-tui-sdk/node_modules ]; then
-  bun install --cwd packages/hya-tui-sdk --frozen-lockfile
+if [ ! "$target" -ef packages/hya-tui-sdk ]; then
+  python3 - "$target" <<'PYTHON'
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+
+target = Path(sys.argv[1])
+destination = Path("packages/hya-tui-sdk")
+if destination.parent.is_symlink():
+    sys.exit("Run setup-abi-sdk.sh --components tui to migrate the legacy packages link")
+if destination.resolve() in target.parents:
+    sys.exit("The override cannot live inside the SDK it would replace")
+destination.parent.mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+    # Stage the link next to the destination to keep the previous SDK on disk.
+    link = Path(scratch).with_suffix(".link")
+    try:
+        link.symlink_to(target)
+        runpy.run_path("scripts/sdk-release.py")["replace_directory"](link, destination)
+    finally:
+        link.unlink(missing_ok=True)
+PYTHON
 fi
 echo "tui sdk -> $(readlink packages/hya-tui-sdk 2>/dev/null || echo "$PWD/packages/hya-tui-sdk")"

@@ -116,7 +116,9 @@ def verify_release(directory, version, target, components, cosign):
         if sha256_file(path) != expected:
             raise ValueError(f"SHA256SUMS digest mismatch for {path.name}")
     manifest = json.loads(metadata[1].read_text())
-    if not isinstance(manifest, dict) or manifest.get("sdk_version") != version:
+    if not isinstance(manifest, dict):
+        raise ValueError("sdk-manifest.json must be an object")
+    if manifest.get("sdk_version") != version:
         raise ValueError(f"sdk-manifest.json is for SDK {manifest.get('sdk_version')!r}, not {version}")
     raw_rows = manifest.get("assets")
     if not isinstance(raw_rows, list):
@@ -278,10 +280,10 @@ def install_tools(archive, destination, version, target):
 
 def install_tui(archive, destination, version):
     destination = Path(destination)
-    if destination.parent.is_symlink():
-        destination.parent.unlink()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staged = stage_archive(archive, destination)
+    # Older checkouts linked the entire packages directory to the host.
+    # Stage a replacement next to that link, never in the host checkout.
+    migrate = destination == ROOT / "packages/hya-tui-sdk" and destination.parent.is_symlink()
+    staged = stage_archive(archive, destination.parent if migrate else destination)
     try:
         if not ((staged / "package.json").is_file() and (staged / "src").is_dir()
                 and (staged / "bun.lock").is_file()):
@@ -292,7 +294,16 @@ def install_tui(archive, destination, version):
         manifest = json.loads(manifest_path.read_text())
         if manifest.get("sdk_version") != version or manifest.get("component") != "tui":
             raise ValueError(f"{archive}: unexpected TUI SDK manifest {manifest!r}")
-        replace_directory(staged, destination)
+        if migrate:
+            parent = Path(tempfile.mkdtemp(prefix=".sdk-stage-", dir=destination.parent.parent))
+            try:
+                staged.rename(parent / destination.name)
+                replace_directory(parent, destination.parent)
+            except BaseException:
+                shutil.rmtree(parent, ignore_errors=True)
+                raise
+        else:
+            replace_directory(staged, destination)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise

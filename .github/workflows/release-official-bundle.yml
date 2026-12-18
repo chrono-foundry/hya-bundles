@@ -136,7 +136,7 @@ jobs:
           SDK_VERSION: ${{ needs.pin.outputs.sdk_version }}
         run: |
           notes="$(mktemp)"
-          printf "Includes 19 Native ABI v3 bundles built against Hya SDK \`%s\` (layout 4) and 13 portable bundles. Native inventories record \`sdk_version\`; the SDK itself is published separately in chrono-foundry/hya's signed \`sdk-v%s\` release.\n" \
+          printf "Includes 18 Native ABI v3 bundles built against Hya SDK \`%s\` (layout 4) and 13 portable bundles. Native inventories record \`sdk_version\`; the SDK itself is published separately in chrono-foundry/hya's signed \`sdk-v%s\` release.\n" \
             "$SDK_VERSION" "$SDK_VERSION" > "$notes"
           cd dist
           sha256sum -- * > SHA256SUMS
