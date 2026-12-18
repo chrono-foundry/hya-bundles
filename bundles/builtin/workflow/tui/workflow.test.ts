@@ -108,6 +108,9 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
     // Input names follow the workflow grammar, which allows a leading digit or `-`.
     await call("tui/command", { name: "workflow", args: "run 2fa=123", raw: "" });
     await call("tui/command", { name: "workflow", args: "run ship-fix 2fa=123 -x=1", raw: "" });
+    const repeated = await call("tui/command", { name: "workflow", args: "run ship-fix bug=first bug=second", raw: "" });
+    expect(repeated.notice).toContain('Duplicate input "bug"');
+    await call("tui/command", { name: "workflow", args: "run __proto__=x", raw: "" });
     const incomplete = await call("tui/command", { name: "workflow", args: 'run ship-fix bug="unfinished area=auth', raw: "" });
     expect(incomplete.notice).toContain("Unclosed quote");
     const commandCalls = apiCalls.filter((c) => c.params.path === "/command");
@@ -120,6 +123,7 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
       { run: { name: "ship-fix", inputs: { bug: "can't", area: "auth" } } },
       { run: { inputs: { "2fa": "123" } } },
       { run: { name: "ship-fix", inputs: { "2fa": "123", "-x": "1" } } },
+      { run: { inputs: JSON.parse('{"__proto__":"x"}') } },
     ]);
   } finally {
     vm.dispose();
