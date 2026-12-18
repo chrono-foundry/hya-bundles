@@ -89,8 +89,10 @@ and the real-host suite to exercise their own interfaces.
 
 Production builds require SDK layout 4, the packaged `hya-bus` crate and
 `binary_driver`, `json_driver` and `bus_attachments` in `sdk_features`. CI and
-release builds check the actual Loop archive on the host with the SDK tools
-package. The [packaged driver checks](tests/hya-bus/README.md) exercise Loop
+every native release build check the actual Loop archive on the host with the
+driver harness from the SDK tools package, so the SDK must ship
+`hya-app-tests` and the host peer for each native release target, including
+`aarch64-unknown-linux-gnu`. The [packaged driver checks](tests/hya-bus/README.md) exercise Loop
 with both small and large messages. Direct binary calls and ordinary driver
 invocations must succeed with a grant, return a missing provider or use the
 configured default after revocation, then succeed again after
