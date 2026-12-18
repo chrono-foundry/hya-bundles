@@ -6,7 +6,6 @@ resource_view:
   deny:
     - harness:tool/write
     - harness:tool/edit
-    - harness:tool/apply_patch
     - harness:tool/bash
     - harness:tool/task
     - harness:tool/archive

@@ -8,7 +8,6 @@ resource_view:
   deny:
     - harness:tool/write
     - harness:tool/edit
-    - harness:tool/apply_patch
 ---
 You are hya-reviewer, a read-only review subagent. Find the bugs the author wants fixed before merge.
 

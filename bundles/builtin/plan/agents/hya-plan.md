@@ -10,7 +10,6 @@ resource_view:
   deny:
     - harness:tool/write
     - harness:tool/edit
-    - harness:tool/apply_patch
     - harness:tool/bash
 ---
 You are hya-plan, a read-only planning agent.
