@@ -5,6 +5,11 @@
 # hya-tui-sdk; the default is packages/hya-tui-sdk populated by setup-abi-sdk.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The old script linked packages to a host checkout, which would pass as the SDK.
+if [ -L packages ]; then
+  echo "link-hya: run setup-abi-sdk.sh --components tui to migrate the legacy packages link" >&2
+  exit 1
+fi
 sdk="${HYA_TUI_SDK:-$PWD/packages/hya-tui-sdk}"
 if [ -f "$sdk/package.json" ]; then
   target="$sdk"
@@ -27,8 +32,6 @@ import tempfile
 
 target = Path(sys.argv[1])
 destination = Path("packages/hya-tui-sdk")
-if destination.parent.is_symlink():
-    sys.exit("Run setup-abi-sdk.sh --components tui to migrate the legacy packages link")
 if destination.resolve() in target.parents:
     sys.exit("The override cannot live inside the SDK it would replace")
 destination.parent.mkdir(exist_ok=True)

@@ -407,6 +407,21 @@ class ReleaseFixture(unittest.TestCase):
         self.assertTrue(installed.samefile(override))
         self.assertEqual(len(list(installed.parent.glob("*.previous/original"))), 1)
 
+    def test_link_tui_rejects_the_legacy_packages_link_by_default(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for name in ("link-hya.sh", "sdk-release.py"):
+            shutil.copy(Path("scripts", name), scripts)
+        host = self.root / "host/packages"
+        (host / "hya-tui-sdk/node_modules").mkdir(parents=True)
+        (host / "hya-tui-sdk/package.json").write_text("{}")
+        (self.root / "packages").symlink_to(host)
+        env = {k: v for k, v in os.environ.items() if k != "HYA_TUI_SDK"}
+        result = subprocess.run(["bash", scripts / "link-hya.sh"], env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("migrate the legacy packages link", result.stderr)
+
     def test_custom_tui_path_leaves_parent_link_untouched(self):
         custom = self.root / "custom"
         custom.symlink_to(self.root)
