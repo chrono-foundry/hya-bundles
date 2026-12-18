@@ -5,12 +5,8 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use std::fmt::Write as _;
-
-use hya_bus::dispatch::host::session_store;
-use hya_bus::status::{STATUS_CANCELLED, STATUS_INTERNAL};
-use hya_bus::wire::{self as w, host as h};
-use hya_bus::{CallContext, CallError, Packet, SessionId};
+use hya_bus::CallError;
+use hya_bus::status::STATUS_CANCELLED;
 use tokio_util::sync::CancellationToken;
 
 /// Runs started inside an open session, behind a bundle's slash command.
@@ -99,7 +95,7 @@ impl Default for SafetyCaps {
     }
 }
 
-/// Decision from an [`IterationGate`] after one transcript.
+/// Decision from an [`IterationGate`] after one worker iteration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateOutcome {
     /// Stop the driver successfully.
@@ -130,7 +126,7 @@ pub trait IterationGate: Send + Sync {
     /// Return [`CallError`] to fail the run.
     async fn judge(
         &self,
-        transcript: &str,
+        activity: &str,
         cancel: &CancellationToken,
     ) -> Result<GateOutcome, CallError>;
 }
@@ -138,7 +134,7 @@ pub trait IterationGate: Send + Sync {
 /// Runs one worker iteration given a directive string.
 #[async_trait]
 pub trait IterationExecutor: Send + Sync {
-    /// Execute one iteration and return a transcript for judging.
+    /// Return the activity of this iteration. The driver never needs earlier rounds.
     ///
     /// # Errors
     /// Propagates turn/store failures.
@@ -154,7 +150,7 @@ pub struct IterationDriver {
     /// Caps applied each iteration.
     pub caps: SafetyCaps,
     /// Behavioral stall guard: stop as [`DriverRunOutcome::Stalled`] when two
-    /// consecutive iterations render identical activity.
+    /// consecutive iterations produce the same activity and continuation.
     stall_guard: bool,
 }
 
@@ -189,7 +185,6 @@ impl IterationDriver {
         let start = Instant::now();
         let mut directive = initial_directive;
         let mut iterations = 0u32;
-        let mut previous_transcript: Option<String> = None;
         let mut previous_activity: Option<u64> = None;
         loop {
             if cancel.is_cancelled() {
@@ -232,32 +227,14 @@ impl IterationDriver {
                 });
             }
             iterations += 1;
-            let transcript = match executor.run_iteration(&directive, &cancel).await {
+            let activity = match executor.run_iteration(&directive, &cancel).await {
                 Err(err) if err.code == STATUS_CANCELLED => return Ok(DriverRunOutcome::Cancelled),
                 result => result?,
             };
             if cancel.is_cancelled() {
                 return Ok(DriverRunOutcome::Cancelled);
             }
-            if self.stall_guard {
-                // Stall guard (behavioral tripwire): fingerprint this iteration's
-                // own activity — the transcript suffix appended over the previous
-                // one. Two identical consecutive contributions mean the run is
-                // repeating itself; stop instead of burning the budget.
-                let activity = previous_transcript
-                    .as_ref()
-                    .and_then(|previous| transcript.strip_prefix(previous.as_str()))
-                    .unwrap_or(transcript.as_str());
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                activity.hash(&mut hasher);
-                let activity_fp = hasher.finish();
-                if previous_activity == Some(activity_fp) {
-                    return Ok(DriverRunOutcome::Stalled { iterations });
-                }
-                previous_activity = Some(activity_fp);
-                previous_transcript = Some(transcript.clone());
-            }
-            let judgment = match gate.judge(&transcript, &cancel).await {
+            let judgment = match gate.judge(&activity, &cancel).await {
                 Err(err) if err.code == STATUS_CANCELLED => return Ok(DriverRunOutcome::Cancelled),
                 result => result?,
             };
@@ -272,7 +249,20 @@ impl IterationDriver {
                 GateOutcome::InvalidCondition { reason } => {
                     return Ok(DriverRunOutcome::InvalidCondition { iterations, reason });
                 }
-                GateOutcome::Continue { directive: next } => directive = next,
+                GateOutcome::Continue { directive: next } => {
+                    // A new verdict or directive is progress even if the worker
+                    // repeats its final line. Keep only one round's fingerprint.
+                    if self.stall_guard {
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        (&activity, &next).hash(&mut hasher);
+                        let fingerprint = hasher.finish();
+                        if previous_activity == Some(fingerprint) {
+                            return Ok(DriverRunOutcome::Stalled { iterations });
+                        }
+                        previous_activity = Some(fingerprint);
+                    }
+                    directive = next;
+                }
             }
         }
     }
@@ -287,73 +277,6 @@ pub fn wrap_up_directive(which: &str) -> String {
          Wrap up now: report what was completed, the current verifiable state, \
          and the remaining work as a handoff. Budget exhaustion is not completion."
     )
-}
-
-/// Render role-tagged text and tool statuses from a paged session transcript.
-///
-/// # Errors
-/// Propagates query and attachment decoding failures.
-pub async fn render_transcript(
-    host: &CallContext<'_>,
-    session: SessionId,
-) -> Result<String, CallError> {
-    use w::message_part::Content;
-
-    let mut out = String::new();
-    let mut cursor = Vec::new();
-    loop {
-        let reply = host
-            .host()
-            .call(
-                session_store::READ_PROJECTION,
-                Packet::new(h::ReadProjectionRequest {
-                    session: session.to_string(),
-                    field_mask: Some(w::FieldMask {
-                        paths: vec!["messages.text".into(), "messages.tools".into()],
-                    }),
-                    page: Some(w::Page { cursor, limit: 32 }),
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        let view = reply.message.projection.as_ref().ok_or(STATUS_INTERNAL)?;
-        for row in &view.messages {
-            let decoded;
-            let message = match (&row.message, &row.message_body) {
-                (Some(message), _) => message,
-                (_, Some(body)) => {
-                    decoded = hya_bus_transport::decode_message::<w::Message>(
-                        &reply.attachment(body)?.bytes,
-                        host.encoding() as u32,
-                    )?;
-                    &decoded
-                }
-                _ => return Err(STATUS_INTERNAL.into()),
-            };
-            let _ = write!(out, "[{:?}] ", message.role());
-            for part in &message.parts {
-                match &part.content {
-                    Some(Content::Text(text)) => out.push_str(text),
-                    Some(Content::TextBody(reference)) => {
-                        out.push_str(
-                            std::str::from_utf8(&reply.attachment(reference)?.bytes)
-                                .map_err(|_| STATUS_INTERNAL)?,
-                        );
-                    }
-                    Some(Content::Tool(tool)) => {
-                        let phase = tool.state.as_ref().ok_or(STATUS_INTERNAL)?.phase();
-                        let _ = write!(out, "[tool:{}:{phase:?}]", tool.name);
-                    }
-                    _ => {}
-                }
-            }
-            out.push('\n');
-        }
-        cursor = view.next_cursor.clone();
-        if cursor.is_empty() {
-            return Ok(out);
-        }
-    }
 }
 
 /// Strip YAML frontmatter (`---\n...\n---\n`) from a `SKILL.md` document,

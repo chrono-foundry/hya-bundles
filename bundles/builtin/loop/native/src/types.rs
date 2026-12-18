@@ -5,13 +5,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 pub use hya_bundle_iteration_driver::{
     DEFAULT_MAX_WALL_CLOCK_SECS, GateOutcome, IterationExecutor, IterationGate, SafetyCaps,
-    render_transcript, skill_prompt_body, wrap_up_directive,
+    skill_prompt_body, wrap_up_directive,
 };
 use hya_bus::CallError;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::predicate::LoopPredicate;
+pub use crate::transcript::render_transcript;
 
 /// Canonical bundle identity of the built-in loop bundle.
 pub const LOOP_BUNDLE_ID: &str = "hya/loop";

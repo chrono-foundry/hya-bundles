@@ -1,10 +1,10 @@
-"""Goal ends on the verdict of its own reviewer agent, not on the worker's word.
+"""Exercise the Goal worker and its independent reviewer through a packaged host.
 
 usage: test-goal-review.py <hya> <dist dir> [<goal archive>]
 
 A scripted model plays the worker and the reviewer. The worker reports
-completion through `goal_complete`. The test counts which prompts the host
-sends: the reviewer must run once per report and the transcript judge never.
+completion through `goal_complete`. The reviewer reads the real file and
+checks the claim without receiving earlier messages from the worker.
 
 The same goal is then started the way `/goal` starts it: through the bundle's
 session API on a running server.
@@ -13,6 +13,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -34,6 +35,8 @@ def archive(name):
 goal = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else archive("goal")
 counts = Counter()
 verdicts = []
+unreported = []
+HISTORY_MARKER = "private-worker-history-marker"
 worker_may_answer = threading.Event()
 worker_may_answer.set()
 
@@ -41,22 +44,47 @@ worker_may_answer.set()
 def model(body):
     text = json.dumps(body["messages"])
     if "## WORKER REPORT" in text:
-        counts["reviewer"] += 1
         # The reviewer sees the worker's claim and the goal, never the transcript.
         assert "answer.txt holds 42" in text and "wrote answer.txt" in text, text
-        met = verdicts.pop(0)
-        reason = "answer.txt holds 42" if met else "answer.txt is missing"
-        answer = f'I checked the file.\n{json.dumps({"met": met, "reason": reason})}'
+        assert HISTORY_MARKER not in text, "worker history reached the reviewer"
+        tools = {tool["function"]["name"] for tool in body["tools"]}
+        assert {"read", "bash"} <= tools and tools.isdisjoint({"edit", "write", "goal_complete"}), tools
+        last = body["messages"][-1]
+        if last["role"] != "tool":
+            # A fresh review has its own instructions and just one user
+            # message. Earlier tool results and verdicts belong to the worker.
+            assert [m["role"] for m in body["messages"] if m["role"] != "system"] == ["user"]
+            counts["reviewer"] += 1
+            return list(support["tool_frames"]([("read", {"path": "answer.txt"})], prefix="check"))
+        assert last["tool_call_id"] == "check_0", last
+        content = re.search(r"(?m)^\s*(?:\d+#[A-Z0-9]{2}:)?(41|42)\s*$", last["content"])
+        assert content, last
+        met = content[1] == "42"
+        expected = verdicts.pop(0)
+        if expected is None:
+            answer = "I could not verify the file."
+        else:
+            assert met == expected, last
+            reason = f"answer.txt holds {content[1]}"
+            answer = f'I checked the file.\n{json.dumps({"met": met, "reason": reason})}'
     elif "## CONDITION" in text:
-        counts["judge"] += 1
-        answer = '{"met":true,"reason":"transcript judge"}'
+        raise AssertionError("unexpected model judgment of the worker session")
     elif body["messages"][-1]["role"] == "tool":
         counts["worker_final"] += 1
         answer = "I am done."
     else:
         counts["worker"] += 1
         assert worker_may_answer.wait(60), "the worker was never released"
-        return list(support["tool_frames"]([("goal_complete", {"summary": "wrote answer.txt"})]))
+        if unreported:
+            answer = unreported.pop(0)
+            if HISTORY_MARKER in answer:
+                counts["long_round"] += 1
+        else:
+            if counts["long_round"]:
+                assert HISTORY_MARKER in text, "long round missing from the worker session"
+            # Simulate the result of the worker's edits before each report.
+            (project / "answer.txt").write_text("41\n" if verdicts[0] is False else "42\n")
+            return list(support["tool_frames"]([("goal_complete", {"summary": "wrote answer.txt"})]))
     return [support["chunk"]({"role": "assistant", "content": answer}, "stop")]
 
 
@@ -92,14 +120,18 @@ with tempfile.TemporaryDirectory() as scratch:
         (root / "data" / "hya" / "auth.json").write_text(
             json.dumps({"fake": {"type": "api", "token": "local-test-key"}}))
 
-        def run(name, script, iterations, expected):
+        def run(name, script, iterations, expected, *, silent=(), outcome="Achieved"):
             verdicts[:] = script
+            unreported[:] = silent
             counts.clear()
             code, out = cli("--bundles", "full", "--yolo", "goal", "answer.txt holds 42",
                             "--max-iterations", "3")
+            assert not errors, errors
             assert code == 0, out
-            assert f"Achieved {{ iterations: {iterations}" in out, out
-            assert "answer.txt holds 42" in out, out
+            assert f"{outcome} {{ iterations: {iterations}" in out, out
+            if outcome == "Achieved":
+                assert "answer.txt holds 42" in out, out
+            assert not (unreported or verdicts), (name, counts)
             assert dict(counts) == expected, (name, dict(counts), out)
             print(f"ok {name}: {dict(counts)}", flush=True)
 
@@ -107,6 +139,15 @@ with tempfile.TemporaryDirectory() as scratch:
             {"worker": 1, "reviewer": 1, "worker_final": 1})
         run("refused, then confirmed", [False, True], 2,
             {"worker": 2, "reviewer": 2, "worker_final": 2})
+        run("missing verdict, then confirmed", [None, True], 2,
+            {"worker": 2, "reviewer": 2, "worker_final": 2})
+        # An entire long round precedes the report. The reviewer only sees
+        # the short report, even though the worker has its earlier messages.
+        run("long unreported round, then confirmed", [True], 2,
+            {"worker": 2, "reviewer": 1, "worker_final": 1, "long_round": 1},
+            silent=[HISTORY_MARKER + ("x" * 65536) + HISTORY_MARKER])
+        run("unreported repeat stalls", [], 2, {"worker": 2},
+            silent=["I am done.", "I am done."], outcome="Stalled")
 
         with support["host_server"](hya, env, project, root / "server.log") as base:
             request = support["request"]

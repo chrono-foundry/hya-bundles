@@ -70,7 +70,8 @@ def main(dist):
         else:
             require(not runtime, name, "unsupported runtime")
         files.extend(r["path"] for group in bundle.get("resources", {}).values() for r in group)
-        files.extend(a["prompt"] for a in bundle.get("agents", []) if "prompt" in a)
+        for agent in bundle.get("agents", []):
+            files.extend(agent[key] for key in ("path", "prompt") if key in agent)
         if "tui" in bundle:
             files.append(bundle["tui"]["entry"])
         require(runtime or files, name, "empty declarative bundle")

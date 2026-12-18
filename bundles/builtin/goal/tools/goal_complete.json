@@ -9,7 +9,9 @@
     "properties": {
       "summary": {
         "type": "string",
-        "description": "What you did and where the reviewer can check it: files, commands and their results."
+        "minLength": 1,
+        "maxLength": 2048,
+        "description": "Briefly name what you changed and where to verify it. Include file names or checks, without logs or conversation history."
       }
     },
     "required": ["summary"]

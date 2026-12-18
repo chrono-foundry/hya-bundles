@@ -537,9 +537,10 @@ def test_stateful(hya, dist):
             def done(text):
                 return [chunk({"role": "assistant", "content": text}, "stop")]
 
-            if "## CONDITION" in joined:
-                rounds["judge"] += 1
-                assert "goal worker complete" in joined, joined
+            if "## WORKER REPORT" in joined:
+                rounds["goal reviewer"] += 1
+                assert "## GOAL" in joined and "goal test prompt" in joined, joined
+                assert "goal worker complete" in joined and "## TRANSCRIPT" not in joined, joined
                 return done('{"met":true,"reason":"goal evidence"}')
             # The loop verifier is an agent: its request carries the worker's report.
             if "## RUBRIC" in joined and "loop worker" in joined:
@@ -564,10 +565,12 @@ def test_stateful(hya, dist):
             if "wake from the v3 mailbox" in joined:
                 rounds["revived mail"] += 1
                 return done("Archived member received mail")
-            # The worker's directive is the goal plus how to report completion.
             if any(isinstance(prompt, str) and prompt.startswith("goal test prompt") for prompt in prompts):
+                if messages[-1]["role"] == "tool":
+                    rounds["goal final"] += 1
+                    return done("Goal final")
                 rounds["goal worker"] += 1
-                return done("goal worker complete")
+                return tool_frames([("goal_complete", {"summary": "goal worker complete"})])
             if any(isinstance(prompt, str) and "loop test target" in prompt for prompt in prompts):
                 rounds["loop worker"] += 1
                 return done("loop worker complete")
@@ -593,8 +596,8 @@ def test_stateful(hya, dist):
 
             output = cli("--bundles", "full", "--yolo", "goal", "goal test prompt")
             assert "Achieved" in output and "goal evidence" in output, output
-            assert rounds["goal worker"] == rounds["judge"] == 1, rounds
-            print("Goal driver reached a verified result through hya goal.", flush=True)
+            assert rounds["goal worker"] == rounds["goal reviewer"] == rounds["goal final"] == 1, rounds
+            print("Goal worker reported completion and the reviewer approved it.", flush=True)
 
             output = cli("--bundles", "full", "--yolo", "loop", "--target", "loop test target", "--until", "true")
             assert "Achieved" in output and rounds["loop worker"] == 1, (output, rounds)

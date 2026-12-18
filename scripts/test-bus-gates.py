@@ -7,7 +7,9 @@ import unittest
 
 
 prepare = runpy.run_path("scripts/prepare-bus-sdk.py")["prepare"]
-check_grants = runpy.run_path("scripts/test-bus-drivers.py")["check_grants"]
+drivers = runpy.run_path("scripts/test-bus-drivers.py")
+check_grants = drivers["check_grants"]
+check_case = drivers["check_case"]
 
 
 class SdkGate(unittest.TestCase):
@@ -33,14 +35,19 @@ class SdkGate(unittest.TestCase):
             prepare(self.sdk, require_release=True)
 
     def test_release_needs_the_real_facade_and_feature_list(self):
-        self.write_manifest(4, ["binary_driver"])
+        needed = ["binary_driver", "bus_attachments"]
+        self.write_manifest(4, needed)
         with self.assertRaises(ValueError):
             prepare(self.sdk, require_release=True)
         (self.facade / "src").mkdir(parents=True)
         (self.facade / "src/lib.rs").touch()
         (self.facade / "Cargo.toml").touch()
         prepare(self.sdk, require_release=True)
-        for layout, features in [(3, ["binary_driver"]), (4, []), (4, "binary_driver")]:
+        self.write_manifest(4, [*needed, "json_driver"])
+        prepare(self.sdk, require_release=True)
+        for layout, features in [(3, needed), (4, []), (4, ["binary_driver", "json_driver"]),
+                                 (4, ["bus_attachments"]), (4, "binary_driver bus_attachments"),
+                                 (4, [*needed, {}])]:
             with self.subTest(layout=layout, features=features):
                 self.write_manifest(layout, features)
                 prepare(self.sdk)
@@ -49,30 +56,57 @@ class SdkGate(unittest.TestCase):
 
 
 class DriverGate(unittest.TestCase):
-    def test_requires_both_routes_in_order(self):
-        scenario = {
-            "binary": {"revision": 2},
-            "runs": [{"grant": grant, "expected_stdout": "out"} for grant in (True, False, True)],
+    def scenario(self, size):
+        return {
+            "driver": "hya/loop:loop",
+            "binary": {"revision": 1, "request_hex": "00" * size, "response_hex": "ff" * size},
+            "runs": [{"grant": grant, "expected_stdout": "out", "replies": ["x" * size] * 2}
+                     for grant in (True, False, True)],
         }
+
+    def test_requires_distinct_vector_sizes_and_all_grant_transitions(self):
+        for large, size in [(False, 4), (True, 25600)]:
+            with self.subTest(large=large):
+                scenario = self.scenario(size)
+                check_case(scenario, large=large)
+                with self.assertRaises(ValueError):
+                    check_case(scenario, large=not large)
+                for key in ("request_hex", "response_hex"):
+                    bad = self.scenario(size)
+                    bad["binary"][key] = "ff" if large else "ff" * 25600
+                    with self.assertRaises(ValueError):
+                        check_case(bad, large=large)
+                scenario["runs"][2]["replies"][0] = ""
+                with self.assertRaises(ValueError):
+                    check_case(scenario, large=large)
+        scenario = self.scenario(4)
+        scenario["runs"][1]["grant"] = True
+        with self.assertRaises(ValueError):
+            check_case(scenario, large=False)
+        for binary in ({}, {"revision": 2}):
+            with self.assertRaises(ValueError):
+                check_case({**self.scenario(4), "binary": binary}, large=False)
+
+    def test_requires_both_routes_in_order(self):
+        scenario = self.scenario(4)
         lines = [
-            "binary grant=true revision=2 verified",
-            "grant=true goal outcome: out",
-            "binary grant=false revision=2 verified",
-            "grant=false goal outcome: out",
-            "binary grant=true revision=2 verified",
-            "grant=true goal outcome: out",
+            "running 1 test",
+            "binary grant=true revision=1 verified",
+            "grant=true loop outcome: out",
+            "binary grant=false revision=1 verified",
+            "grant=false loop outcome: out",
+            "binary grant=true revision=1 verified",
+            "grant=true loop outcome: out",
             "test result: ok. 1 passed; 0 failed;",
         ]
-        check_grants("goal", scenario, "\n".join(lines))
-        with self.assertRaises(ValueError):
-            check_grants("goal", {"runs": scenario["runs"]}, "\n".join(lines))
+        check_grants(scenario, "\n".join(lines))
         for index in range(len(lines)):
             with self.subTest(omitted=index), self.assertRaises(ValueError):
-                check_grants("goal", scenario, "\n".join(lines[:index] + lines[index + 1:]))
+                check_grants(scenario, "\n".join(lines[:index] + lines[index + 1:]))
         with self.assertRaises(ValueError):
-            check_grants("goal", scenario, "\n".join(lines).replace("revision=2", "revision=1"))
+            check_grants(scenario, "\n".join(lines).replace("revision=1", "revision=2"))
         with self.assertRaises(ValueError):
-            check_grants("goal", scenario, "\n".join(lines).replace("false", "true"))
+            check_grants(scenario, "\n".join(lines).replace("false", "true"))
 
 
 if __name__ == "__main__":

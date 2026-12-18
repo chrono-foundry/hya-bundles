@@ -13,11 +13,7 @@ pub struct Input {
 impl Input {
     /// Encode borrowed text directly into a single buffer.
     pub fn encode_parts(target: &str, transcript: &str) -> Result<Vec<u8>, Error> {
-        let len = target
-            .len()
-            .saturating_add(transcript.len())
-            .saturating_add(4);
-        let mut w = Writer::new(len)?;
+        let mut w = Writer::for_texts(0, &[target, transcript])?;
         w.text(target)?;
         w.text(transcript)?;
         Ok(w.finish())
@@ -264,7 +260,7 @@ pub struct Stop {
 impl Stop {
     /// Encode the stop response.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut w = Writer::new(self.reason.len().saturating_add(3))?;
+        let mut w = Writer::for_texts(1, &[&self.reason])?;
         w.byte(self.stop.into())?;
         w.text(&self.reason)?;
         Ok(w.finish())

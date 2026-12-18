@@ -1,4 +1,4 @@
-"""Check packaged Goal and Loop drivers against the pinned host application."""
+"""Check both Loop driver entry points with ordinary and large packaged messages."""
 import json
 import os
 from pathlib import Path
@@ -7,53 +7,67 @@ import subprocess
 import sys
 
 
-def check_grants(driver, scenario, log):
-    revision = {"goal": 2, "loop": 1}[driver]
+def check_case(scenario, *, large):
+    """Reject duplicate small fixtures and partial grant sequences before the run."""
+    binary = scenario.get("binary", {})
     runs = scenario["runs"]
-    if (scenario.get("binary", {}).get("revision") != revision
+    if (scenario.get("driver") != "hya/loop:loop" or binary.get("revision") != 1
             or [r["grant"] for r in runs] != [True, False, True]):
-        raise ValueError(f"{driver}: missing binary case or grant/revoke/regrant scenario")
+        raise ValueError("Loop needs a binary case and a grant/revoke/regrant sequence")
+    # The historical inline boundary is used only to distinguish the test vectors.
+    sizes = [len(bytes.fromhex(binary[key])) for key in ("request_hex", "response_hex")]
+    for run in (runs[0], runs[2]):
+        if len(run["replies"]) != 2:
+            raise ValueError("expected two authorized Loop worker turns")
+        sizes.extend(len(text.encode()) for text in run["replies"])
+    if not all((size > 24 * 1024) == large and size > 0 for size in sizes):
+        raise ValueError(f"wrong Loop fixture sizes for large={large}: {sizes}")
+
+
+def check_grants(scenario, log):
     expected = []
-    for run in runs:
+    for run in scenario["runs"]:
         grant = json.dumps(run["grant"])
         expected.extend([
-            f"binary grant={grant} revision={revision} verified",
-            f"grant={grant} {driver} outcome: {run['expected_stdout']}",
+            f"binary grant={grant} revision=1 verified",
+            f"grant={grant} loop outcome: {run['expected_stdout']}",
         ])
     # Cargo's serial harness may emit the test name before the first diagnostic.
     markers = re.findall(r"(?:binary )?grant=.*", log)
-    if markers != expected or "test result: ok. 1 passed; 0 failed;" not in log:
-        raise ValueError(f"{driver}: incomplete binary or ordinary driver evidence: {markers!r}")
+    if (markers != expected
+            or "running 1 test" not in log
+            or "test result: ok. 1 passed; 0 failed;" not in log):
+        raise ValueError(f"incomplete binary or ordinary Loop driver evidence: {markers!r}")
 
 
 def verify(host: Path, dist: Path, out: Path) -> None:
-    subprocess.run([sys.executable, "scripts/prepare-bus-sdk.py", "--require-release"], check=True)
-    sdk = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_bytes())
     host_target = Path(os.environ.get("HYA_HOST_TARGET", host / "target")).resolve()
     xtask = host_target / "debug/xtask"
-    for script in ("tests/hya-bus/build.sh", "tests/hya-bus/loop-evaluator/build.sh"):
-        subprocess.run(["bash", script, xtask, out], check=True)
+    subprocess.run(["bash", "tests/hya-bus/build.sh", xtask, out], check=True)
+    sdk = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_bytes())
     env = dict(os.environ, CARGO_TARGET_DIR=str(host_target))
     subprocess.run(["cargo", "build", "--locked", "-p", "hya-app", "--example", "test_v3_host_peer"],
                    cwd=host, env=env, check=True)
-    for driver, prefix in (("goal", ""), ("loop", "loop-")):
-        scenario = out / f"{prefix}scenario.json"
-        env.update(
-            HYA_BUS_CONSUMER=str(dist / f"hya--{driver}-{sdk['target']}.hyabundle"),
-            HYA_BUS_PROVIDER=str(out / f"{prefix}evaluator.hyabundle"),
-            HYA_BUS_SCENARIO=str(scenario),
-        )
+    env.update(
+        HYA_BUS_CONSUMER=str(dist / f"hya--loop-{sdk['target']}.hyabundle"),
+        HYA_BUS_PROVIDER=str(out / "loop-evaluator.hyabundle"),
+    )
+    for name, large in (("loop", False), ("loop-large", True)):
+        path = out / f"{name}-scenario.json"
+        scenario = json.loads(path.read_bytes())
+        check_case(scenario, large=large)
+        env["HYA_BUS_SCENARIO"] = str(path)
         # The grant markers are emitted on stderr. Preserve diagnostics even on failure.
         result = subprocess.run(
             ["cargo", "test", "--locked", "-p", "hya-app", "--lib",
              "hya_bus_external_driver", "--", "--ignored", "--nocapture"],
             cwd=host, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        print(result.stdout)
-        (out / f"{driver}-engine.log").write_text(result.stdout)
+        print(f"{name} driver checks\n{result.stdout}")
+        (out / f"{name}-engine.log").write_text(result.stdout)
         result.check_returncode()
-        check_grants(driver, json.loads(scenario.read_bytes()), result.stdout)
+        check_grants(scenario, result.stdout)
 
 
 if __name__ == "__main__":
-    verify(*(Path(path).resolve() for path in sys.argv[1:]))
+    verify(*(Path(arg).resolve() for arg in sys.argv[1:]))

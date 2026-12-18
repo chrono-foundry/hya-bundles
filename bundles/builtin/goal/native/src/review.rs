@@ -10,13 +10,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hya_bundle_native_v3::{arguments, error};
 use hya_bus::dispatch::host::turn_runner;
-use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT};
 use hya_bus::tools::{Tool, ToolOutput, ToolRequest};
 use hya_bus::wire::{self as w, bundle as b, host as h};
 use hya_bus::{AttachmentData, CallContext, CallError, Packet, SessionId};
 use serde_json::json;
 
-use crate::evaluator::Verdict;
+use crate::turn_text;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    pub(crate) met: bool,
+    pub(crate) reason: String,
+}
+
+const MAX_REPORT_CHARS: usize = 2048;
 
 /// Name of the tool the worker calls to report completion.
 pub const TOOL: &str = "goal_complete";
@@ -24,9 +32,8 @@ pub const TOOL: &str = "goal_complete";
 /// The bundle's reviewer agent (`agents/hya-goal-verifier.md`).
 pub const REVIEWER_AGENT: &str = "hya-goal-verifier";
 
-/// Appended to the worker's directive while reviews are available. Nothing
-/// else tells the worker that its own statement does not end the goal.
-pub const REPORT_HINT: &str = "When the goal is fully met, call `goal_complete` with what you did \
+/// Tell the worker how to request a decision.
+pub const REPORT_HINT: &str = "When the goal is fully met, call `goal_complete` with a brief summary of what you did \
      and how to check it. An independent reviewer then decides whether the goal is met. Saying \
      that you are done does not end the goal.";
 
@@ -38,13 +45,12 @@ pub const NO_VERDICT_REASON: &str = "the reviewer returned no verdict";
 
 struct Active {
     condition: String,
-    verdict: Option<Verdict>,
+    verdict: Mutex<Option<Verdict>>,
 }
 
-/// Goals with a running driver, by lead session. A goal lives in memory for
-/// as long as its driver call, and so does its latest review.
+/// A late reviewer can only update the run for which it was started.
 #[derive(Default)]
-pub struct ActiveGoals(Mutex<HashMap<String, Active>>);
+pub struct ActiveGoals(Mutex<HashMap<String, Arc<Active>>>);
 
 impl std::fmt::Debug for ActiveGoals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -52,50 +58,54 @@ impl std::fmt::Debug for ActiveGoals {
     }
 }
 
-/// Keeps one goal active. Dropping it ends the goal.
-#[derive(Debug)]
-pub struct ActiveGoal {
+pub(crate) struct ActiveGoal {
     goals: Arc<ActiveGoals>,
     session: String,
+    run: Arc<Active>,
 }
 
 impl ActiveGoals {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Active>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Active>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes `condition` the active goal of `session` until the guard drops.
-    #[must_use]
-    pub fn begin(self: &Arc<Self>, session: SessionId, condition: &str) -> ActiveGoal {
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        session: SessionId,
+        condition: &str,
+    ) -> Result<ActiveGoal, CallError> {
         let session = session.to_string();
-        self.lock().insert(
-            session.clone(),
-            Active {
-                condition: condition.into(),
-                verdict: None,
-            },
-        );
-        ActiveGoal {
+        let mut goals = self.lock();
+        let std::collections::hash_map::Entry::Vacant(slot) = goals.entry(session.clone()) else {
+            return Err(error(
+                STATUS_FAILED_PRECONDITION,
+                "a goal is already running in this session",
+            ));
+        };
+        let run = Arc::new(Active {
+            condition: condition.into(),
+            verdict: Mutex::new(None),
+        });
+        slot.insert(Arc::clone(&run));
+        Ok(ActiveGoal {
             goals: Arc::clone(self),
             session,
-        }
+            run,
+        })
+    }
+}
+
+impl ActiveGoal {
+    pub(crate) fn condition(&self) -> &str {
+        &self.run.condition
     }
 
-    fn condition(&self, session: &str) -> Option<String> {
-        self.lock().get(session).map(|goal| goal.condition.clone())
-    }
-
-    pub(crate) fn record(&self, session: &str, verdict: Verdict) {
-        if let Some(goal) = self.lock().get_mut(session) {
-            goal.verdict = Some(verdict);
-        }
-    }
-
-    /// Takes the review of the latest completion report, if the worker made one.
-    pub fn take_verdict(&self, session: SessionId) -> Option<Verdict> {
-        self.lock()
-            .get_mut(&session.to_string())
-            .and_then(|goal| goal.verdict.take())
+    pub(crate) fn take_verdict(&self) -> Option<Verdict> {
+        self.run
+            .verdict
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -171,7 +181,7 @@ impl Tool for GoalComplete {
             .map(|ctx| ctx.session.clone())
             .filter(|session| !session.is_empty())
             .ok_or_else(|| error(STATUS_INVALID_ARGUMENT, "goal_complete requires a session"))?;
-        let condition = self.0.condition(&session).ok_or_else(|| {
+        let active = self.0.lock().get(&session).cloned().ok_or_else(|| {
             error(
                 STATUS_FAILED_PRECONDITION,
                 "no goal is active in this session",
@@ -181,39 +191,57 @@ impl Tool for GoalComplete {
         let report = input
             .get("summary")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
+            .filter(|report| {
+                !report.trim().is_empty() && report.chars().count() <= MAX_REPORT_CHARS
+            })
+            .ok_or_else(|| {
+                error(
+                    STATUS_INVALID_ARGUMENT,
+                    format!("summary must contain 1 to {MAX_REPORT_CHARS} characters"),
+                )
+            })?;
         let spawned = context
             .host()
             .call(
                 turn_runner::SPAWN_SESSION_AND_RUN,
                 Packet::new(h::SpawnSessionAndRunRequest {
-                    parent: Some(session.clone()),
+                    parent: Some(session),
                     agent: REVIEWER_AGENT.into(),
                     title: Some("Goal review".into()),
-                    prompt: review_prompt(&condition, report),
+                    prompt: review_prompt(&active.condition, report),
                     ..Default::default()
                 }),
             )
             .await
-            .and_then(|reply| match reply.message.error.clone() {
-                Some(message) => Err(error(STATUS_INTERNAL, message)),
-                None => Ok(reply.message),
-            });
-        let outcome = match spawned {
-            Ok(outcome) => outcome,
-            Err(failure) => {
-                // A report was made, so this round is not left to another judge.
-                self.0.record(
-                    &session,
-                    Verdict {
+            .and_then(|mut reply| {
+                let session = std::mem::take(&mut reply.message.session);
+                let finish = reply.message.finish_reason();
+                let text = turn_text(reply)?;
+                let verdict = match finish {
+                    w::FinishReason::Stop | w::FinishReason::Unspecified => parse_verdict(&text),
+                    _ => Verdict {
                         met: false,
-                        reason: format!("{REVIEW_FAILED_REASON}: {}", failure.message),
+                        reason: NO_VERDICT_REASON.into(),
                     },
-                );
+                };
+                Ok((session, verdict))
+            });
+        let record = |verdict| {
+            *active
+                .verdict
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(verdict);
+        };
+        let (review_session, verdict) = match spawned {
+            Ok(decision) => decision,
+            Err(failure) => {
+                record(Verdict {
+                    met: false,
+                    reason: format!("{REVIEW_FAILED_REASON}: {}", failure.message),
+                });
                 return Err(failure);
             }
         };
-        let verdict = parse_verdict(&outcome.output_text);
         let (title, output) = if verdict.met {
             (
                 "Goal confirmed",
@@ -233,12 +261,12 @@ impl Tool for GoalComplete {
             )
         };
         let met = verdict.met;
-        self.0.record(&session, verdict);
+        record(verdict);
         Ok(ToolOutput {
             bytes: json!({
                 "title": title,
                 "output": output,
-                "metadata": { "met": met, "review_session": outcome.session },
+                "metadata": { "met": met, "review_session": review_session },
             })
             .to_string()
             .into_bytes(),

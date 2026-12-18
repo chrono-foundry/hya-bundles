@@ -1,5 +1,6 @@
 use super::*;
-use crate::review::{ActiveGoals, GoalComplete, NO_VERDICT_REASON, TOOL};
+use crate::driver::GoalGate;
+use crate::review::{ActiveGoals, GoalComplete, NO_VERDICT_REASON, TOOL, Verdict};
 use hya_bundle_native_v3::error;
 use hya_bus::conversion::json as attach_json;
 use hya_bus::status::STATUS_FAILED_PRECONDITION;
@@ -22,8 +23,17 @@ async fn report(
     tool: &GoalComplete,
     session: SessionId,
 ) -> Result<serde_json::Value, CallError> {
+    report_summary(host, tool, session, "wrote answer.txt").await
+}
+
+async fn report_summary(
+    host: &TestHost,
+    tool: &GoalComplete,
+    session: SessionId,
+    summary: &str,
+) -> Result<serde_json::Value, CallError> {
     let mut packet = Packet::new(w::Empty::default());
-    let arguments = attach_json(&mut packet, &json!({"summary": "wrote answer.txt"}))?;
+    let arguments = attach_json(&mut packet, &json!({"summary": summary}))?;
     let output = tool
         .execute(
             &host.context(),
@@ -60,7 +70,7 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
     let idle = report(&host, &tool, session).await.unwrap_err();
     assert_eq!(idle.code, STATUS_FAILED_PRECONDITION);
 
-    let active = goals.begin(session, "answer.txt holds 42");
+    let active = goals.begin(session, "answer.txt holds 42")?;
     reviewer_reply(
         &host,
         "The file holds 41.\n{\"met\": false, \"reason\": \"answer.txt holds 41\"}",
@@ -75,14 +85,14 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
             .contains("answer.txt holds 41")
     );
     assert_eq!(
-        goals.take_verdict(session),
+        active.take_verdict(),
         Some(Verdict {
             met: false,
             reason: "answer.txt holds 41".into()
         })
     );
     // A verdict is consumed once.
-    assert_eq!(goals.take_verdict(session), None);
+    assert_eq!(active.take_verdict(), None);
 
     // Prose and code fences around the verdict are accepted.
     reviewer_reply(
@@ -93,7 +103,7 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
         report(&host, &tool, session).await?["metadata"]["met"],
         true
     );
-    assert!(goals.take_verdict(session).unwrap().met);
+    assert!(active.take_verdict().unwrap().met);
 
     // A reviewer that never states a verdict does not confirm the goal.
     reviewer_reply(&host, "Looks fine to me.")?;
@@ -101,10 +111,7 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
         report(&host, &tool, session).await?["metadata"]["met"],
         false
     );
-    assert_eq!(
-        goals.take_verdict(session).unwrap().reason,
-        NO_VERDICT_REASON
-    );
+    assert_eq!(active.take_verdict().unwrap().reason, NO_VERDICT_REASON);
 
     // A quoted claim followed by a rejection is not a terminal verdict.
     reviewer_reply(
@@ -115,20 +122,17 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
         report(&host, &tool, session).await?["metadata"]["met"],
         false
     );
-    assert_eq!(
-        goals.take_verdict(session).unwrap().reason,
-        NO_VERDICT_REASON
-    );
+    assert_eq!(active.take_verdict().unwrap().reason, NO_VERDICT_REASON);
 
     // A reviewer that cannot run fails the call and still refuses the goal,
-    // so the round is not handed to the transcript judge.
+    // and the worker needs to request a new review.
     host.script(
         turn_runner::SPAWN_SESSION_AND_RUN,
         Err(error(STATUS_UNAVAILABLE, "no reviewer")),
     )?;
     let failed = report(&host, &tool, session).await.unwrap_err();
     assert_eq!(failed.code, STATUS_UNAVAILABLE);
-    let refused = goals.take_verdict(session).unwrap();
+    let refused = active.take_verdict().unwrap();
     assert!(!refused.met && refused.reason.ends_with("no reviewer"));
 
     drop(active);
@@ -137,57 +141,89 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
     Ok(())
 }
 
-struct NeverAsked;
-
-#[async_trait]
-impl GoalEvaluator for NeverAsked {
-    async fn evaluate(
-        &self,
-        _: &str,
-        _: &str,
-        _: &CancellationToken,
-    ) -> Result<Verdict, CallError> {
-        Err(STATUS_UNAVAILABLE.into())
-    }
-}
-
 #[tokio::test]
-async fn a_review_decides_the_round_and_a_silent_round_falls_to_the_evaluator() {
+async fn only_a_positive_final_review_ends_a_round() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
     let goals = Arc::new(ActiveGoals::default());
     let session = SessionId::new();
-    let _active = goals.begin(session, "ship it");
-    let gate = GoalGate::new("ship it".into(), Arc::new(NeverAsked))
-        .with_reviews(session, Arc::clone(&goals));
+    let gate = GoalGate(goals.begin(session, "ship it")?);
+    let tool = GoalComplete(Arc::clone(&goals));
     let cancel = CancellationToken::new();
-    let review = |met| {
-        let verdict = Verdict {
-            met,
-            reason: "tests ran".into(),
-        };
-        goals.record(&session.to_string(), verdict);
-    };
+    let judge = || gate.judge("worker says complete", &cancel);
 
-    review(true);
+    for answer in [
+        None,
+        Some(r#"{"met":false,"reason":"missing file"}"#),
+        Some("unsure"),
+    ] {
+        if let Some(text) = answer {
+            reviewer_reply(&host, text)?;
+            report(&host, &tool, session).await?;
+        }
+        let GateOutcome::Continue { directive } = judge().await? else {
+            panic!("a report with no confirmation must continue the run");
+        };
+        assert!(directive.starts_with("ship it") && directive.contains(TOOL));
+        assert!(!directive.contains("worker says complete"));
+    }
+
+    host.script(
+        turn_runner::SPAWN_SESSION_AND_RUN,
+        Err(STATUS_UNAVAILABLE.into()),
+    )?;
+    assert!(report(&host, &tool, session).await.is_err());
+    assert!(matches!(judge().await?, GateOutcome::Continue { .. }));
+    reviewer_reply(&host, r#"{"met":true,"reason":"tests ran"}"#)?;
+    report(&host, &tool, session).await?;
     assert_eq!(
-        gate.judge("transcript", &cancel).await.unwrap(),
+        judge().await?,
         GateOutcome::Stop {
             reason: "tests ran".into()
         }
     );
+    assert!(matches!(judge().await?, GateOutcome::Continue { .. }));
+    Ok(())
+}
 
-    review(false);
-    let GateOutcome::Continue { directive } = gate.judge("transcript", &cancel).await.unwrap()
-    else {
-        panic!("a refused review continues the run");
-    };
-    assert!(directive.starts_with("ship it") && directive.contains("tests ran"));
-    assert!(directive.contains(TOOL));
+#[tokio::test]
+async fn reports_are_bounded_and_reviewing_a_truncated_reply_cannot_confirm()
+-> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let goals = Arc::new(ActiveGoals::default());
+    let tool = GoalComplete(Arc::clone(&goals));
+    let session = SessionId::new();
+    let active = goals.begin(session, "ship it")?;
+    assert!(goals.begin(session, "another goal").is_err());
+    for summary in ["  ", &"x".repeat(2049)] {
+        let err = report_summary(&host, &tool, session, summary)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, hya_bus::status::STATUS_INVALID_ARGUMENT);
+        assert_eq!(active.take_verdict(), None);
+    }
 
-    // No report this round: the evaluator is asked.
-    assert_eq!(
-        gate.judge("transcript", &cancel).await.unwrap_err().code,
-        STATUS_UNAVAILABLE
+    let mut truncated = turn(session, r#"{"met":true}"#);
+    truncated.message.finish_reason = w::FinishReason::Length as i32;
+    host.script(turn_runner::SPAWN_SESSION_AND_RUN, Ok(truncated))?;
+    report(&host, &tool, session).await?;
+    assert!(!active.take_verdict().unwrap().met);
+
+    let mut reply = turn(session, "");
+    reply.message.output_body = Some(
+        reply.attach(AttachmentData {
+            media: 0,
+            bytes: format!(
+                "{}\n{}",
+                "evidence".repeat(1024),
+                r#"{"met":true,"reason":"verified"}"#
+            )
+            .into_bytes(),
+        })?,
     );
+    host.script(turn_runner::SPAWN_SESSION_AND_RUN, Ok(reply))?;
+    report(&host, &tool, session).await?;
+    assert!(active.take_verdict().unwrap().met);
+    Ok(())
 }
 
 #[test]
@@ -200,4 +236,73 @@ fn the_bundle_ships_the_reviewer_agent_and_tool_it_names() {
     let tool: serde_json::Value = serde_json::from_str(&tool).unwrap();
     assert_eq!(tool["name"], TOOL);
     assert_eq!(tool["entrypoint"]["native"], TOOL);
+}
+
+/// Works one round, then reports completion during the wrap-up pass.
+struct WrapUpReporter<'a> {
+    host: &'a TestHost,
+    tool: &'a GoalComplete,
+    session: SessionId,
+    reply: &'a str,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl IterationExecutor for WrapUpReporter<'_> {
+    async fn run_iteration(
+        &self,
+        _directive: &str,
+        _cancel: &CancellationToken,
+    ) -> Result<String, CallError> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Ok("worked".into());
+        }
+        reviewer_reply(self.host, self.reply)?;
+        report(self.host, self.tool, self.session).await?;
+        Ok("wrapped up".into())
+    }
+}
+
+#[tokio::test]
+async fn a_review_requested_during_wrap_up_decides_the_outcome() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let goals = Arc::new(ActiveGoals::default());
+    let tool = GoalComplete(Arc::clone(&goals));
+    let session = SessionId::new();
+    let caps = SafetyCaps {
+        max_iterations: 1,
+        ..SafetyCaps::default()
+    };
+    for (reply, achieved) in [
+        (r#"{"met": true, "reason": "verified"}"#, true),
+        (r#"{"met": false, "reason": "missing file"}"#, false),
+    ] {
+        let gate = GoalGate(goals.begin(session, "ship it")?);
+        let worker = WrapUpReporter {
+            host: &host,
+            tool: &tool,
+            session,
+            reply,
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = IterationDriver::new(caps)
+            .with_stall_guard()
+            .run(&worker, &gate, "ship it".into(), CancellationToken::new())
+            .await?;
+        let budget_limited = DriverRunOutcome::BudgetLimited {
+            iterations: 1,
+            which: "max_iterations".into(),
+        };
+        assert_eq!(outcome, budget_limited);
+        let expected = if achieved {
+            DriverRunOutcome::Achieved {
+                iterations: 1,
+                reason: "verified".into(),
+            }
+        } else {
+            budget_limited
+        };
+        assert_eq!(gate.settle(outcome), expected);
+    }
+    Ok(())
 }

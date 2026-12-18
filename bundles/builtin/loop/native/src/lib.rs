@@ -7,6 +7,7 @@ use hya_bus::wire::handshake::{
     Concurrency, DescribeResponse, Export, Registration, registration::Descriptor,
 };
 use hya_bus::{BundleAuthor, Router};
+mod transcript;
 #[cfg(hya_bus)]
 mod via_bus;
 
