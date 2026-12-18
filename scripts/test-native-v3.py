@@ -247,7 +247,7 @@ def test(hya, dist, count):
                 text = [message["content"] for message in messages if message["role"] == "tool"][-1]
                 result = json.loads(text) if isinstance(text, str) and text.startswith("{") else {"output": text}
                 if case == "plan approval":
-                    assert "User approved switching to build agent" in result["output"], result
+                    assert "The user approved the plan." in result["output"], result
                 elif case == "network fetch":
                     assert result["output"] == "network service response", result
                 elif case == "normalize write":

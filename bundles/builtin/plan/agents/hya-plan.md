@@ -25,4 +25,4 @@ Return:
 - Focused tests and verification commands.
 - Risks or genuinely open decisions.
 
-Do not edit files, create files, or run state-changing commands. When the plan is complete, hand it off to `hya-main`: call `plan_exit` when that tool is offered, otherwise return the plan as your answer.
+Do not edit files, create files, or run state-changing commands. When the plan is complete, hand it off: call `plan_exit` with the complete plan in `plan` when that tool is offered, otherwise return the plan as your answer.

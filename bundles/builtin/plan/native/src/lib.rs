@@ -1,41 +1,264 @@
-//! Interactive plan approval tool and its visibility hook.
+//! Plan mode: the `/plan` run, the plan approval tool and its visibility hook.
+//!
+//! The host owns a session's agent, so the bundle cannot switch it. `/plan`
+//! instead runs the read-only `hya-plan` agent in a child session. When the
+//! user approves the plan through `plan_exit`, the session's own agent
+//! implements it in the next turn.
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use hya_bundle_iteration_driver::session_runs::{SessionRunner, SessionRuns};
 use hya_bus::dispatch::{
-    bundle::{hook, tool},
-    host::tool_host,
+    bundle::{bundle_api, hook, service, tool},
+    host::{session_store, tool_host, turn_runner},
 };
 use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
 use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
 use hya_bus::wire::{self as w, bundle as b, handshake as hs, host as h};
-use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
-use serde_json::json;
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router, SessionId};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 const NAME: &str = "plan_exit";
+/// The read-only agent a `/plan` turn runs as.
+const PLAN_AGENT: &str = "hya-plan";
+const IMPLEMENT: &str = "The user approved this plan. Implement it now.";
 
-struct Plan(Tools<PlanExit>);
+/// Sessions with a `/plan` run in flight, each with the plan once the user
+/// approved it.
+#[derive(Default)]
+struct Approvals(Mutex<HashMap<String, Option<String>>>);
+
+impl Approvals {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Option<String>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record the approved `plan` of the run in `session`. `false` when no
+    /// `/plan` run there will act on it.
+    fn approve(&self, session: &str, plan: &str) -> bool {
+        self.lock()
+            .get_mut(session)
+            .map(|approved| *approved = Some(plan.to_owned()))
+            .is_some()
+    }
+}
+
+async fn summary(
+    runtime: &CallContext<'_>,
+    session: &str,
+) -> Result<Option<h::SessionSummary>, CallError> {
+    let request = Packet::new(w::SessionRef {
+        session: session.to_owned(),
+    });
+    let reply = runtime
+        .host()
+        .call(session_store::SESSION_METADATA, request)
+        .await?;
+    Ok(reply.message.metadata)
+}
+
+/// Runs `/plan <request>`: the plan agent in a child session, then the
+/// implementation by the session's own agent once the plan is approved.
+struct PlanRunner(Arc<Approvals>);
+
+fn plan_request(body: &Value) -> Result<String, String> {
+    body.get("request")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|request| !request.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "say what to plan".to_owned())
+}
+
+fn failed(message: String) -> CallError {
+    CallError {
+        code: STATUS_INTERNAL,
+        message,
+        detail: Vec::new(),
+    }
+}
+
+/// The plan agent's turn in a child of `session`. Returns its final answer.
+async fn plan_turn(
+    runtime: &CallContext<'_>,
+    session: SessionId,
+    request: &str,
+    cancel: &CancellationToken,
+) -> Result<String, CallError> {
+    let host = runtime.host();
+    let spawn = Packet::new(h::SpawnSessionAndRunRequest {
+        parent: Some(session.to_string()),
+        agent: PLAN_AGENT.into(),
+        title: Some("Plan".into()),
+        prompt: request.into(),
+        ..Default::default()
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+        outcome = host.call(turn_runner::SPAWN_SESSION_AND_RUN, spawn) => outcome?,
+    };
+    match outcome.message.error {
+        Some(message) => Err(failed(message)),
+        None => Ok(outcome.message.output_text),
+    }
+}
+
+async fn implement_turn(
+    runtime: &CallContext<'_>,
+    session: SessionId,
+    plan: &str,
+    cancel: &CancellationToken,
+) -> Result<(), CallError> {
+    let host = runtime.host();
+    let start = Packet::new(h::TurnStartInput {
+        session: session.to_string(),
+        prompt: Some(format!("{IMPLEMENT}\n\n{plan}")),
+        start: h::TurnStart::Always as i32,
+        ..Default::default()
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+        outcome = host.call(turn_runner::RUN_TURN, start) => outcome?,
+    };
+    outcome
+        .message
+        .error
+        .map_or(Ok(()), |message| Err(failed(message)))
+}
+
+impl SessionRunner for PlanRunner {
+    fn describe(&self, body: &Value) -> Result<String, String> {
+        let request = plan_request(body)?;
+        Ok(request.lines().next().unwrap_or_default().to_owned())
+    }
+
+    fn run<'a>(
+        &'a self,
+        runtime: &'a CallContext<'a>,
+        session: SessionId,
+        body: Value,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CallError>> + Send + 'a>> {
+        Box::pin(async move {
+            let request = plan_request(&body).map_err(|message| CallError {
+                code: STATUS_INVALID_ARGUMENT,
+                message,
+                detail: Vec::new(),
+            })?;
+            let key = session.to_string();
+            self.0.lock().insert(key.clone(), None);
+            let planned = plan_turn(runtime, session, &request, &cancel).await;
+            let approved = self.0.lock().remove(&key).flatten();
+            let answer = planned?;
+            let Some(plan) = approved else {
+                return Ok("plan ready, not approved: nothing was changed".to_owned());
+            };
+            let own_agent = summary(runtime, &key)
+                .await?
+                .and_then(|summary| summary.agent);
+            if own_agent.as_deref() == Some(PLAN_AGENT) {
+                return Ok(format!(
+                    "plan approved, but this session runs the read-only {PLAN_AGENT} agent: \
+                     switch with /agent to implement it"
+                ));
+            }
+            // The plan lives in the child session: hand it over in full.
+            let plan = if plan.trim().is_empty() { answer } else { plan };
+            implement_turn(runtime, session, &plan, &cancel).await?;
+            Ok("plan approved and implemented".to_owned())
+        })
+    }
+}
+
+/// Starts and stops the worker behind `/plan` with the bundle.
+struct Lifecycle(Arc<SessionRuns<PlanRunner>>);
+
+impl service::Handler<CallContext<'_>, AttachmentData> for Lifecycle {
+    async fn start(
+        &self,
+        runtime: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        self.0.start(runtime)?;
+        Ok(Packet::default())
+    }
+
+    async fn stop(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::StopRequest, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        self.0.stop().await;
+        Ok(Packet::default())
+    }
+
+    async fn health(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<b::HealthResponse, AttachmentData>, CallError> {
+        Ok(Packet::new(b::HealthResponse {
+            healthy: true,
+            status: "ready".into(),
+            details: None,
+        }))
+    }
+}
+
+struct Plan {
+    tools: Tools<PlanExit>,
+    service: Lifecycle,
+}
 
 impl BundleAuthor for Plan {
     fn new() -> Self {
-        Self(Tools::new(PlanExit))
+        let approvals = Arc::new(Approvals::default());
+        Self {
+            tools: Tools::new(PlanExit(Arc::clone(&approvals))),
+            service: Lifecycle(Arc::new(SessionRuns::new(PlanRunner(approvals)))),
+        }
     }
 
     fn describe(&self) -> hs::DescribeResponse {
         use hs::registration::Descriptor;
         hs::DescribeResponse {
             concurrency: hs::Concurrency::Concurrent as i32,
-            requires: vec![hs::InterfaceRequirement {
-                interface: "hya.native.v3.host.ToolHost".into(),
-                min_revision: 1,
-                min_host_release: None,
+            requires: ["SessionStore", "TurnRunner", "ToolHost"]
+                .map(|name| hs::InterfaceRequirement {
+                    interface: format!("hya.native.v3.host.{name}"),
+                    min_revision: 1,
+                    min_host_release: None,
+                })
+                .into(),
+            exports: vec![hs::Export {
+                interface: "hya.native.v3.bundle.Service".into(),
+                interface_id: service::ID,
+                revision: service::REVISION,
+                handle: 3,
+                name: "plan".into(),
+                ..Default::default()
             }],
             registrations: vec![
+                hs::Registration {
+                    handle: 4,
+                    interface_id: bundle_api::ID,
+                    descriptor: Some(Descriptor::Api(b::ApiRegistration {
+                        endpoints: SessionRuns::<PlanRunner>::endpoints("plan"),
+                    })),
+                },
                 hs::Registration {
                     handle: 1,
                     interface_id: tool::ID,
                     descriptor: Some(Descriptor::Tool(b::ToolRegistration {
                         schema: Some(w::ToolSchema {
                             name: NAME.into(),
-                            description: "Exit plan mode after asking the user to approve switching to build mode.".into(),
+                            description: "Ask the user to approve the finished plan so that it can be implemented.".into(),
                             ..Default::default()
                         }),
                         conduit_completions: true,
@@ -60,12 +283,32 @@ impl BundleAuthor for Plan {
     }
 
     fn route(router: &mut Router<Self>) {
-        Tools::register(router, |bundle| &bundle.0);
+        Tools::register(router, |bundle| &bundle.tools);
         hya_bus::register_interface!(router, hook);
+        router.register(service::ID, |bundle, ctx, req, packet| {
+            Box::pin(service::dispatch(
+                &bundle.service,
+                ctx,
+                service::REVISION,
+                req.method,
+                req.context.encoding,
+                packet,
+            ))
+        });
+        router.register(bundle_api::ID, |bundle, ctx, req, packet| {
+            Box::pin(bundle_api::dispatch(
+                bundle.service.0.as_ref(),
+                ctx,
+                bundle_api::REVISION,
+                req.method,
+                req.context.encoding,
+                packet,
+            ))
+        });
     }
 }
 
-struct PlanExit;
+struct PlanExit(Arc<Approvals>);
 
 impl Tool for PlanExit {
     async fn effects(
@@ -89,34 +332,44 @@ impl Tool for PlanExit {
         _: u64,
         request: ToolRequest<'_>,
     ) -> Result<ToolOutput, CallError> {
-        if request
+        let session = request
             .message
             .context
-            .is_none_or(|ctx| ctx.session.is_empty())
-        {
-            return Err(CallError {
+            .as_ref()
+            .map(|ctx| ctx.session.clone())
+            .filter(|session| !session.is_empty())
+            .ok_or_else(|| CallError {
                 code: STATUS_INVALID_ARGUMENT,
                 message: "plan_exit requires a session".into(),
                 detail: Vec::new(),
-            });
-        }
-        let response = context.host().call(tool_host::APPLY_EFFECTS, Packet::new(h::ApplyEffectsRequest {
-            effects: vec![h::ToolEffect {
-                effect_id: 1,
-                effect: Some(h::tool_effect::Effect::Ask(h::AskQuestions {
-                    questions: vec![h::Question {
-                        question: "Plan at current plan is complete. Would you like to switch to the build agent and start implementing?".into(),
-                        header: "Plan approval".into(),
-                        options: ["Yes", "No"].map(|label| h::QuestionOption {
-                            label: label.into(),
-                            description: String::new(),
-                        }).into(),
-                        allow_custom: Some(false),
-                        ..Default::default()
+            })?;
+        let response = context
+            .host()
+            .call(
+                tool_host::APPLY_EFFECTS,
+                Packet::new(h::ApplyEffectsRequest {
+                    effects: vec![h::ToolEffect {
+                        effect_id: 1,
+                        effect: Some(h::tool_effect::Effect::Ask(h::AskQuestions {
+                            questions: vec![h::Question {
+                                question:
+                                    "The plan is complete. Approve it and start implementing?"
+                                        .into(),
+                                header: "Plan approval".into(),
+                                options: ["Yes", "No"]
+                                    .map(|label| h::QuestionOption {
+                                        label: label.into(),
+                                        description: String::new(),
+                                    })
+                                    .into(),
+                                allow_custom: Some(false),
+                                ..Default::default()
+                            }],
+                        })),
                     }],
-                })),
-            }],
-        })).await?;
+                }),
+            )
+            .await?;
         let answers = match response
             .message
             .completions
@@ -143,10 +396,27 @@ impl Tool for PlanExit {
                 detail: Vec::new(),
             });
         }
+        // Only a `/plan` run can hand the plan on: the host owns the session's agent.
+        let plan = hya_bundle_native_v3::arguments(&request)
+            .ok()
+            .and_then(|input| input.get("plan").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        let parent = summary(context, &session)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|summary| summary.parent);
+        let output = if parent.is_some_and(|parent| self.0.approve(&parent, &plan)) {
+            "The user approved the plan. End your turn now: the session's agent implements it next."
+        } else {
+            "The user approved the plan. This session still runs the read-only plan agent, which \
+             cannot implement it. Tell the user to switch agents with `/agent` and then ask for \
+             the implementation."
+        };
         Ok(ToolOutput {
             bytes: json!({
-                "title": "Switching to build agent",
-                "output": "User approved switching to build agent. Wait for further instructions.",
+                "title": "Plan approved",
+                "output": output,
                 "metadata": {},
             })
             .to_string()
@@ -208,7 +478,22 @@ mod tests {
                     }],
                 })),
             )?;
-            let result = PlanExit
+            let approvals = Arc::new(Approvals::default());
+            // The first call runs in the child session of a `/plan` run.
+            if index == 0 {
+                approvals.lock().insert("lead-session".into(), None);
+                host.script(
+                    session_store::SESSION_METADATA,
+                    Ok(Packet::new(h::SessionMetadataResponse {
+                        metadata: Some(h::SessionSummary {
+                            session: "test-session".into(),
+                            parent: Some("lead-session".into()),
+                            ..Default::default()
+                        }),
+                    })),
+                )?;
+            }
+            let result = PlanExit(Arc::clone(&approvals))
                 .execute(
                     &host.context(),
                     1,
@@ -227,7 +512,17 @@ mod tests {
             if index == 0 {
                 let output: serde_json::Value =
                     serde_json::from_slice(&result?.bytes).map_err(|_| STATUS_INTERNAL)?;
-                assert_eq!(output["title"], "Switching to build agent");
+                assert_eq!(output["title"], "Plan approved");
+                // A `/plan` run waits for this approval to start the implementation.
+                assert_eq!(
+                    approvals.lock().get("lead-session"),
+                    Some(&Some(String::new()))
+                );
+                assert!(
+                    output["output"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("implements it next"))
+                );
             } else {
                 assert!(matches!(result, Err(error) if error.message.contains("rejected")));
             }
