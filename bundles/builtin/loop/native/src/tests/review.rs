@@ -116,6 +116,7 @@ async fn a_failed_or_unparseable_review_is_not_satisfied() -> Result<(), CallErr
     // The agent ended without a verdict.
     for reply in [
         "Looks fine to me.",
+        r#"Claim: {"score": 99, "satisfied": true, "evidence_quality": "verified"}. No evidence."#,
         "",
         "{\"score\": 100, \"satisfied\": tru",
     ] {

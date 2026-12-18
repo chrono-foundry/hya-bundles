@@ -1125,17 +1125,10 @@ struct Verdict {
 }
 
 fn parse_verdict(text: &str) -> Verdict {
-    let trimmed = text.trim();
-    let end = trimmed.rfind('}');
-    // A verifier that inspected the workspace writes prose first, and prose can
-    // hold braces: take the last object that parses as a verdict.
-    let verdict = end.and_then(|end| {
-        trimmed[..end]
-            .rmatch_indices('{')
-            .filter_map(|(start, _)| {
-                serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]).ok()
-            })
-            .find(|value| value.get("met").is_some_and(serde_json::Value::is_boolean))
+    let verdict = hya_bundle_native_v3::session::parse_final_verdict(text, |json| {
+        serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .filter(|value| value.get("met").is_some_and(serde_json::Value::is_boolean))
     });
     match verdict {
         Some(value) => Verdict {

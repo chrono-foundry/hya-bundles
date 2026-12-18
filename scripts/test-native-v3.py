@@ -232,7 +232,7 @@ def test(hya, dist, count):
                 return done("mini child ran")
             if case != "hashline batch":
                 calls = {
-                    "plan approval": ("plan_exit", {}),
+                    "plan approval": ("plan_exit", {"plan": "Add a retry loop."}),
                     "network fetch": ("webfetch", {"url": f"{model}/network", "format": "text"}),
                     "normalize write": ("write", {"path": "normalize.fmt", "content": "original\n"}),
                     "project changes": ("project_activity", {"limit": 1}),

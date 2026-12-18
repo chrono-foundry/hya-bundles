@@ -106,6 +106,7 @@ with tempfile.TemporaryDirectory() as scratch:
                             assert pending[0].get("session") != sid, pending
                             assert pending[0]["options"] == ["Yes", "No"], pending
                             assert "Approve it and start implementing?" in json.dumps(pending[0]), pending
+                            assert "1. add the retry loop" in json.dumps(pending[0]), pending
                             reply = {"question": {"answer": answer}}
                             assert request(f"{base}/v2/interactions/{pending[0]['id']}/respond", reply)["applied"]
                             answered = True

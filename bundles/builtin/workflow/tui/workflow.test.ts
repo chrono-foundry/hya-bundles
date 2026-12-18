@@ -104,6 +104,9 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
     await call("tui/command", { name: "workflow", args: "run ship-fix bug='a=b c'", raw: "" });
     const refused = await call("tui/command", { name: "workflow", args: "run ship-fix bug=x stray", raw: "" });
     expect(refused.notice).toContain('unexpected "stray"');
+    await call("tui/command", { name: "workflow", args: "run ship-fix bug=can't area=auth", raw: "" });
+    const incomplete = await call("tui/command", { name: "workflow", args: 'run ship-fix bug="unfinished area=auth', raw: "" });
+    expect(incomplete.notice).toContain("Unclosed quote");
     const commandCalls = apiCalls.filter((c) => c.params.path === "/command");
     expect(commandCalls.map((c) => c.params.body)).toEqual([
       { select: { name: "plan-impl-review" } },
@@ -111,6 +114,7 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
       { select: { name: "plan-impl-review" } },
       { run: { inputs: { bug: "Reset button stays disabled", area: "auth" } } },
       { run: { name: "ship-fix", inputs: { bug: "a=b c" } } },
+      { run: { name: "ship-fix", inputs: { bug: "can't", area: "auth" } } },
     ]);
   } finally {
     vm.dispose();

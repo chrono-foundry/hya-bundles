@@ -106,6 +106,20 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
         NO_VERDICT_REASON
     );
 
+    // A quoted claim followed by a rejection is not a terminal verdict.
+    reviewer_reply(
+        &host,
+        r#"Worker said {"met": true}. I could not verify that."#,
+    )?;
+    assert_eq!(
+        report(&host, &tool, session).await?["metadata"]["met"],
+        false
+    );
+    assert_eq!(
+        goals.take_verdict(session).unwrap().reason,
+        NO_VERDICT_REASON
+    );
+
     // A reviewer that cannot run fails the call and still refuses the goal,
     // so the round is not handed to the transcript judge.
     host.script(

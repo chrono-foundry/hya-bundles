@@ -704,7 +704,7 @@ flowchart TD
         json!({}),
         output("READY"),
         member(checker2),
-        output(r#"{"met":false,"reason":"still missing READY"}"#),
+        output(r#"Worker said {"met":true}. Still missing READY."#),
         json!({}),
         json!({}),
         json!({}),

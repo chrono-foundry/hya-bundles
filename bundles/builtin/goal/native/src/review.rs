@@ -114,8 +114,8 @@ fn review_prompt(condition: &str, report: &str) -> String {
     )
 }
 
-/// Reads the verdict the reviewer ends its reply with. Text around the JSON
-/// is allowed. A reply without a verdict counts as not met.
+/// A reviewer may explain the evidence before the final verdict. A reply
+/// without a final verdict counts as not met.
 fn parse_verdict(reply: &str) -> Verdict {
     #[derive(serde::Deserialize)]
     struct Json {
@@ -123,23 +123,19 @@ fn parse_verdict(reply: &str) -> Verdict {
         #[serde(default)]
         reason: String,
     }
-    // The verdict comes last, so try each `{` from the end.
-    reply
-        .rmatch_indices('{')
-        .find_map(|(start, _)| {
-            let end = reply[start..].rfind('}')? + start;
-            serde_json::from_str::<Json>(&reply[start..=end]).ok()
-        })
-        .map_or_else(
-            || Verdict {
-                met: false,
-                reason: NO_VERDICT_REASON.into(),
-            },
-            |verdict| Verdict {
-                met: verdict.met,
-                reason: verdict.reason,
-            },
-        )
+    hya_bundle_native_v3::session::parse_final_verdict(reply, |text| {
+        serde_json::from_str::<Json>(text).ok()
+    })
+    .map_or_else(
+        || Verdict {
+            met: false,
+            reason: NO_VERDICT_REASON.into(),
+        },
+        |verdict| Verdict {
+            met: verdict.met,
+            reason: verdict.reason,
+        },
+    )
 }
 
 /// The `goal_complete` tool.

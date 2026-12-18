@@ -87,16 +87,10 @@ struct VerifierReplyJson {
     reason: Option<String>,
 }
 
-/// Reads the loop verdict out of a verifier reply. The reply may be fenced or
-/// wrapped in prose. The verdict comes last, so when the outermost `{...}`
-/// span is not one JSON object, each `{` is tried from the end.
+/// The verifier may explain its checks before the final JSON verdict.
 fn parse_verdict(reply: &str) -> Option<VerifierVerdict> {
-    let parse = |json: &str| serde_json::from_str::<VerifierReplyJson>(json).ok();
-    let reply_json = extract_json_object(reply).and_then(parse).or_else(|| {
-        reply.rmatch_indices('{').find_map(|(start, _)| {
-            let end = reply[start..].rfind('}')? + start;
-            parse(&reply[start..=end])
-        })
+    let reply_json = hya_bundle_native_v3::session::parse_final_verdict(reply, |text| {
+        serde_json::from_str::<VerifierReplyJson>(text).ok()
     })?;
     Some(VerifierVerdict {
         score: reply_json.score.unwrap_or(0),

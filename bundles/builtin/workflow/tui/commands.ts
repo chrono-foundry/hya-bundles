@@ -9,7 +9,7 @@ import { refreshWorkflows, workflowName, type WorkflowProjectionView, type Workf
 const usage = "Usage: /workflow [list | state | info <name> | select <name> | run [name] [key=value ...] | close]";
 
 /** Split on spaces, keeping quoted text together: `bug="a b"` is one token `bug=a b`. */
-export function tokenize(text: string): string[] {
+export function tokenize(text: string): string[] | string {
   const tokens: string[] = [];
   let current = "";
   let quote = "";
@@ -18,7 +18,7 @@ export function tokenize(text: string): string[] {
     if (quote) {
       if (char === quote) quote = "";
       else current += char;
-    } else if (char === '"' || char === "'") {
+    } else if ((char === '"' || char === "'") && (!current || current.endsWith("="))) {
       quote = char;
       open = true;
     } else if (/\s/.test(char)) {
@@ -29,6 +29,7 @@ export function tokenize(text: string): string[] {
       current += char;
     }
   }
+  if (quote) return "Unclosed quote in /workflow arguments";
   if (current || open) tokens.push(current);
   return tokens;
 }
@@ -69,6 +70,7 @@ export function registerWorkflowCommands(api: TuiExtensionApi, ui: WorkflowUiSta
     argumentHint: "[list | state | info <name> | select <name> | run [name] [k=v ...] | close]",
     execute: async ({ args }, context: ExtensionContext): Promise<HandlerResult> => {
       const tokens = tokenize(args);
+      if (typeof tokens === "string") return { invalidate: false, notice: tokens };
       const action = tokens[0] === "use" ? "select" : tokens[0] ?? "";
       const name = tokens[1];
       const sessionId = context.session?.id;

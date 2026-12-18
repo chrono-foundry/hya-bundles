@@ -27,23 +27,27 @@ const NAME: &str = "plan_exit";
 const PLAN_AGENT: &str = "hya-plan";
 const IMPLEMENT: &str = "The user approved this plan. Implement it now.";
 
-/// Sessions with a `/plan` run in flight, each with the plan once the user
-/// approved it.
+/// Each active parent has approvals keyed by the child that asked. The
+/// runner accepts only the plan approved in its own spawned session.
+type Plans = HashMap<String, String>;
+
 #[derive(Default)]
-struct Approvals(Mutex<HashMap<String, Option<String>>>);
+struct Approvals(Mutex<HashMap<String, Plans>>);
 
 impl Approvals {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Option<String>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Plans>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Record the approved `plan` of the run in `session`. `false` when no
     /// `/plan` run there will act on it.
-    fn approve(&self, session: &str, plan: &str) -> bool {
-        self.lock()
-            .get_mut(session)
-            .map(|approved| *approved = Some(plan.to_owned()))
-            .is_some()
+    fn approve(&self, session: &str, child: &str, plan: &str) -> bool {
+        let mut runs = self.lock();
+        let Some(approved) = runs.get_mut(session) else {
+            return false;
+        };
+        approved.insert(child.to_owned(), plan.to_owned());
+        true
     }
 }
 
@@ -82,7 +86,7 @@ fn failed(message: String) -> CallError {
     }
 }
 
-/// The plan agent's turn in a child of `session`. Returns its final answer.
+/// The plan agent's turn in a child of `session`. Returns the child's ID.
 async fn plan_turn(
     runtime: &CallContext<'_>,
     session: SessionId,
@@ -104,7 +108,7 @@ async fn plan_turn(
     };
     match outcome.message.error {
         Some(message) => Err(failed(message)),
-        None => Ok(outcome.message.output_text),
+        None => Ok(outcome.message.session),
     }
 }
 
@@ -152,11 +156,11 @@ impl SessionRunner for PlanRunner {
                 detail: Vec::new(),
             })?;
             let key = session.to_string();
-            self.0.lock().insert(key.clone(), None);
+            self.0.lock().insert(key.clone(), Plans::new());
             let planned = plan_turn(runtime, session, &request, &cancel).await;
-            let approved = self.0.lock().remove(&key).flatten();
-            let answer = planned?;
-            let Some(plan) = approved else {
+            let approvals = self.0.lock().remove(&key);
+            let child = planned?;
+            let Some(plan) = approvals.and_then(|mut plans| plans.remove(&child)) else {
                 return Ok("plan ready, not approved: nothing was changed".to_owned());
             };
             let own_agent = summary(runtime, &key)
@@ -168,8 +172,6 @@ impl SessionRunner for PlanRunner {
                      switch with /agent to implement it"
                 ));
             }
-            // The plan lives in the child session: hand it over in full.
-            let plan = if plan.trim().is_empty() { answer } else { plan };
             implement_turn(runtime, session, &plan, &cancel).await?;
             Ok("plan approved and implemented".to_owned())
         })
@@ -343,6 +345,17 @@ impl Tool for PlanExit {
                 message: "plan_exit requires a session".into(),
                 detail: Vec::new(),
             })?;
+        // Only the text the user saw in the interaction may be implemented.
+        let input = hya_bundle_native_v3::arguments(&request)?;
+        let plan = input
+            .get("plan")
+            .and_then(Value::as_str)
+            .filter(|plan| !plan.trim().is_empty())
+            .ok_or_else(|| CallError {
+                code: STATUS_INVALID_ARGUMENT,
+                message: "plan_exit requires the complete plan".into(),
+                detail: Vec::new(),
+            })?;
         let response = context
             .host()
             .call(
@@ -352,9 +365,7 @@ impl Tool for PlanExit {
                         effect_id: 1,
                         effect: Some(h::tool_effect::Effect::Ask(h::AskQuestions {
                             questions: vec![h::Question {
-                                question:
-                                    "The plan is complete. Approve it and start implementing?"
-                                        .into(),
+                                question: format!("{plan}\n\nApprove it and start implementing?"),
                                 header: "Plan approval".into(),
                                 options: ["Yes", "No"]
                                     .map(|label| h::QuestionOption {
@@ -397,16 +408,12 @@ impl Tool for PlanExit {
             });
         }
         // Only a `/plan` run can hand the plan on: the host owns the session's agent.
-        let plan = hya_bundle_native_v3::arguments(&request)
-            .ok()
-            .and_then(|input| input.get("plan").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_default();
         let parent = summary(context, &session)
             .await
             .ok()
             .flatten()
             .and_then(|summary| summary.parent);
-        let output = if parent.is_some_and(|parent| self.0.approve(&parent, &plan)) {
+        let output = if parent.is_some_and(|parent| self.0.approve(&parent, &session, plan)) {
             "The user approved the plan. End your turn now: the session's agent implements it next."
         } else {
             "The user approved the plan. This session still runs the read-only plan agent, which \
@@ -460,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn approval_uses_the_scoped_question_effect() -> Result<(), CallError> {
         let host = TestHost::new("hya/plan");
-        for index in [0, 1] {
+        for index in [0, 1, 2] {
             host.script(
                 tool_host::APPLY_EFFECTS,
                 Ok(Packet::new(h::ApplyEffectsResponse {
@@ -481,7 +488,7 @@ mod tests {
             let approvals = Arc::new(Approvals::default());
             // The first call runs in the child session of a `/plan` run.
             if index == 0 {
-                approvals.lock().insert("lead-session".into(), None);
+                approvals.lock().insert("lead-session".into(), Plans::new());
                 host.script(
                     session_store::SESSION_METADATA,
                     Ok(Packet::new(h::SessionMetadataResponse {
@@ -493,19 +500,27 @@ mod tests {
                     })),
                 )?;
             }
+            let mut packet = Packet::new(w::Empty::default());
+            let plan = if index == 2 { "   " } else { "Add a retry." };
+            let arguments = hya_bus::conversion::json(&mut packet, &json!({"plan": plan}))?;
             let result = PlanExit(Arc::clone(&approvals))
                 .execute(
                     &host.context(),
                     1,
                     ToolRequest {
                         message: b::ToolBatchItem {
+                            call: Some(w::ToolInvocation {
+                                tool: NAME.into(),
+                                arguments: Some(arguments),
+                                ..Default::default()
+                            }),
                             context: Some(b::ToolCallContext {
                                 session: "test-session".into(),
                                 ..Default::default()
                             }),
                             ..Default::default()
                         },
-                        attachments: &[],
+                        attachments: &packet.attachments,
                     },
                 )
                 .await;
@@ -514,17 +529,20 @@ mod tests {
                     serde_json::from_slice(&result?.bytes).map_err(|_| STATUS_INTERNAL)?;
                 assert_eq!(output["title"], "Plan approved");
                 // A `/plan` run waits for this approval to start the implementation.
+                assert!(approvals.approve("lead-session", "other-child", "Other plan"));
                 assert_eq!(
-                    approvals.lock().get("lead-session"),
-                    Some(&Some(String::new()))
+                    approvals.lock()["lead-session"]["test-session"],
+                    "Add a retry."
                 );
                 assert!(
                     output["output"]
                         .as_str()
                         .is_some_and(|text| text.contains("implements it next"))
                 );
-            } else {
+            } else if index == 1 {
                 assert!(matches!(result, Err(error) if error.message.contains("rejected")));
+            } else {
+                assert!(matches!(result, Err(error) if error.code == STATUS_INVALID_ARGUMENT));
             }
         }
         Ok(())
