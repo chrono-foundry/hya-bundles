@@ -942,3 +942,17 @@ async fn prepared_loop_prompt_overrides_defaults_only_for_the_matching_skill()
     );
     Ok(())
 }
+
+#[test]
+fn a_loop_start_body_error_names_what_is_wrong() {
+    use hya_bundle_iteration_driver::session_runs::SessionRunner;
+    let runner = LoopRunner::new(Arc::new(LoopService::new()));
+    let oversized = runner
+        .describe(&json!({ "target": "fix lint", "budget": 5_000_000_000u64 }))
+        .unwrap_err();
+    assert!(oversized.contains("5000000000"), "{oversized}");
+    assert_eq!(
+        runner.describe(&json!({ "target": "  " })).unwrap_err(),
+        "a target is required"
+    );
+}

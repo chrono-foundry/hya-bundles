@@ -514,8 +514,8 @@ struct StartLoop {
 }
 
 fn start_loop(body: &Value) -> Result<StartLoop, String> {
-    let start: StartLoop =
-        serde_json::from_value(body.clone()).map_err(|_| "a target is required".to_owned())?;
+    let start: StartLoop = serde_json::from_value(body.clone())
+        .map_err(|err| format!("invalid /loop arguments: {err}"))?;
     if start.target.trim().is_empty() {
         return Err("a target is required".into());
     }
