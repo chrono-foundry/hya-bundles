@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "goal_complete",
-  "description": "Report that the active goal is complete and have an independent reviewer verify it. The reviewer inspects the workspace itself and returns whether the goal is met and why.",
+  "description": "Report that the active goal is complete. After this turn ends, an independent reviewer inspects the workspace itself and decides whether the goal is met.",
   "permission": "tool",
   "prompt_hint": "when a goal is active and you believe it is fully met, report it for independent review instead of only saying so",
   "parameters": {

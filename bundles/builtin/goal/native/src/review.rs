@@ -1,9 +1,10 @@
 //! The worker's completion report and the independent review it starts.
 //!
 //! The worker calls `goal_complete` when it believes the goal is met. The
-//! tool starts the bundle's own reviewer agent in a child session and returns
-//! that agent's verdict as the tool result. The reviewer inspects the
-//! workspace with its own tools, so the worker's report is only a claim.
+//! tool only records the report. After the worker's turn ends, the goal gate
+//! starts the bundle's own reviewer agent in a child session. The reviewer
+//! inspects the workspace as the turn left it with its own tools, so neither
+//! the report nor work done after it can confirm the goal without review.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,8 +35,8 @@ pub const REVIEWER_AGENT: &str = "hya-goal-verifier";
 
 /// Tell the worker how to request a decision.
 pub const REPORT_HINT: &str = "When the goal is fully met, call `goal_complete` with a brief summary of what you did \
-     and how to check it. An independent reviewer then decides whether the goal is met. Saying \
-     that you are done does not end the goal.";
+     and how to check it. After your turn ends, an independent reviewer inspects the workspace \
+     and decides whether the goal is met. Saying that you are done does not end the goal.";
 
 /// Prefix of the reason recorded when the reviewer could not run.
 pub const REVIEW_FAILED_REASON: &str = "the review could not run";
@@ -45,10 +46,11 @@ pub const NO_VERDICT_REASON: &str = "the reviewer returned no verdict";
 
 struct Active {
     condition: String,
-    verdict: Mutex<Option<Verdict>>,
+    /// The latest completion report not yet reviewed.
+    report: Mutex<Option<String>>,
 }
 
-/// A late reviewer can only update the run for which it was started.
+/// A report reaches only the goal running in the worker's session.
 #[derive(Default)]
 pub struct ActiveGoals(Mutex<HashMap<String, Arc<Active>>>);
 
@@ -84,7 +86,7 @@ impl ActiveGoals {
         };
         let run = Arc::new(Active {
             condition: condition.into(),
-            verdict: Mutex::new(None),
+            report: Mutex::new(None),
         });
         slot.insert(Arc::clone(&run));
         Ok(ActiveGoal {
@@ -100,12 +102,44 @@ impl ActiveGoal {
         &self.run.condition
     }
 
-    pub(crate) fn take_verdict(&self) -> Option<Verdict> {
-        self.run
-            .verdict
+    /// Review the latest unreviewed completion report, if there is one.
+    /// Call this only after the worker's turn has ended: the reviewer judges
+    /// the workspace as it is now.
+    pub(crate) async fn review(&self, context: &CallContext<'_>) -> Option<Verdict> {
+        let report = self
+            .run
+            .report
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .take()?;
+        let reviewed = context
+            .host()
+            .call(
+                turn_runner::SPAWN_SESSION_AND_RUN,
+                Packet::new(h::SpawnSessionAndRunRequest {
+                    parent: Some(self.session.clone()),
+                    agent: REVIEWER_AGENT.into(),
+                    title: Some("Goal review".into()),
+                    prompt: review_prompt(&self.run.condition, &report),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .and_then(|reply| {
+                let finish = reply.message.finish_reason();
+                let text = turn_text(reply)?;
+                Ok(match finish {
+                    w::FinishReason::Stop | w::FinishReason::Unspecified => parse_verdict(&text),
+                    _ => Verdict {
+                        met: false,
+                        reason: NO_VERDICT_REASON.into(),
+                    },
+                })
+            });
+        Some(reviewed.unwrap_or_else(|failure| Verdict {
+            met: false,
+            reason: format!("{REVIEW_FAILED_REASON}: {}", failure.message),
+        }))
     }
 }
 
@@ -170,7 +204,7 @@ impl Tool for GoalComplete {
 
     async fn execute(
         &self,
-        context: &CallContext<'_>,
+        _: &CallContext<'_>,
         _: u64,
         request: ToolRequest<'_>,
     ) -> Result<ToolOutput, CallError> {
@@ -200,73 +234,12 @@ impl Tool for GoalComplete {
                     format!("summary must contain 1 to {MAX_REPORT_CHARS} characters"),
                 )
             })?;
-        let spawned = context
-            .host()
-            .call(
-                turn_runner::SPAWN_SESSION_AND_RUN,
-                Packet::new(h::SpawnSessionAndRunRequest {
-                    parent: Some(session),
-                    agent: REVIEWER_AGENT.into(),
-                    title: Some("Goal review".into()),
-                    prompt: review_prompt(&active.condition, report),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .and_then(|mut reply| {
-                let session = std::mem::take(&mut reply.message.session);
-                let finish = reply.message.finish_reason();
-                let text = turn_text(reply)?;
-                let verdict = match finish {
-                    w::FinishReason::Stop | w::FinishReason::Unspecified => parse_verdict(&text),
-                    _ => Verdict {
-                        met: false,
-                        reason: NO_VERDICT_REASON.into(),
-                    },
-                };
-                Ok((session, verdict))
-            });
-        let record = |verdict| {
-            *active
-                .verdict
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(verdict);
-        };
-        let (review_session, verdict) = match spawned {
-            Ok(decision) => decision,
-            Err(failure) => {
-                record(Verdict {
-                    met: false,
-                    reason: format!("{REVIEW_FAILED_REASON}: {}", failure.message),
-                });
-                return Err(failure);
-            }
-        };
-        let (title, output) = if verdict.met {
-            (
-                "Goal confirmed",
-                format!(
-                    "The reviewer confirmed the goal: {}\nStop working and give your final answer.",
-                    verdict.reason
-                ),
-            )
-        } else {
-            (
-                "Goal not confirmed",
-                format!(
-                    "The reviewer did not confirm the goal: {}\nKeep working, then call \
-                     `{TOOL}` again.",
-                    verdict.reason
-                ),
-            )
-        };
-        let met = verdict.met;
-        record(verdict);
+        *active.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(report.into());
         Ok(ToolOutput {
             bytes: json!({
-                "title": title,
-                "output": output,
-                "metadata": { "met": met, "review_session": review_session },
+                "title": "Completion reported",
+                "output": "After this turn ends, an independent reviewer inspects the workspace as \
+                           you leave it and decides whether the goal is met. End your turn now.",
             })
             .to_string()
             .into_bytes(),
