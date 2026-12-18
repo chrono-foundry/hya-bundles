@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hya_bundle_iteration_driver::session_runs::{SessionRunner, SessionRuns};
+use hya_bundle_native_v3::session::turn_text;
 use hya_bus::conversion::{decode_body, json};
 use hya_bus::dispatch::{
     bundle::{bundle_api, hook, service, tool},
@@ -125,14 +126,6 @@ fn plan_request(body: &Value) -> Result<String, String> {
         .ok_or_else(|| "say what to plan".to_owned())
 }
 
-fn failed(message: String) -> CallError {
-    CallError {
-        code: STATUS_INTERNAL,
-        message,
-        detail: Vec::new(),
-    }
-}
-
 /// The plan agent's turn in a child of `session`, tagged with the run's `token`.
 async fn plan_turn(
     runtime: &CallContext<'_>,
@@ -155,10 +148,7 @@ async fn plan_turn(
         () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
         outcome = host.call(turn_runner::SPAWN_SESSION_AND_RUN, spawn) => outcome?,
     };
-    outcome
-        .message
-        .error
-        .map_or(Ok(()), |message| Err(failed(message)))
+    turn_text(outcome).map(drop)
 }
 
 async fn implement_turn(
@@ -179,10 +169,7 @@ async fn implement_turn(
         () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
         outcome = host.call(turn_runner::RUN_TURN, start) => outcome?,
     };
-    outcome
-        .message
-        .error
-        .map_or(Ok(()), |message| Err(failed(message)))
+    turn_text(outcome).map(drop)
 }
 
 impl SessionRunner for PlanRunner {
@@ -675,6 +662,32 @@ mod tests {
                     Some(b::intercept_response::Outcome::Visibility(outcome))
                     if outcome.tools == [NAME] && outcome.decision == b::VisibilityDecision::Hide as i32));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_failed_turn_is_not_success() -> Result<(), CallError> {
+        let cancel = CancellationToken::new();
+        for reason in [w::FinishReason::Cancelled, w::FinishReason::Error] {
+            let outcome = || {
+                Ok(Packet::new(h::TurnOutcome {
+                    finish_reason: reason as i32,
+                    ..Default::default()
+                }))
+            };
+            let host = TestHost::new("hya/plan");
+            host.script(turn_runner::SPAWN_SESSION_AND_RUN, outcome())?;
+            host.script(turn_runner::RUN_TURN, outcome())?;
+            let context = host.context();
+            let planned = plan_turn(&context, SessionId::new(), "Plan it.", 1, &cancel).await;
+            assert!(planned.is_err(), "a {reason:?} plan turn counts as planned");
+            let implemented =
+                implement_turn(&context, SessionId::new(), "Add a retry.", &cancel).await;
+            assert!(
+                implemented.is_err(),
+                "a {reason:?} implementation counts as implemented"
+            );
         }
         Ok(())
     }
