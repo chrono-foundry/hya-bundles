@@ -51,10 +51,11 @@ Hya revision that contains both the bus attachments of chrono-foundry/hya#604
 and the allow-list resolution of chrono-foundry/hya#631. The built-in agents
 with allow lists, such as `hya-goal-verifier`, `hya-loop-verifier` and
 `hya-plan`, name `harness:skill/*` and tools that may not be installed. An
-older host rejects these allow lists and the agents fail to start. CI and
-every native release build run `scripts/test-bus-drivers.py` and
-`scripts/test-goal-review.py` with the SDK tools package. They start the Loop
-and Goal verifiers and fail on such a host.
+older host rejects these allow lists and the agents fail to start. With the
+SDK tools package, CI and the release builds run `scripts/test-goal-review.py`,
+which starts the Goal verifier, and `scripts/test-bus-drivers.py`, which starts
+the Loop verifier; both fail on such a host. Which release targets run each
+check is listed under [SDK compatibility](#sdk-compatibility).
 
 Download and verify the SDK release with `setup-abi-sdk.sh`. It checks
 `SHA256SUMS` and every downloaded archive against the `release.yml` workflow
@@ -99,11 +100,13 @@ and the real-host suite to exercise their own interfaces.
 
 Production builds require SDK layout 4, the packaged `hya-bus` crate and
 `binary_driver`, `json_driver` and `bus_attachments` in `sdk_features`. CI and
-every native release build check the actual Loop archive on the host with the
-driver harness from the SDK tools package, so the SDK must ship
-`hya-app-tests` and the host peer for each native release target, including
-`aarch64-unknown-linux-gnu`. The [packaged driver checks](tests/hya-bus/README.md) exercise Loop
-with both small and large messages. Direct binary calls and ordinary driver
+the `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` release builds check
+the actual Loop archive on the host with the driver harness from the SDK tools
+package. The SDK ships that harness only for those two targets, so the
+`aarch64-unknown-linux-gnu` release build packs its Loop archive without the
+driver check; it still runs the Goal review check. The
+[packaged driver checks](tests/hya-bus/README.md) exercise Loop with both small
+and large messages. Direct binary calls and ordinary driver
 invocations must succeed with a grant, return a missing provider or use the
 configured default after revocation, then succeed again after
 reauthorization. The separate Goal check runs the CLI and session API

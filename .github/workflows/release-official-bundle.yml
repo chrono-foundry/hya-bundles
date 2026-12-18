@@ -88,7 +88,9 @@ jobs:
           export HYA_BIN="$PWD/.sdk-tools/hya"
           if [[ "$MODE" == native ]]; then
             python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
-            python3 scripts/test-bus-drivers.py .sdk-tools dist "$RUNNER_TEMP/loop-bus"
+            if [[ "$TARGET" == "x86_64-unknown-linux-gnu" || "$TARGET" == "aarch64-apple-darwin" ]]; then
+              python3 scripts/test-bus-drivers.py .sdk-tools dist "$RUNNER_TEMP/loop-bus"
+            fi
             # This lane only packs native archives. Keep the review fixture outside dist.
             review=$(mktemp -d "$RUNNER_TEMP/goal-review.XXXXXXXX")
             "$HYA_BIN" bundle pack bundles/builtin/core-agents "$review/hya--core-agents-any.hyabundle"
