@@ -1,57 +1,34 @@
-# Goal evaluation on hya-bus
+# Packaged driver tests
 
-The built-in `hya/goal` can send one goal condition and the complete transcript to an independent evaluator. The public `hya goal` command still runs the worker loop. Only the evaluation step uses the new binary contract. A host with a prepared transcript can also call the binary driver directly.
+[Loop](loop-evaluator/README.md) exercises the capability directory with an
+independent native provider. The test runs the packaged consumer archive
+from the build under test. The fixture provider stays outside the inventory.
+It verifies an ordinary worker loop and an independent binary request through
+grant, revocation and reauthorization. The harness repeats both paths with
+large requests and replies, including the complete worker evidence.
 
-## Contracts
-
-Both revisions use namespace `goal/evaluation`, operation `evaluate`, major 1. The exact SHA-256 covers each linked file's UTF-8 bytes including the final newline. The [shared Rust library](../../bundles/shared/goal-evaluation/src/lib.rs) depends on neither plugin implementation.
-
-| Revision | Request | Response |
-|---|---|---|
-| [1](../../bundles/shared/goal-evaluation/v1.json) | JSON object with string fields `condition` and `transcript` | JSON object with boolean `met` and optional string `reason` |
-| [2](../../bundles/shared/goal-evaluation/v2.json) | Four-byte little-endian condition byte count, condition, transcript | One byte for `met` (0 or 1), reason |
-
-Revision 2 strings are strict UTF-8. The last string extends to the end of the message. See the [borrowed codec](../../bundles/shared/goal-evaluation/src/binary.rs). Each complete request and response is bounded by 24 KiB including headers. Truncation changes the judgment and is forbidden.
-
-## Authorization and upgrade order
-
-For the CLI, set `HYA_BUS_DRIVER_POLICY` to the absolute path of the driver policy. The server policy alone does not grant the driver access. The [sample policy](policy.json) only authorizes a test fixture. The transcript includes user and assistant messages, tool names and phases. Only authorize a reviewed native provider trusted with this session data.
-
-1. Keep the existing revision 1 rule while upgrading the provider. Add a separate exact rule for revision 2, using its own digest. To test both, use a dual-revision provider.
-2. Upgrade the consumer. Each evaluation discovers the allowed exact contracts for the current session. The unique highest matching revision wins. Providers tied at the highest revision cause an error. The invocation names the selected provider and exact spec.
-3. Remove revision 1 only after upgrading all consumers. With a dual provider but only revision 2 authorized, a revision 1 consumer sees an incompatible contract and fails. With an old provider and only revision 2 authorized there is no visible provider. Restore the revision 1 rule before rolling back a consumer.
-4. With no session, no directory grant, no visible evaluator, or a pre-directory SDK, the original hook and model fallback remain available. The evaluator model still comes from CLI, bundle configuration or the worker model. Incompatibility, ambiguity, discovery errors and `discover_only` execution failures do not trigger fallback. After selection, failure, cancellation, a malformed response, a provider mismatch or a size violation ends that evaluation. Nothing retries via another revision, hook or model.
-
-## Two host entry points
-
-- `Driver.Run` remains asynchronous. Layout 4 SDKs expose the directory API. The normal Goal loop uses discovery and a single invocation per evaluation when authorized. Its revision 2 payload uses the binary codec independently of the direct binary route.
-- For a single independent verdict, get the registered driver `hya/goal:goal` and call `NativeDriver::run_binary` with the current session, the revision 2 digest, `binary::Request { condition, transcript }.encode()?` and the desired monotonic deadline. Decode the returned bytes with `binary::Verdict::decode`. Check the returned provider and revision. This path validates both byte slices on the host task, uses exactly one revision 2 directory invocation, and never starts a worker or falls back. It does not run the full goal loop.
-
-The [pinned SDK](../../abi-pin.json) must provide layout 4 and advertise `binary_driver` in the `sdk_features` list of `abi-manifest.json`. Older archives with the same version can lack this marker. A live host grant is still required. Older hosts can use the ordinary Driver through the existing ABI prefix.
-
-## Reproduce the test
-
-The [fixture](goal-evaluator/native/src/lib.rs) recognizes a fixed goal and assistant response plus a JSON-only test prompt for detecting unintended retries. It cannot evaluate general completion. It lives outside the release inventory. Use an isolated checkout with an installed layout 4 SDK from the host under test. Follow the SDK setup in the [repository guide](../../README.md). From the root of this checkout, run the following commands on macOS or Linux.
+From the repository root, use the host checkout and packaged SDK from the
+same revision. Build the native and portable archives as described in the
+[repository guide](../../README.md). Run the following checks against them.
 
 ```sh
 export HOST=/absolute/path/to/hya
 export HYA_BIN="$HOST/target/debug/hya"
-export PACKAGES="$PWD/target/goal-bus-test"
-bash tests/hya-bus/build.sh "$HOST/target/debug/xtask" "$PACKAGES"
-python3 scripts/test-goal-bus.py "$HYA_BIN" "$PACKAGES"
+export PACKAGES="$PWD/target/driver-test"
+python3 scripts/test-bus-drivers.py "$HOST" dist "$PACKAGES"
+python3 scripts/test-goal-review.py "$HYA_BIN" dist
 ```
 
-The test starts a local scripted model, uses a temporary home and database, and checks worker and judge request counts on each launch. Add `--legacy-goal /path/to/revision-1-goal.hyabundle --legacy-evaluator /path/to/revision-1-evaluator.hyabundle` to test both upgrade orders. Use `--parent /path/to/previous/hya --pinned-goal /path/to/legacy-sdk-goal.hyabundle` to reopen the same store with both hosts and both SDK builds. It removes the new provider before downgrading.
+The [driver harness](../../scripts/test-bus-drivers.py) calls
+[build.sh](build.sh) with the host's `xtask` and a scratch directory. It
+requires an SDK that advertises `binary_driver` and `bus_attachments`.
+The directory holds the test provider, two scenarios and separate engine
+logs. Use the [Loop fixture instructions](loop-evaluator/README.md) to run
+the small scenario alone on older directory-capable SDKs.
 
-For a single-session test, use a host checkout containing the external driver harness. Build the host peer and run the ignored test explicitly. Use only local packages you trust.
-
-```sh
-cd "$HOST"
-cargo build --locked -p hya-app --example test_v3_host_peer
-HYA_BUS_CONSUMER="$PACKAGES/goal.hyabundle" \
-HYA_BUS_PROVIDER="$PACKAGES/evaluator.hyabundle" \
-HYA_BUS_SCENARIO="$PACKAGES/scenario.json" \
-cargo test --locked -p hya-app --lib hya_bus_external_driver -- --ignored --nocapture
-```
-
-When the archive advertises the binary driver, the generated scenario also exercises a separate direct call before each worker run. The host checks the provider, revision and exact independent test vectors. With the grant withdrawn a direct call must fail with NotFound. The same driver and session must report the provider verdict, then the fallback verdict after policy withdrawal, then the provider verdict after restoration. No installed package is replaced in this test.
+Goal has a separate [review test](../../scripts/test-goal-review.py).
+The worker reports completion with `goal_complete`. The bundle asks its own
+reviewer agent to judge the goal and the worker's report. The test uses the
+packaged Goal, core agents and OpenAI provider with a local scripted model,
+an isolated home and a temporary database. It checks the CLI and the session
+API used by `/goal`.

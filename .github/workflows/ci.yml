@@ -81,8 +81,8 @@ jobs:
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
-          python3 scripts/test-bus-drivers.py hya-host dist "$RUNNER_TEMP/goal-bus"
-          python3 scripts/test-goal-bus.py "$HYA_BIN" "$RUNNER_TEMP/goal-bus"
+          python3 scripts/test-bus-drivers.py hya-host dist "$RUNNER_TEMP/loop-bus"
+          python3 scripts/test-goal-review.py "$HYA_BIN" dist
           python3 scripts/test-providers-v3.py --hya "$HYA_BIN" --archives dist \
             --compaction-archive dist/hya--compaction-x86_64-unknown-linux-gnu.hyabundle
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --multi-agent

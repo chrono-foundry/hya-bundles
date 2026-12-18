@@ -29,7 +29,6 @@ members = [
     "bundles/examples/cli-driver-example/native",
     "bundles/examples/mini-agents/native",
     "bundles/shared/file-diff",
-    "bundles/shared/goal-evaluation",
     "bundles/shared/loop-contract",
     "bundles/shared/iteration-driver",
     "bundles/shared/team-contract",
@@ -46,7 +45,6 @@ hya-bundle-native-v3 = { path = "crates/hya-bundle-native-v3" }
 hya-bus = { path = ".abi-sdk-v3/crates/hya-bus" }
 hya-bundle-loop-contract = { path = "bundles/shared/loop-contract" }
 hya-native-v3-wire = { path = ".abi-sdk-v3/crates/hya-native-v3-wire" }
-hya-bundle-goal-evaluation = { path = "bundles/shared/goal-evaluation" }
 hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
 hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
 hya-bundle-team-contract = { path = "bundles/shared/team-contract" }

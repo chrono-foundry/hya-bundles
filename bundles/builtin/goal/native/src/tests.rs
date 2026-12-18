@@ -1,7 +1,15 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use async_trait::async_trait;
-use hya_bundle_iteration_driver::DriverRunOutcome;
+use hya_bundle_iteration_driver::{
+    DriverRunOutcome, GateOutcome, IterationDriver, IterationExecutor, IterationGate, SafetyCaps,
+};
+use hya_bus::dispatch::host::turn_runner;
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{AttachmentData, Packet, SessionId};
+use serde_json::json;
+
 use hya_bus::{
     CallError,
     status::{STATUS_CANCELLED, STATUS_UNAVAILABLE},
@@ -38,7 +46,7 @@ struct AlwaysContinueGate;
 impl IterationGate for AlwaysContinueGate {
     async fn judge(
         &self,
-        _transcript: &str,
+        _activity: &str,
         _cancel: &CancellationToken,
     ) -> Result<GateOutcome, CallError> {
         Ok(GateOutcome::Continue {
@@ -103,317 +111,126 @@ async fn wrap_up_failure_propagates_error_and_preserves_cancellation() {
     assert_eq!(cancel_res.unwrap(), DriverRunOutcome::Cancelled);
 }
 
-#[tokio::test]
-async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(), CallError> {
-    use hya_bus::conversion::json as attach_json;
-    use hya_bus::dispatch::{
-        bundle::driver::Handler,
-        host::{model_caller, session_store, turn_runner},
-    };
-    use hya_bus::test_host::TestHost;
-    use hya_bus::wire::{self as w, bundle as b, host as h};
-    use hya_bus::{Packet, SessionId};
+fn turn(session: SessionId, text: &str) -> Packet<h::TurnOutcome, AttachmentData> {
+    Packet::new(h::TurnOutcome {
+        session: session.to_string(),
+        output_text: text.into(),
+        ..Default::default()
+    })
+}
 
-    let host = TestHost::new(BUNDLE_ID);
-    #[cfg(hya_bus)]
-    host.script(
-        hya_bus::dispatch::host::capability_directory::DISCOVER,
-        Err(hya_bus::status::STATUS_NOT_FOUND.into()),
-    )?;
-    let session = SessionId::new().to_string();
-    host.script(
-        turn_runner::RUN_TURN,
-        Ok(Packet::new(h::TurnOutcome {
-            session: session.clone(),
-            output_text: "done".into(),
-            ..Default::default()
-        })),
-    )?;
-    host.script(
-        session_store::READ_PROJECTION,
-        Ok(Packet::new(h::ReadProjectionResponse {
-            projection: Some(h::ProjectionView {
-                messages: vec![h::ProjectedMessage {
-                    message: Some(w::Message {
-                        role: w::MessageRole::Assistant as i32,
-                        parts: vec![w::MessagePart {
-                            content: Some(w::message_part::Content::Text("done".into())),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-        })),
-    )?;
-    host.script(
-        model_caller::COMPLETE,
-        Ok(Packet::new(h::CompleteResponse {
-            text: r#"{"met":true,"reason":"verified"}"#.into(),
-            ..Default::default()
-        })),
-    )?;
+async fn run_driver(host: &TestHost, session: SessionId, limit: u32) -> Result<String, CallError> {
+    use hya_bus::conversion::json as attach_json;
+    use hya_bus::dispatch::bundle::driver::Handler;
     let mut request = Packet::new(b::RunRequest {
-        session,
+        session: session.to_string(),
         ..Default::default()
     });
     request.message.args = Some(attach_json(
         &mut request,
-        &serde_json::json!({"prompt":"test"}),
+        &json!({"prompt":"test", "max_iterations": limit}),
     )?);
-    let reply = NativeGoalDriver.run(&host.context(), request).await?;
-    assert!(
-        reply
-            .message
-            .stdout
-            .contains(r#"Achieved { iterations: 1, reason: "verified" }"#)
-    );
-    Ok(())
-}
-
-use hya_bus::dispatch::host::{extension_registry, model_caller, session_store, turn_runner};
-use hya_bus::test_host::TestHost;
-use hya_bus::wire::{self as w, host as h};
-use hya_bus::{Packet, SessionId};
-use serde_json::json;
-use std::sync::Arc;
-
-fn worker_round(host: &TestHost, session: SessionId, text: &str) -> Result<(), CallError> {
-    host.script(
-        turn_runner::RUN_TURN,
-        Ok(Packet::new(h::TurnOutcome {
-            session: session.to_string(),
-            output_text: text.into(),
-            ..Default::default()
-        })),
-    )?;
-    host.script(
-        session_store::READ_PROJECTION,
-        Ok(Packet::new(h::ReadProjectionResponse {
-            projection: Some(h::ProjectionView {
-                messages: vec![h::ProjectedMessage {
-                    message: Some(w::Message {
-                        role: w::MessageRole::Assistant as i32,
-                        parts: vec![w::MessagePart {
-                            content: Some(w::message_part::Content::Text(text.into())),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-        })),
-    )
-}
-
-fn model_reply(host: &TestHost, text: &str) -> Result<(), CallError> {
-    host.script(
-        model_caller::COMPLETE,
-        Ok(Packet::new(h::CompleteResponse {
-            text: text.into(),
-            ..Default::default()
-        })),
-    )
-}
-
-#[tokio::test]
-async fn plugin_evaluator_hook_outranks_model_and_falls_back_on_malformed_or_error()
--> Result<(), CallError> {
-    let host = TestHost::new(BUNDLE_ID);
-    host.hook(
-        EVALUATE_HOOK,
-        json!({"met": true, "reason": "hook evidence"}),
-    );
-    model_reply(&host, r#"{"met":true,"reason":"model evidence"}"#)?;
-    let context = host.context();
-    let evaluator = PluginGoalEvaluator::new(&context, None)
-        .with_fallback(Arc::new(ModelGoalEvaluator::new(&context, None)));
-    let cancel = CancellationToken::new();
-    assert_eq!(
-        evaluator
-            .evaluate("goal", "evidence", &cancel)
-            .await?
-            .reason,
-        "hook evidence"
-    );
-
-    host.hook(EVALUATE_HOOK, json!({"met":"not a boolean"}));
-    assert_eq!(
-        evaluator
-            .evaluate("goal", "evidence", &cancel)
-            .await?
-            .reason,
-        "model evidence"
-    );
-
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_UNAVAILABLE.into()),
-    )?;
-    model_reply(&host, r#"{"met":false,"reason":"no evidence"}"#)?;
-    assert_eq!(
-        evaluator.evaluate("goal", "evidence", &cancel).await?,
-        Verdict {
-            met: false,
-            reason: "no evidence".into()
-        }
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn plugin_errors_without_a_fallback_are_not_success_and_cancellation_propagates()
--> Result<(), CallError> {
-    let host = TestHost::new(BUNDLE_ID);
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_UNAVAILABLE.into()),
-    )?;
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_CANCELLED.into()),
-    )?;
-    let context = host.context();
-    let evaluator = PluginGoalEvaluator::new(&context, None);
-    let cancel = CancellationToken::new();
-    assert_eq!(
-        evaluator.evaluate("goal", "", &cancel).await?,
-        Verdict {
-            met: false,
-            reason: PLUGIN_HOOK_ERROR_REASON.into()
-        }
-    );
-    assert_eq!(
-        evaluator
-            .evaluate("goal", "", &cancel)
-            .await
-            .unwrap_err()
-            .code,
-        STATUS_CANCELLED
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn stall_guard_pre_cancel_and_zero_iteration_cap() -> Result<(), CallError> {
-    let host = TestHost::new(BUNDLE_ID);
-    let session = SessionId::new();
-    worker_round(&host, session, "same output")?;
-    worker_round(&host, session, "same output")?;
-    worker_round(&host, session, "same output")?;
-    model_reply(&host, r#"{"met":false,"reason":"again"}"#)?;
-    model_reply(&host, r#"{"met":false,"reason":"still again"}"#)?;
-    let context = host.context();
-    let evaluator = || Arc::new(ModelGoalEvaluator::new(&context, None));
-    let caps = SafetyCaps {
-        max_iterations: 6,
-        ..SafetyCaps::default()
-    };
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert_eq!(
-        run_goal(
-            &context,
-            session,
-            None,
-            None,
-            "goal".into(),
-            evaluator(),
-            caps,
-            cancelled
-        )
-        .await?,
-        DriverRunOutcome::Cancelled
-    );
-    assert!(matches!(
-        run_goal(
-            &context,
-            session,
-            None,
-            None,
-            "goal".into(),
-            evaluator(),
-            SafetyCaps {
-                max_iterations: 0,
-                ..caps
-            },
-            CancellationToken::new()
-        )
-        .await?,
-        DriverRunOutcome::Capped { iterations: 0, .. }
-    ));
-    assert_eq!(
-        run_goal(
-            &context,
-            session,
-            None,
-            None,
-            "goal".into(),
-            evaluator(),
-            caps,
-            CancellationToken::new()
-        )
-        .await?,
-        DriverRunOutcome::Stalled { iterations: 3 }
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn malformed_model_output_consumes_budget_and_wraps_up() -> Result<(), CallError> {
-    let host = TestHost::new(BUNDLE_ID);
-    let session = SessionId::new();
-    worker_round(&host, session, "partial work")?;
-    worker_round(&host, session, "wrap-up")?;
-    model_reply(&host, "I cannot judge this")?;
-    let context = host.context();
-    let evaluator = Arc::new(ModelGoalEvaluator::new(&context, None));
-    let result = run_goal(
-        &context,
-        session,
-        None,
-        None,
-        "goal".into(),
-        evaluator,
-        SafetyCaps {
-            max_iterations: 1,
-            ..SafetyCaps::default()
-        },
-        CancellationToken::new(),
-    )
-    .await?;
-    assert!(
-        matches!(
-            result,
-            DriverRunOutcome::BudgetLimited { iterations: 1, .. }
-        ),
-        "{result:?}"
-    );
-    Ok(())
+    let reply = NativeGoalDriver::default()
+        .run(&host.context(), request)
+        .await?;
+    Ok(reply.message.stdout)
 }
 
 #[test]
-fn cli_evaluator_model_override_outranks_bundle_config() {
-    assert_eq!(
-        resolve_evaluator_model(
-            Some("cli/model"),
-            Some("config/model"),
-            Some("worker/model")
-        ),
-        Some("cli/model")
+fn goal_requires_only_the_turn_runner() {
+    let desc = Goal::new().describe();
+    assert_eq!(desc.requires.len(), 1);
+    assert_eq!(desc.requires[0].interface, "hya.native.v3.host.TurnRunner");
+    assert!(desc.optional.is_empty());
+    assert!(desc.declared_points.is_empty());
+}
+
+#[tokio::test]
+async fn no_report_cannot_finish_even_when_worker_claims_success() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let session = SessionId::new();
+    host.script(turn_runner::RUN_TURN, Ok(turn(session, r#"{"met":true}"#)))?;
+    host.script(turn_runner::RUN_TURN, Ok(turn(session, "wrap up")))?;
+    let outcome = run_driver(&host, session, 1).await?;
+    assert!(
+        outcome.contains("BudgetLimited { iterations: 1"),
+        "{outcome}"
     );
-    assert_eq!(
-        resolve_evaluator_model(Some(" "), Some(" config/model "), Some("worker/model")),
-        Some("config/model")
+    assert!(outcome.contains("max_iterations"), "{outcome}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_running_goal_uses_only_round_output_and_never_reads_history() -> Result<(), CallError>
+{
+    use hya_bus::dispatch::host::session_store;
+    let host = TestHost::new(BUNDLE_ID);
+    let session = SessionId::new();
+    // A pending poison pill proves that even ignored projection reads would
+    // fail this test. Neither progress nor review requires a history page.
+    host.script(
+        session_store::READ_PROJECTION,
+        Err(STATUS_UNAVAILABLE.into()),
+    )?;
+    for suffix in ["one", "two", "two"] {
+        let mut reply = turn(session, "");
+        reply.message.output_body = Some(reply.attach(AttachmentData {
+            media: 0,
+            bytes: format!("{}{suffix}", "work".repeat(64 * 1024)).into_bytes(),
+        })?);
+        host.script(turn_runner::RUN_TURN, Ok(reply))?;
+    }
+    let outcome = run_driver(&host, session, 6).await?;
+    assert!(outcome.contains("Stalled { iterations: 3 }"), "{outcome}");
+    let marker = host
+        .context()
+        .host()
+        .call(
+            session_store::READ_PROJECTION,
+            Packet::new(h::ReadProjectionRequest {
+                session: session.to_string(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(marker, Err(e) if e.code == STATUS_UNAVAILABLE));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_and_zero_budget_do_not_start_another_turn() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let session = SessionId::new();
+    let mut cancelled = turn(session, "");
+    cancelled.message.finish_reason = w::FinishReason::Cancelled as i32;
+    host.script(turn_runner::RUN_TURN, Ok(cancelled))?;
+    assert!(
+        run_driver(&host, session, 0)
+            .await?
+            .contains("Capped { iterations: 0")
     );
+    assert!(run_driver(&host, session, 4).await?.contains("Cancelled"));
+    let executor = WrapFailureExecutor {
+        calls: AtomicUsize::new(0),
+        cancel_on_wrap: false,
+    };
+    let cancel = CancellationToken::new();
+    cancel.cancel();
     assert_eq!(
-        resolve_evaluator_model(None, None, Some("worker/model")),
-        Some("worker/model")
+        IterationDriver::new(SafetyCaps::default())
+            .run(&executor, &AlwaysContinueGate, "work".into(), cancel)
+            .await?,
+        DriverRunOutcome::Cancelled
     );
+    assert_eq!(executor.calls.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        IterationDriver::new(SafetyCaps { max_wall_clock: std::time::Duration::ZERO, ..SafetyCaps::default() })
+            .run(&executor, &AlwaysContinueGate, "work".into(), CancellationToken::new())
+            .await?,
+        DriverRunOutcome::Capped { iterations: 0, which } if which == "max_wall_clock"
+    ));
+    assert_eq!(executor.calls.load(Ordering::Relaxed), 0);
+    Ok(())
 }
 
 #[tokio::test]
@@ -451,41 +268,4 @@ async fn goal_service_tracks_start_stop_and_health() -> Result<(), CallError> {
     Ok(())
 }
 
-#[tokio::test]
-async fn goal_prefers_the_prepared_evaluator_skill_without_its_frontmatter() -> Result<(), CallError>
-{
-    use hya_bus::dispatch::host::catalog_reader;
-    let host = TestHost::new(BUNDLE_ID);
-    let mut reply = Packet::new(h::GetBundleResponse::default());
-    let manifest = hya_bus::conversion::json(
-        &mut reply,
-        &json!({
-            "format_version":5, "identity":{"id":"hya/goal","version":"0.2.0","publisher":"hya"},
-            "digest":"fixture",
-            "agents":[], "tools":[], "mcp":[], "hooks":[], "extensions":[], "schemas":[], "apis":[],
-            "permission_modes":[],
-            "skills":[{"local_id":"evaluator-prompt","stable_id":"bundle:hya/goal/skill/evaluator-prompt",
-                 "source_path":"skills/evaluator-prompt/SKILL.md","digest":"fixture", "aliases":[],
-                 "content":"---\nname: evaluator-prompt\n---\nUse verified evidence only.\n"}],
-        }),
-    )?;
-    reply.message.bundle = Some(h::BundleDescriptor {
-        id: BUNDLE_ID.into(),
-        manifest: Some(manifest),
-        ..Default::default()
-    });
-    host.script(catalog_reader::GET_BUNDLE, Ok(reply))?;
-    let context = host.context();
-    assert_eq!(
-        super::driver::resolve_evaluator_system_prompt(&context).await,
-        "Use verified evidence only."
-    );
-    assert_eq!(
-        super::driver::resolve_evaluator_system_prompt(&context).await,
-        DEFAULT_EVALUATOR_SYSTEM_PROMPT
-    );
-    Ok(())
-}
-
-#[cfg(hya_bus)]
-mod bus;
+mod review;

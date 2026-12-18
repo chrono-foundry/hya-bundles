@@ -3,6 +3,7 @@
 use hya_bus::dispatch::bundle::{driver as driver_api, service as service_api};
 use hya_bus::wire::handshake::{Concurrency, DescribeResponse, Export};
 use hya_bus::{BundleAuthor, Router};
+mod transcript;
 #[cfg(hya_bus)]
 mod via_bus;
 
