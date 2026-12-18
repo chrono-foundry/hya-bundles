@@ -132,6 +132,22 @@ impl IterationGate for GoalGate {
     }
 }
 
+impl GoalGate {
+    /// The wrap-up pass after a cap runs without the gate, but `goal_complete`
+    /// still works there: a confirmation it recorded achieves the goal.
+    pub(crate) fn settle(&self, outcome: DriverRunOutcome) -> DriverRunOutcome {
+        if let DriverRunOutcome::BudgetLimited { iterations, .. } = outcome
+            && let Some(verdict) = self.0.take_verdict().filter(|verdict| verdict.met)
+        {
+            return DriverRunOutcome::Achieved {
+                iterations,
+                reason: verdict.reason,
+            };
+        }
+        outcome
+    }
+}
+
 struct LeadTurnExecutor<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
@@ -188,10 +204,11 @@ impl LeadTurnExecutor<'_> {
             ..SafetyCaps::default()
         };
         let directive = format!("{}\n\n{REPORT_HINT}", args.prompt);
-        IterationDriver::new(caps)
+        let outcome = IterationDriver::new(caps)
             .with_stall_guard()
             .run(self, &gate, directive, cancel)
-            .await
+            .await?;
+        Ok(gate.settle(outcome))
     }
 }
 
