@@ -10,11 +10,15 @@ runtime:
   kind: native
   abi_version: 3
   required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
     - { interface_id: 13, min_revision: 1 }
   crate_dir: native
   capabilities:
     - tools
     - hooks
+    - services
+    - apis
 resources:
   tools:
     - id: plan_exit
@@ -35,5 +39,7 @@ tui:
   permissions:
     - tui.render
     - tui.status_item
+    - tui.action
+    - tui.bundle_api
     - tui.session.read
     - tui.transcript.read

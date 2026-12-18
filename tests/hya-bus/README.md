@@ -1,6 +1,6 @@
 # Goal evaluation on hya-bus
 
-The built-in `hya/goal` can send one goal condition and the complete transcript to an independent evaluator. The public `hya goal` command still runs the worker loop. Only the evaluation step uses the new binary contract. A host with a prepared transcript can also call the binary driver directly.
+The built-in `hya/goal` can send one goal condition and the complete transcript to an independent evaluator. The public `hya goal` command still runs the worker loop. Only the evaluation step uses the new binary contract. This evaluation judges a round in which the worker ends its turn without calling `goal_complete`. A completion the worker reports through `goal_complete` is reviewed by the bundle's own `hya-goal-verifier` agent, which inspects the workspace and does not use this contract. A host with a prepared transcript can also call the binary driver directly.
 
 ## Contracts
 
