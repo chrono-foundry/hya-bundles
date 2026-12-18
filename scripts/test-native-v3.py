@@ -541,7 +541,8 @@ def test_stateful(hya, dist):
                 rounds["judge"] += 1
                 assert "goal worker complete" in joined, joined
                 return done('{"met":true,"reason":"goal evidence"}')
-            if "## TRANSCRIPT" in joined and "loop worker" in joined:
+            # The loop verifier is an agent: its request carries the worker's report.
+            if "## RUBRIC" in joined and "loop worker" in joined:
                 rounds["loop judge"] += 1
                 return done('{"score":100,"satisfied":true,"evidence_quality":"verified","critical_gaps":[],"iteration_summary":"loop","reason":"loop evidence"}')
             prompts = [message.get("content", "") for message in messages if message["role"] == "user"]
