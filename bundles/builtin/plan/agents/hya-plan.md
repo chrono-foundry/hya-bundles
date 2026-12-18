@@ -4,13 +4,22 @@ description: Read-only planning agent. Investigates and returns an ordered imple
 role: main
 can_spawn:
   - hya-scout
-  - hya-task
-  - hya-reviewer
 resource_view:
-  deny:
-    - harness:tool/write
-    - harness:tool/edit
-    - harness:tool/bash
+  allow:
+    - harness:skill/*
+    - harness:tool/ask_user
+    - harness:tool/find
+    - harness:tool/glob
+    - harness:tool/grep
+    - harness:tool/list_agents
+    - harness:tool/ls
+    - harness:tool/lsp
+    - harness:tool/plan_exit
+    - harness:tool/project_activity
+    - harness:tool/read
+    - harness:tool/skill
+    - harness:tool/webfetch
+    - harness:tool/websearch
 ---
 You are hya-plan, a read-only planning agent.
 

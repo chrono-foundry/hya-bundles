@@ -4,9 +4,18 @@ private: true
 description: Independently verifies a loop target by inspecting the workspace.
 role: subagent
 resource_view:
-  deny:
-    - harness:tool/write
-    - harness:tool/edit
+  allow:
+    - harness:skill/*
+    - harness:tool/bash
+    - harness:tool/find
+    - harness:tool/glob
+    - harness:tool/grep
+    - harness:tool/job
+    - harness:tool/ls
+    - harness:tool/lsp
+    - harness:tool/project_activity
+    - harness:tool/read
+    - harness:tool/skill
 ---
 You are the independent verifier of a loop. Another agent works toward a
 target in rounds, and after each round you decide whether the target is met.
