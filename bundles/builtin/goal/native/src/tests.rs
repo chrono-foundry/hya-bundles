@@ -163,7 +163,9 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
         &mut request,
         &serde_json::json!({"prompt":"test"}),
     )?);
-    let reply = NativeGoalDriver.run(&host.context(), request).await?;
+    let reply = NativeGoalDriver::default()
+        .run(&host.context(), request)
+        .await?;
     assert!(
         reply
             .message
@@ -489,3 +491,4 @@ async fn goal_prefers_the_prepared_evaluator_skill_without_its_frontmatter() -> 
 
 #[cfg(hya_bus)]
 mod bus;
+mod review;

@@ -563,7 +563,8 @@ def test_stateful(hya, dist):
             if "wake from the v3 mailbox" in joined:
                 rounds["revived mail"] += 1
                 return done("Archived member received mail")
-            if "goal test prompt" in prompts:
+            # The worker's directive is the goal plus how to report completion.
+            if any(isinstance(prompt, str) and prompt.startswith("goal test prompt") for prompt in prompts):
                 rounds["goal worker"] += 1
                 return done("goal worker complete")
             if any(isinstance(prompt, str) and "loop test target" in prompt for prompt in prompts):
