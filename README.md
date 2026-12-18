@@ -46,6 +46,16 @@ with a per-major version line, changelog and `.sigstore.json` proof for every
 archive and `SHA256SUMS`. Within one SDK major, bundles stay source-compatible;
 new SDK releases only add APIs or deprecate APIs, never remove them.
 
+The pinned SDK release, and the `hya` in its tools package, must come from a
+Hya revision that contains both the bus attachments of chrono-foundry/hya#604
+and the allow-list resolution of chrono-foundry/hya#631. The built-in agents
+with allow lists, such as `hya-goal-verifier`, `hya-loop-verifier` and
+`hya-plan`, name `harness:skill/*` and tools that may not be installed. An
+older host rejects these allow lists and the agents fail to start. CI and
+every native release build run `scripts/test-bus-drivers.py` and
+`scripts/test-goal-review.py` with the SDK tools package. They start the Loop
+and Goal verifiers and fail on such a host.
+
 Download and verify the SDK release with `setup-abi-sdk.sh`. It checks
 `SHA256SUMS` and every downloaded archive against the `release.yml` workflow
 identity for the `sdk-v<version>` tag, then unpacks the native SDK into
