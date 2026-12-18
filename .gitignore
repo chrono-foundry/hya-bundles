@@ -1,4 +1,5 @@
 /.abi-sdk-v3/
+/.sdk-tools/
 /Cargo.lock
 /dist/
 /sdk/

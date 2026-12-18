@@ -1,4 +1,4 @@
-"""Check packaged Goal and Loop drivers against the pinned host application."""
+"""Check packaged Goal and Loop drivers against the pinned SDK tools package."""
 import json
 import os
 from pathlib import Path
@@ -22,20 +22,27 @@ def check_grants(driver, scenario, log):
         ])
     # Cargo's serial harness may emit the test name before the first diagnostic.
     markers = re.findall(r"(?:binary )?grant=.*", log)
-    if markers != expected or "test result: ok. 1 passed; 0 failed;" not in log:
+    if (markers != expected
+            or "running 1 test" not in log
+            or "test result: ok. 1 passed; 0 failed;" not in log):
         raise ValueError(f"{driver}: incomplete binary or ordinary driver evidence: {markers!r}")
 
 
-def verify(host: Path, dist: Path, out: Path) -> None:
+def verify(tools: Path, dist: Path, out: Path) -> None:
+    tools = Path(tools).resolve()
+    out = Path(out).resolve()
     subprocess.run([sys.executable, "scripts/prepare-bus-sdk.py", "--require-release"], check=True)
     sdk = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_bytes())
-    host_target = Path(os.environ.get("HYA_HOST_TARGET", host / "target")).resolve()
-    xtask = host_target / "debug/xtask"
+    xtask = tools / "xtask"
+    test_binary = tools / "hya-app-tests"
+    suffix = "dylib" if sdk["target"].endswith("-apple-darwin") else "so"
+    peer = tools / f"examples/libtest_v3_host_peer.{suffix}"
+    for path in (xtask, test_binary, peer):
+        if not path.is_file():
+            raise FileNotFoundError(f"SDK tools package is missing {path.relative_to(tools)}")
     for script in ("tests/hya-bus/build.sh", "tests/hya-bus/loop-evaluator/build.sh"):
-        subprocess.run(["bash", script, xtask, out], check=True)
-    env = dict(os.environ, CARGO_TARGET_DIR=str(host_target))
-    subprocess.run(["cargo", "build", "--locked", "-p", "hya-app", "--example", "test_v3_host_peer"],
-                   cwd=host, env=env, check=True)
+        subprocess.run(["bash", script, str(xtask), str(out)], check=True)
+    env = dict(os.environ)
     for driver, prefix in (("goal", ""), ("loop", "loop-")):
         scenario = out / f"{prefix}scenario.json"
         env.update(
@@ -45,9 +52,8 @@ def verify(host: Path, dist: Path, out: Path) -> None:
         )
         # The grant markers are emitted on stderr. Preserve diagnostics even on failure.
         result = subprocess.run(
-            ["cargo", "test", "--locked", "-p", "hya-app", "--lib",
-             "hya_bus_external_driver", "--", "--ignored", "--nocapture"],
-            cwd=host, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            [str(test_binary), "hya_bus_external_driver", "--ignored", "--nocapture"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         print(result.stdout)
         (out / f"{driver}-engine.log").write_text(result.stdout)

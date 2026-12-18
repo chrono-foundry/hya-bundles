@@ -50,11 +50,17 @@ def check_process(root, runtime):
 
 def main(dist):
     authors = native_authors()
+    sdk_version = json.loads(Path("abi-pin.json").read_text())["sdk_version"]
+    manifest = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_text())
+    require(manifest.get("sdk_version") == sdk_version, ".abi-sdk-v3",
+            f"SDK {manifest.get('sdk_version')!r} != pinned {sdk_version!r}")
     expected = {}
     for path in sorted(Path("bundles").glob("*/*/bundle.yaml")):
         bundle = yaml.safe_load(path.read_bytes())
         root, identity = path.parent, bundle["identity"]
         name = identity["id"]
+        if name == "hya/hashline":
+            continue  # Temporarily retired; no matching artifact may be shipped.
         require(bundle["schema_version"] == 2 and name not in expected, path, "invalid or duplicate bundle")
         runtime = bundle.get("runtime", {})
         kind = runtime.get("kind", "static")
@@ -84,10 +90,14 @@ def main(dist):
             name = row["id"]
             require(name not in actual and (dist / row["filename"]).is_file(),
                     name, "duplicate inventory entry or missing archive")
+            if row["runtime_kind"] == "native":
+                require(row.get("sdk_version") == sdk_version,
+                        name, f"native inventory sdk_version must be {sdk_version}")
             actual[name] = (row["runtime_kind"], row["version"], row["subdir"])
     require(actual == expected, dist, f"inventory differences {actual.items() ^ expected.items()}")
     counts = Counter(kind for kind, _, _ in expected.values())
-    require(counts == {"native": 19, "js": 6, "static": 7}, dist, f"unexpected coverage {counts}")
+    require(not any(dist.glob("hya--hashline-*.hyabundle")), dist, "retired Hashline archive")
+    require(counts == {"native": 18, "js": 6, "static": 7}, dist, f"unexpected coverage {counts}")
     print(f"Verified {len(actual)} bundles {dict(counts)}")
 
 

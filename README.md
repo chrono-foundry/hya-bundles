@@ -4,6 +4,11 @@ This repository publishes the first-party, extra, and example bundles indexed
 by the official Hya registry. Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
+**Temporarily deprecated: `hya/hashline`.** The host disables this override
+and official builds omit its archive while stale-anchor batches can exceed the
+turn deadline. Use the built-in file tools and exact-text `edit` (`old`, `new`).
+The source and tests remain available for investigation.
+
 ## Authoring with hya-bus
 
 Choose the interface that corresponds to the bundle manifest.
@@ -31,51 +36,72 @@ official inventory.
 ## Building the Native ABI v3 workspace
 
 Every official native bundle targets Native ABI v3 only; packaging rejects any
-other `abi_version`. `abi-pin.json` records the host revision that supplies the
-v3 Rust SDK, together with the ABI and SDK versions it must carry. Run the
-"Sync Native ABI pin" workflow with a host tag to move the pin.
+other `abi_version`. `abi-pin.json` records only the independent SDK version
+(`sdk_version`) that supplies the v3 Rust SDK. SDK releases live in
+`chrono-foundry/hya` under `sdk-v<version>` tags (`sdk-v1.0.0` for SDK 1.0.0)
+with a per-major version line, changelog and `.sigstore.json` proof for every
+archive and `SHA256SUMS`. Within one SDK major, bundles stay source-compatible;
+new SDK releases only add APIs or deprecate APIs, never remove them.
 
-Build `xtask` and `hya` from the pinned host revision, then run:
+Download and verify the SDK release with `setup-abi-sdk.sh`. It checks
+`SHA256SUMS` and every downloaded archive against the `release.yml` workflow
+identity for the `sdk-v<version>` tag, then unpacks the native SDK into
+`.abi-sdk-v3`, the packaging tools (`hya`, `xtask`, and on Linux x86_64 and macOS ARM64 also
+`hya-app-tests` plus `examples/libtest_v3_host_peer.so` or `.dylib`) into `.sdk-tools`,
+and the TUI SDK (`package.json`, `src/`, `bun.lock`) into
+`packages/hya-tui-sdk`:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
-export HYA_BIN=/path/to/hya/target/debug/hya
-XTASK=/path/to/hya/target/debug/xtask
-bash scripts/setup-abi-sdk.sh --host /path/to/hya --xtask "$XTASK" \
-  --target "$(rustc -vV | sed -n 's/^host: //p')" --out sdk
+bash scripts/setup-abi-sdk.sh --target "$(rustc -vV | sed -n 's/^host: //p')" \
+  --components native,tools
 python3 scripts/prepare-bus-sdk.py --require-release
+export HYA_BIN="$PWD/.sdk-tools/hya"
+XTASK="$PWD/.sdk-tools/xtask"
 python3 scripts/package.py "$XTASK" portable dist
 python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
 python3 scripts/check-bus.py dist
 python3 scripts/test-process-bundles.py dist
-python3 scripts/test-bus-drivers.py /path/to/hya dist "$(mktemp -d)"
+python3 scripts/test-bus-drivers.py .sdk-tools dist "$(mktemp -d)"
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 ```
 
+For a local already-downloaded release directory, pass `--release-dir <dir>`
+to `setup-abi-sdk.sh`; signature verification still runs. The Cargo workspace
+requires `hya-bus` major `1`, so an incompatible SDK major is rejected at build
+time.
+
 Packaging checks each library's `hya_v3_entry` export and verifies the
-archives with `HYA_BIN` when it is set. The real-host suite
+archives with `HYA_BIN` when it is set. Native inventory rows record the SDK
+`sdk_version`; the SDK archives themselves are published only by the Hya SDK
+release, not copied into bundle releases. The real-host suite
 uses isolated configuration, a local model, and the same archives it installs.
-The pinned host's `bundle verify --conformance` exercises its dedicated ABI
+The pinned SDK's `bundle verify --conformance` exercises its dedicated ABI
 fixture, which exports a tool named `conformance`, a service, a diagnostic
 stream, and the SessionStore grant. The shipped bundles use package verification
 and the real-host suite to exercise their own interfaces.
 
 ### SDK compatibility
 
-Production builds require SDK layout 4, the packaged `hya-bus` crate and the
-`binary_driver` entry in `sdk_features`. CI and release builds check the
-actual Goal and Loop archives on the host. Both direct binary calls and
-ordinary driver invocations must succeed with a grant, fall back or return
+Production builds require SDK layout 4, the packaged `hya-bus` crate and both
+`binary_driver` and `json_driver` in `sdk_features`. CI and release builds
+check the actual Goal and Loop archives on the host. Both direct binary calls
+and ordinary driver invocations must succeed with a grant, fall back or return
 a missing provider after revocation, and succeed again after reauthorization.
 The JavaScript check needs 7-Zip and Bun. It extracts each process into its
 own directory before exercising the installed adapter and reverse calls.
 
-The compatibility job tests older SDKs separately. The released 0.67.0 SDK
-uses layout 3 without the directory. Some experimental layout 3 archives
-already include the facade. For SDKs without it the setup script generates
-a local re-export of the original SDK inside the unpacked build directory.
-The import path stays the same and directory calls remain disabled.
-Use the original archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
+The compatibility job tests older SDKs separately as historical fixtures. The
+released 0.67.0 SDK uses layout 3 without the directory. Some experimental
+layout 3 archives already include the facade. For SDKs without it
+`scripts/prepare-bus-sdk.py` generates a local re-export of the original SDK
+inside the unpacked build directory. The import path stays the same and
+directory calls remain disabled; the legacy facade version satisfies the
+workspace major while the original `hya-bundle-sdk` version stays untouched.
+The host-checkout `scripts/setup-legacy-sdk.sh` and the compatibility matrix
+are the only places that still build an old SDK from host source; official
+builds and releases consume only the signed standalone SDK. Use the original
+archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
 The prepared legacy build directory contains an extra crate and cannot be
 used as a pristine `HYA_ABI_SDK_DIR`. Keep separate Cargo target directories
 when comparing SDKs that share package versions.
@@ -103,12 +129,14 @@ is also raised.
 
 ## Testing and previewing bundle TUIs
 
-The bundle TUI tests load `@hya/tui-sdk` from a hya checkout through a
-`packages` link at the repository root, as CI does. Create the link once, then
-run the tests:
+The bundle TUI tests load `@hya/tui-sdk` from the verified standalone TUI SDK
+archive unpacked at `packages/hya-tui-sdk`, not from a host checkout. Unpack it
+once, install its locked dependencies and run the tests:
 
 ```sh
-bash scripts/link-hya.sh            # HYA_SRC=/path/to/hya when it is not ../hya
+bash scripts/setup-abi-sdk.sh --target "$(rustc -vV | sed -n 's/^host: //p')" \
+  --components tui
+bash scripts/link-hya.sh            # HYA_TUI_SDK=/path/to/unpacked/sdk to override
 bun test bundles/extra/ bundles/examples/mini-agents/tui/ bundles/builtin/
 ```
 
@@ -122,6 +150,28 @@ when you save one of its files, and offers each bundle's
 
 Push a `v*` tag to pack and attest the release on GitHub-hosted runners via
 [`.github/workflows/release-official-bundle.yml`](.github/workflows/release-official-bundle.yml).
-Release assets include portable and target-specific `.hyabundle` files,
-detached `.sigstore.json` proofs, the per-target ABI v3 Rust SDKs, package
-inventories, and `SHA256SUMS`. Install resolves native assets by target.
+The workflow downloads and verifies the signed standalone SDK pinned by
+`abi-pin.json` (`scripts/setup-abi-sdk.sh`) instead of checking out the Hya
+host. Release assets include portable and target-specific `.hyabundle` files,
+detached `.sigstore.json` proofs, package inventories (native rows include
+`sdk_version`), and `SHA256SUMS`. The ABI v3 Rust SDK, TUI SDK and SDK tools
+are published separately in Hya's signed `sdk-v<version>` release. Install
+resolves native assets by target. Use the "Sync SDK pin" workflow to update
+`abi-pin.json` from a verified SDK release tag.
+
+Published bundle versions are immutable. CI compares every bundle with the base
+revision and rejects a changed bundle directory that keeps the same
+`identity.version`, a new version that does not strictly increase, or a removed
+bundle. Because Native bundles are rebuilt against the pinned SDK, changing
+`abi-pin.json`'s `sdk_version` also requires a version bump for every Native
+bundle, even when no bundle source file changed. Run the same check locally:
+
+```sh
+python3 scripts/check-immutable-versions.py --base origin/main
+```
+
+`scripts/test-bus-gates.py` exercises the release gate itself with synthetic
+signed archives: missing and wrong signatures, tampered archives and checksums,
+mismatched SDK manifests, wrong targets/layouts/features, malformed tool and TUI
+packages, unsafe tar members, legacy SDK shims, immutable versions, and empty
+driver-test output. It needs no host checkout and no real signing key.

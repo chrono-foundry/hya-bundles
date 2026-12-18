@@ -7,23 +7,26 @@ permissions:
   contents: read
 jobs:
   pin:
-    name: Resolve pinned ABI
+    name: Resolve pinned SDK
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     outputs:
-      hya_repo: ${{ steps.read.outputs.hya_repo }}
-      hya_ref: ${{ steps.read.outputs.hya_ref }}
-      abi_semver: ${{ steps.read.outputs.abi_semver }}
       sdk_version: ${{ steps.read.outputs.sdk_version }}
       rust_toolchain: ${{ steps.read.outputs.rust_toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: read
         run: |
-          python3 - abi-pin.json <<'PY' >> "$GITHUB_OUTPUT"
-          import json, sys
+          python3 - abi-pin.json rust-toolchain.toml <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib, re, sys
           pin = json.load(open(sys.argv[1]))
-          for key in ("hya_repo", "hya_ref", "abi_semver", "sdk_version", "rust_toolchain"):
-              print(f"{key}={pin[key]}")
+          if set(pin) != {"sdk_version"}:
+              raise SystemExit("abi-pin.json must contain only sdk_version")
+          version = pin["sdk_version"]
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+              raise SystemExit(f"invalid sdk_version {version!r}")
+          toolchain = re.search(r'^channel = "([^"]+)"$', pathlib.Path(sys.argv[2]).read_text(), re.M)[1]
+          print(f"sdk_version={version}")
+          print(f"rust_toolchain={toolchain}")
           PY
   build:
     name: Pack ${{ matrix.target }}
@@ -58,38 +61,36 @@ jobs:
             mode: portable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ needs.pin.outputs.hya_repo }}
-          ref: ${{ needs.pin.outputs.hya_ref }}
-          path: hya-host
-          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Set up packaging tools
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           python3 -m venv "$RUNNER_TEMP/packaging"
           "$RUNNER_TEMP/packaging/bin/pip" install PyYAML==6.0.3
           echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
-          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
       - name: Pack and inventory release assets
         env:
           TARGET: ${{ matrix.target }}
           MODE: ${{ matrix.mode }}
         run: |
-          xtask="$PWD/hya-host/target/debug/xtask"
-          export HYA_BIN="$PWD/hya-host/target/debug/hya"
-          mkdir dist
-          # Validate the host pin before any lane can attest an artifact.
           sdk_target="$TARGET"
           if [[ "$MODE" == portable ]]; then
             sdk_target="$(rustc -vV | sed -n 's/^host: //p')"
           fi
-          bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" --target "$sdk_target" --out sdk
-          python3 scripts/prepare-bus-sdk.py --require-release
+          mkdir dist
+          if [[ "$MODE" == native ]]; then
+            bash scripts/setup-abi-sdk.sh --target "$sdk_target" --components native,tools
+            python3 scripts/prepare-bus-sdk.py --require-release
+          else
+            bash scripts/setup-abi-sdk.sh --target "$sdk_target" --components tools
+          fi
+          xtask="$PWD/.sdk-tools/xtask"
+          export HYA_BIN="$PWD/.sdk-tools/hya"
           if [[ "$MODE" == native ]]; then
             python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
-            python3 scripts/test-bus-drivers.py hya-host dist "$RUNNER_TEMP/goal-bus"
-            cp sdk/hya-abi-v3-sdk-*.tar.gz dist/
+            if [[ "$TARGET" == "x86_64-unknown-linux-gnu" || "$TARGET" == "aarch64-apple-darwin" ]]; then
+              python3 scripts/test-bus-drivers.py .sdk-tools dist "$RUNNER_TEMP/goal-bus"
+            fi
           else
             # Self-hosted runners share ~/.bun between concurrent jobs; reuse it.
             if [ "$(bun --version 2>/dev/null)" != 1.4.2 ]; then
@@ -132,14 +133,11 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          HYA_REPO: ${{ needs.pin.outputs.hya_repo }}
-          HYA_REF: ${{ needs.pin.outputs.hya_ref }}
-          ABI_SEMVER: ${{ needs.pin.outputs.abi_semver }}
           SDK_VERSION: ${{ needs.pin.outputs.sdk_version }}
         run: |
           notes="$(mktemp)"
-          printf "Includes 19 Native ABI v3 bundles and 13 portable bundles, built against Native ABI \`v%s\` with \`hya-bundle-sdk\` \`%s\` from \`%s@%s\`.\n" \
-            "$ABI_SEMVER" "$SDK_VERSION" "$HYA_REPO" "${HYA_REF:0:12}" > "$notes"
+          printf "Includes 19 Native ABI v3 bundles built against Hya SDK \`%s\` (layout 4) and 13 portable bundles. Native inventories record \`sdk_version\`; the SDK itself is published separately in chrono-foundry/hya's signed \`sdk-v%s\` release.\n" \
+            "$SDK_VERSION" "$SDK_VERSION" > "$notes"
           cd dist
           sha256sum -- * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \

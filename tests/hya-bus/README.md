@@ -27,31 +27,31 @@ For the CLI, set `HYA_BUS_DRIVER_POLICY` to the absolute path of the driver poli
 - `Driver.Run` remains asynchronous. Layout 4 SDKs expose the directory API. The normal Goal loop uses discovery and a single invocation per evaluation when authorized. Its revision 2 payload uses the binary codec independently of the direct binary route.
 - For a single independent verdict, get the registered driver `hya/goal:goal` and call `NativeDriver::run_binary` with the current session, the revision 2 digest, `binary::Request { condition, transcript }.encode()?` and the desired monotonic deadline. Decode the returned bytes with `binary::Verdict::decode`. Check the returned provider and revision. This path validates both byte slices on the host task, uses exactly one revision 2 directory invocation, and never starts a worker or falls back. It does not run the full goal loop.
 
-The [pinned SDK](../../abi-pin.json) must provide layout 4 and advertise `binary_driver` in the `sdk_features` list of `abi-manifest.json`. Older archives with the same version can lack this marker. A live host grant is still required. Older hosts can use the ordinary Driver through the existing ABI prefix.
+The [pinned SDK](../../abi-pin.json) must provide layout 4 and advertise `binary_driver` (releases also advertise `json_driver`) in the `sdk_features` list of `abi-manifest.json`. Older archives with the same version can lack these markers. A live host grant is still required. Older hosts can use the ordinary Driver through the existing ABI prefix.
 
 ## Reproduce the test
 
-The [fixture](goal-evaluator/native/src/lib.rs) recognizes a fixed goal and assistant response plus a JSON-only test prompt for detecting unintended retries. It cannot evaluate general completion. It lives outside the release inventory. Use an isolated checkout with an installed layout 4 SDK from the host under test. Follow the SDK setup in the [repository guide](../../README.md). From the root of this checkout, run the following commands on macOS or Linux.
+The [fixture](goal-evaluator/native/src/lib.rs) recognizes a fixed goal and assistant response plus a JSON-only test prompt for detecting unintended retries. It cannot evaluate general completion. It lives outside the release inventory. Install the verified standalone SDK and its tools package into this checkout (see the [repository guide](../../README.md)); no host checkout is needed. From the root of this checkout, run the following commands on macOS or Linux.
 
 ```sh
-export HOST=/absolute/path/to/hya
-export HYA_BIN="$HOST/target/debug/hya"
+export CARGO_TARGET_DIR="$PWD/target"
+bash scripts/setup-abi-sdk.sh --target "$(rustc -vV | sed -n 's/^host: //p')" \
+  --components native,tools
+export HYA_BIN="$PWD/.sdk-tools/hya"
 export PACKAGES="$PWD/target/goal-bus-test"
-bash tests/hya-bus/build.sh "$HOST/target/debug/xtask" "$PACKAGES"
+bash tests/hya-bus/build.sh "$PWD/.sdk-tools/xtask" "$PACKAGES"
 python3 scripts/test-goal-bus.py "$HYA_BIN" "$PACKAGES"
 ```
 
 The test starts a local scripted model, uses a temporary home and database, and checks worker and judge request counts on each launch. Add `--legacy-goal /path/to/revision-1-goal.hyabundle --legacy-evaluator /path/to/revision-1-evaluator.hyabundle` to test both upgrade orders. Use `--parent /path/to/previous/hya --pinned-goal /path/to/legacy-sdk-goal.hyabundle` to reopen the same store with both hosts and both SDK builds. It removes the new provider before downgrading.
 
-For a single-session test, use a host checkout containing the external driver harness. Build the host peer and run the ignored test explicitly. Use only local packages you trust.
+For a single-session test, use the prebuilt external driver harness from the Linux x86_64 SDK tools package (`hya-app-tests`, with `examples/libtest_v3_host_peer.so` next to it) instead of a host checkout. Use only local packages you trust.
 
 ```sh
-cd "$HOST"
-cargo build --locked -p hya-app --example test_v3_host_peer
 HYA_BUS_CONSUMER="$PACKAGES/goal.hyabundle" \
 HYA_BUS_PROVIDER="$PACKAGES/evaluator.hyabundle" \
 HYA_BUS_SCENARIO="$PACKAGES/scenario.json" \
-cargo test --locked -p hya-app --lib hya_bus_external_driver -- --ignored --nocapture
+"$PWD/.sdk-tools/hya-app-tests" hya_bus_external_driver --ignored --nocapture
 ```
 
 When the archive advertises the binary driver, the generated scenario also exercises a separate direct call before each worker run. The host checks the provider, revision and exact independent test vectors. With the grant withdrawn a direct call must fail with NotFound. The same driver and session must report the provider verdict, then the fallback verdict after policy withdrawal, then the provider verdict after restoration. No installed package is replaced in this test.
