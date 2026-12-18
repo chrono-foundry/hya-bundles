@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hya_bundle_native_v3::session::turn_text;
 use hya_bundle_native_v3::{arguments, error};
 use hya_bus::dispatch::host::turn_runner;
 use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT};
@@ -15,8 +16,6 @@ use hya_bus::tools::{Tool, ToolOutput, ToolRequest};
 use hya_bus::wire::{self as w, bundle as b, host as h};
 use hya_bus::{AttachmentData, CallContext, CallError, Packet, SessionId};
 use serde_json::json;
-
-use crate::turn_text;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Verdict {

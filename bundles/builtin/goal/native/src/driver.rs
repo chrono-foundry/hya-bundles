@@ -175,7 +175,7 @@ impl IterationExecutor for LeadTurnExecutor<'_> {
                     ..Default::default()
                 })) => outcome?,
         };
-        crate::turn_text(outcome)
+        hya_bundle_native_v3::session::turn_text(outcome)
     }
 }
 
