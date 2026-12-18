@@ -30,10 +30,11 @@ Old and new digests do not interoperate. Restore the matching pair of packages
 and their policy together when rolling back.
 
 Grant each exact digest separately and only to a trusted provider allowed to
-read that input. Without a directory grant or when discovery returns NotFound,
-the existing Hook and model path remains available. A selected operation never
-replays through a fallback, including when its provider disappears. The
-verifier and planner propagate errors. A stop consult still fails open and the
+read that input. Without a directory grant or when discovery returns NotFound
+or Unavailable (a retired caller generation), the existing Hook and model
+path remains available. A selected operation never replays through a
+fallback, including when its provider disappears. The verifier and planner
+propagate errors. A stop consult still fails open and the
 iteration continues to verification. The driver owns the decision to stop.
 
 For a prepared transcript, a host can call `hya/loop:loop` via
