@@ -113,6 +113,7 @@ jobs:
       - name: Exercise pre-directory SDK in a clean target
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked --manifest-path hya-host/Cargo.toml
           cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
           bash scripts/setup-legacy-sdk.sh --host hya-host --xtask hya-host/target/debug/xtask \
             --target x86_64-unknown-linux-gnu --out sdk

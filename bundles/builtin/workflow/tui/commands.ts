@@ -43,7 +43,10 @@ export function parseRun(tokens: readonly string[]): { name?: string; inputs?: R
   for (const token of tokens) {
     const input = /^([^=]+)=(.*)$/s.exec(token);
     if (input) {
-      (run.inputs ??= {})[input[1]!] = input[2]!;
+      // Without a prototype, `__proto__` is stored like any other input name.
+      const inputs: Record<string, string> = (run.inputs ??= Object.create(null));
+      if (Object.hasOwn(inputs, input[1]!)) return `Duplicate input "${input[1]}" in /workflow run`;
+      inputs[input[1]!] = input[2]!;
     } else if (run.name === undefined && !run.inputs) {
       run.name = token;
     } else {

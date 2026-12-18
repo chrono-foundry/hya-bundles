@@ -123,9 +123,13 @@ coordination tools at startup (`report` for subagents, `wait`, `task`/`archive`
 with spawn rights, `send`/`list_channel`/`read channel://` with the channel
 tools), so never list them; `deny` cannot remove `report`. With `allow`, skills and
 MCP servers are left out unless listed (`harness:skill/*` selects every skill), and an
-entry for a tool that is not installed selects nothing. A spawned Agent is also refused
-every tool the sessions above it were refused, so restrict with `allow` and keep
-`can_spawn` short for an Agent that must stay read-only. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
+entry for a tool that is not installed selects nothing. Every turn runs as its
+session's own Agent. A spawned Agent is refused every tool its spawning session was
+refused and every tool the spawning Agent's `deny` names. Other tools the spawning
+Agent's view leaves out are withheld too, unless the spawning Agent names the child's
+Agent in `can_spawn`: a named Agent gets the view its own `resource_view` grants, and
+`can_spawn: ["*"]` names no Agent. Name in `can_spawn` only Agents you trust with
+their full view. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
 join Full-plane Agents. Channel policy templates constrain existing unit or
 parent-DM operations; runtime channel ids still come from engine events.
 
