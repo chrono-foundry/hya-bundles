@@ -18,7 +18,7 @@ use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::review::{ActiveGoal, ActiveGoals, REPORT_HINT, TOOL};
+use crate::review::{ActiveGoal, ActiveGoals, REPORT_HINT, TOOL, Verdict};
 
 /// Stable driver identifier registered by `hya/goal`.
 pub const GOAL_DRIVER_ID: &str = "goal";
@@ -101,21 +101,53 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), CallError> {
     Ok(())
 }
 
-/// Only the review of a completion report can confirm the goal.
-pub(crate) struct GoalGate(pub(crate) ActiveGoal);
+/// Only the review of a completion report can confirm the goal. The gate
+/// runs that review after the worker's turn has ended, so work the worker
+/// does after reporting is part of what the reviewer inspects.
+pub(crate) struct GoalGate<'a> {
+    pub(crate) goal: ActiveGoal,
+    pub(crate) runtime: &'a CallContext<'a>,
+}
+
+impl GoalGate<'_> {
+    async fn review(&self, cancel: &CancellationToken) -> Result<Option<Verdict>, CallError> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(STATUS_CANCELLED.into()),
+            verdict = self.goal.review(self.runtime) => Ok(verdict),
+        }
+    }
+
+    /// The wrap-up pass after a cap runs without the gate, but `goal_complete`
+    /// still works there: a confirmed report from it achieves the goal.
+    pub(crate) async fn settle(
+        &self,
+        outcome: DriverRunOutcome,
+        cancel: &CancellationToken,
+    ) -> DriverRunOutcome {
+        let DriverRunOutcome::BudgetLimited { iterations, .. } = outcome else {
+            return outcome;
+        };
+        match self.review(cancel).await {
+            Ok(Some(verdict)) if verdict.met => DriverRunOutcome::Achieved {
+                iterations,
+                reason: verdict.reason,
+            },
+            Ok(_) => outcome,
+            Err(_) => DriverRunOutcome::Cancelled,
+        }
+    }
+}
 
 #[async_trait]
-impl IterationGate for GoalGate {
+impl IterationGate for GoalGate<'_> {
     async fn judge(
         &self,
         _activity: &str,
         cancel: &CancellationToken,
     ) -> Result<GateOutcome, CallError> {
-        if cancel.is_cancelled() {
-            return Err(STATUS_CANCELLED.into());
-        }
-        let condition = self.0.condition();
-        let directive = match self.0.take_verdict() {
+        let condition = self.goal.condition();
+        let directive = match self.review(cancel).await? {
             Some(verdict) if verdict.met => {
                 return Ok(GateOutcome::Stop {
                     reason: verdict.reason,
@@ -129,22 +161,6 @@ impl IterationGate for GoalGate {
             None => format!("{condition}\n\nContinue working toward the goal. {REPORT_HINT}"),
         };
         Ok(GateOutcome::Continue { directive })
-    }
-}
-
-impl GoalGate {
-    /// The wrap-up pass after a cap runs without the gate, but `goal_complete`
-    /// still works there: a confirmation it recorded achieves the goal.
-    pub(crate) fn settle(&self, outcome: DriverRunOutcome) -> DriverRunOutcome {
-        if let DriverRunOutcome::BudgetLimited { iterations, .. } = outcome
-            && let Some(verdict) = self.0.take_verdict().filter(|verdict| verdict.met)
-        {
-            return DriverRunOutcome::Achieved {
-                iterations,
-                reason: verdict.reason,
-            };
-        }
-        outcome
     }
 }
 
@@ -198,7 +214,10 @@ impl LeadTurnExecutor<'_> {
         cancel: CancellationToken,
     ) -> Result<DriverRunOutcome, CallError> {
         validate_goal_condition(&args.prompt)?;
-        let gate = GoalGate(goals.begin(self.session, &args.prompt)?);
+        let gate = GoalGate {
+            goal: goals.begin(self.session, &args.prompt)?,
+            runtime: self.runtime,
+        };
         let caps = SafetyCaps {
             max_iterations: args.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
             ..SafetyCaps::default()
@@ -206,9 +225,9 @@ impl LeadTurnExecutor<'_> {
         let directive = format!("{}\n\n{REPORT_HINT}", args.prompt);
         let outcome = IterationDriver::new(caps)
             .with_stall_guard()
-            .run(self, &gate, directive, cancel)
+            .run(self, &gate, directive, cancel.clone())
             .await?;
-        Ok(gate.settle(outcome))
+        Ok(gate.settle(outcome, &cancel).await)
     }
 }
 

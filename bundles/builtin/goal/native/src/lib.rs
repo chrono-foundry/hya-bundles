@@ -91,8 +91,8 @@ impl BundleAuthor for Goal {
                     descriptor: Some(Descriptor::Tool(b::ToolRegistration {
                         schema: Some(w::ToolSchema {
                             name: review::TOOL.into(),
-                            description: "Report that the active goal is complete and have an \
-                                      independent reviewer verify it."
+                            description: "Report that the active goal is complete. After the \
+                                      turn ends, an independent reviewer verifies it."
                                 .into(),
                             ..Default::default()
                         }),
