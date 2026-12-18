@@ -24,18 +24,33 @@ const EVICTED_OUTPUT_NOTICE: &str =
     "[tool output evicted to fit the context window; re-run the tool if you still need it]";
 const SPILLED_OUTPUT_PREFIX: &str = "[tool output moved to ";
 
+/// Reports a log change only when it evicted or compacted. Under the
+/// threshold it neither measures the transcript nor appends a status.
 pub(crate) async fn walk(host: &CallContext<'_>, cx: b::RewriteContext) -> Result<bool, CallError> {
+    let (Some(used), Some(threshold)) = (cx.pressure_used, cx.pressure_threshold) else {
+        return Ok(false);
+    };
+    if used <= threshold {
+        return Ok(false);
+    }
     let config = Config::from_value(&bundle_config(host, BUNDLE_COMPACTION).await?)?
         .apply_env(std::env::var(KEEP_RECENT_ENV).ok().as_deref());
-    let events = plan(host, &cx, config).await?;
+    let events = plan(host, &cx, config, used, threshold).await?;
+    if events.is_empty() {
+        return Ok(false);
+    }
     append(host, cx.rewrite_token, events).await?;
     Ok(true)
 }
 
+/// Plans one over-threshold pass. The status rides along only with an
+/// eviction or a compaction, so an unchanged window appends nothing.
 async fn plan(
     host: &CallContext<'_>,
     cx: &b::RewriteContext,
     config: Config,
+    used: u64,
+    threshold: u64,
 ) -> Result<Vec<Event>, CallError> {
     let session = cx
         .session
@@ -44,13 +59,6 @@ async fn plan(
     let token = cx.rewrite_token;
     let mut events = Vec::new();
     let messages = measure(host, token).await?;
-    let estimated = messages
-        .iter()
-        .map(|message| message.tokens)
-        .sum::<u64>()
-        .saturating_add(cx.overhead_tokens);
-    let threshold = cx.pressure_threshold.unwrap_or_default();
-    let used = cx.pressure_used.unwrap_or(estimated);
     let mut tokens = used;
     let mode = match cx.token_accounting() {
         b::TokenAccounting::Provider => TokenAccountingMode::Provider,
@@ -59,9 +67,8 @@ async fn plan(
     };
     let mut source = TokenSource::Estimate;
     let mut usage_message = None;
-    if cx.pressure_used.is_some()
-        && (mode == TokenAccountingMode::Provider
-            || (mode == TokenAccountingMode::Auto && cx.usage_reporting))
+    if (mode == TokenAccountingMode::Provider
+        || (mode == TokenAccountingMode::Auto && cx.usage_reporting))
         && let Some(index) = messages
             .iter()
             .rposition(|row| row.role() == w::MessageRole::Assistant)
@@ -78,137 +85,133 @@ async fn plan(
         usage_message = Some((index, reply));
     }
 
-    if cx.pressure_threshold.is_some() && used > threshold {
-        let previous = host
-            .host()
-            .call(
-                session_store::READ_EXTENSION_STATE,
-                Packet::new(h::ReadExtensionStateRequest {
-                    session: cx.session.clone(),
-                    bundle: BUNDLE_COMPACTION.into(),
-                    field_mask: Some(w::FieldMask {
-                        paths: vec!["evicted_parts".into()],
-                    }),
+    let previous = host
+        .host()
+        .call(
+            session_store::READ_EXTENSION_STATE,
+            Packet::new(h::ReadExtensionStateRequest {
+                session: cx.session.clone(),
+                bundle: BUNDLE_COMPACTION.into(),
+                field_mask: Some(w::FieldMask {
+                    paths: vec!["evicted_parts".into()],
                 }),
-            )
-            .await?;
-        let previous: CompactionReducerState =
-            decode_body(&previous, &previous.message.value)?.unwrap_or_default();
-        let mut evicted = Vec::new();
-        let mut candidate = None;
-        for (index, part) in stale_outputs(&messages, config.keep_recent, &previous) {
-            let reply = match &usage_message {
-                Some((last, reply)) if *last == index => reply,
-                _ => {
-                    if candidate.as_ref().is_none_or(|(last, _)| *last != index) {
-                        candidate = Some((index, read_message(host, cx, &messages, index).await?));
-                    }
-                    &candidate.as_ref().ok_or(STATUS_INTERNAL)?.1
+            }),
+        )
+        .await?;
+    let previous: CompactionReducerState =
+        decode_body(&previous, &previous.message.value)?.unwrap_or_default();
+    let mut evicted = Vec::new();
+    let mut candidate = None;
+    for (index, part) in stale_outputs(&messages, config.keep_recent, &previous) {
+        let reply = match &usage_message {
+            Some((last, reply)) if *last == index => reply,
+            _ => {
+                if candidate.as_ref().is_none_or(|(last, _)| *last != index) {
+                    candidate = Some((index, read_message(host, cx, &messages, index).await?));
                 }
-            };
-            let output = reply.message.messages[0]
-                .parts
-                .iter()
-                .find_map(|candidate| match &candidate.content {
-                    Some(w::message_part::Content::Tool(tool))
-                        if candidate.part_id == part.part_id =>
-                    {
-                        tool.state.as_ref().and_then(|state| state.output)
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    error(
-                        STATUS_INTERNAL,
-                        format!(
-                            "tool output {} missing from rewrite transcript",
-                            part.part_id
-                        ),
-                    )
-                })?;
-            let value: serde_json::Value =
-                decode_body(reply, &Some(output))?.ok_or(STATUS_INTERNAL)?;
-            let body = tool_result_text(&value);
-            if body.starts_with(EVICTED_OUTPUT_NOTICE) || body.starts_with(SPILLED_OUTPUT_PREFIX) {
-                continue;
+                &candidate.as_ref().ok_or(STATUS_INTERNAL)?.1
             }
-            let mut notice = EVICTED_OUTPUT_NOTICE.to_owned();
-            let bytes = value.as_str().map_or(part.bytes, |text| text.len() as u64);
-            if bytes >= MIN_SPILL_BYTES as u64 {
-                match host
-                    .host()
-                    .call(
-                        rewrite_host::SPILL,
-                        Packet::new(h::SpillRequest {
-                            rewrite_token: token,
-                            message_id: messages[index].message_id.clone(),
-                            part_id: part.part_id.clone(),
-                        }),
-                    )
-                    .await
-                {
-                    Ok(spill) => {
-                        notice = format!(
-                            "{SPILLED_OUTPUT_PREFIX}{} to fit the context window; read that handle to retrieve it]",
-                            spill.message.uri
-                        )
-                    }
-                    // A failed artifact write still allows the window to shrink.
-                    Err(err) if err.code == STATUS_INTERNAL => {}
-                    Err(err) => return Err(err),
+        };
+        let output = reply.message.messages[0]
+            .parts
+            .iter()
+            .find_map(|candidate| match &candidate.content {
+                Some(w::message_part::Content::Tool(tool)) if candidate.part_id == part.part_id => {
+                    tool.state.as_ref().and_then(|state| state.output)
                 }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                error(
+                    STATUS_INTERNAL,
+                    format!(
+                        "tool output {} missing from rewrite transcript",
+                        part.part_id
+                    ),
+                )
+            })?;
+        let value: serde_json::Value = decode_body(reply, &Some(output))?.ok_or(STATUS_INTERNAL)?;
+        let body = tool_result_text(&value);
+        if body.starts_with(EVICTED_OUTPUT_NOTICE) || body.starts_with(SPILLED_OUTPUT_PREFIX) {
+            continue;
+        }
+        let mut notice = EVICTED_OUTPUT_NOTICE.to_owned();
+        let bytes = value.as_str().map_or(part.bytes, |text| text.len() as u64);
+        if bytes >= MIN_SPILL_BYTES as u64 {
+            match host
+                .host()
+                .call(
+                    rewrite_host::SPILL,
+                    Packet::new(h::SpillRequest {
+                        rewrite_token: token,
+                        message_id: messages[index].message_id.clone(),
+                        part_id: part.part_id.clone(),
+                    }),
+                )
+                .await
+            {
+                Ok(spill) => {
+                    notice = format!(
+                        "{SPILLED_OUTPUT_PREFIX}{} to fit the context window; read that handle to retrieve it]",
+                        spill.message.uri
+                    )
+                }
+                // A failed artifact write still allows the window to shrink.
+                Err(err) if err.code == STATUS_INTERNAL => {}
+                Err(err) => return Err(err),
             }
-            let footer_body = value
-                .get("steer")
-                .and_then(serde_json::Value::as_str)
-                .filter(|text| text.contains("--- [NEW MAIL"))
-                .unwrap_or(&body);
-            if let Some(footer) = footer_body.find("--- [NEW MAIL") {
-                notice.push('\n');
-                notice.push_str(&footer_body[footer..]);
-            }
-            tokens = tokens
-                .saturating_sub(CalibratedTokenizer.count_text(&body) as u64)
-                .saturating_add(CalibratedTokenizer.count_text(&notice) as u64);
-            evicted.push(EvictedPart {
-                part: part
-                    .part_id
-                    .parse::<PartId>()
-                    .map_err(|err| error(STATUS_INTERNAL, err.to_string()))?,
-                notice,
-            });
         }
-        if !evicted.is_empty() {
-            events.push(
-                CompactionEvent::ContextEvicted(ContextEvicted {
-                    evicted_parts: evicted.len() as u32,
-                    parts: evicted,
-                    tokens_before: used,
-                    tokens_after: tokens,
-                    threshold,
-                })
-                .into_event(session),
-            );
+        let footer_body = value
+            .get("steer")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| text.contains("--- [NEW MAIL"))
+            .unwrap_or(&body);
+        if let Some(footer) = footer_body.find("--- [NEW MAIL") {
+            notice.push('\n');
+            notice.push_str(&footer_body[footer..]);
         }
-        if tokens > threshold
-            && let Some((marker, marker_tokens)) =
-                compact(host, cx, session, &messages, tokens).await?
-        {
-            events.extend(marker);
-            tokens = marker_tokens.saturating_add(cx.overhead_tokens);
-            source = TokenSource::Estimate;
-        }
+        tokens = tokens
+            .saturating_sub(CalibratedTokenizer.count_text(&body) as u64)
+            .saturating_add(CalibratedTokenizer.count_text(&notice) as u64);
+        evicted.push(EvictedPart {
+            part: part
+                .part_id
+                .parse::<PartId>()
+                .map_err(|err| error(STATUS_INTERNAL, err.to_string()))?,
+            notice,
+        });
+    }
+    if !evicted.is_empty() {
+        events.push(
+            CompactionEvent::ContextEvicted(ContextEvicted {
+                evicted_parts: evicted.len() as u32,
+                parts: evicted,
+                tokens_before: used,
+                tokens_after: tokens,
+                threshold,
+            })
+            .into_event(session),
+        );
+    }
+    if tokens > threshold
+        && let Some((marker, marker_tokens)) = compact(host, cx, session, &messages, tokens).await?
+    {
+        events.extend(marker);
+        tokens = marker_tokens.saturating_add(cx.overhead_tokens);
+        source = TokenSource::Estimate;
     }
 
-    events.push(
-        CompactionEvent::ContextStatus(ContextStatusProjection {
-            tokens,
-            source,
-            mode,
-            threshold,
-        })
-        .into_event(session),
-    );
+    if !events.is_empty() {
+        events.push(
+            CompactionEvent::ContextStatus(ContextStatusProjection {
+                tokens,
+                source,
+                mode,
+                threshold,
+            })
+            .into_event(session),
+        );
+    }
     Ok(events)
 }
 
