@@ -1,8 +1,8 @@
 //! Typed business messages shared by Loop and independent evaluators.
 //!
 //! Hash the entire corresponding JSON schema file, including the final LF.
-//! Requests and responses have independent 24 KiB limits. Integers are
-//! little-endian, lengths count bytes and every message must be consumed fully.
+//! The bus enforces its message budget. Revision 1 uses little-endian u16
+//! lengths for each UTF-8 field and list count. Consume every message fully.
 
 mod codec;
 mod messages;
@@ -12,8 +12,6 @@ mod tests;
 pub use codec::Error;
 pub use messages::{Directive, Input, Plan, Stop, Verdict, VerdictRef};
 
-/// Maximum length of one fully encoded message.
-pub const MAX_PAYLOAD: usize = 24 * 1024;
 /// Namespace for the three independent Loop routes.
 pub const NAMESPACE: &str = "loop/evaluation";
 /// Major contract version.
@@ -34,8 +32,8 @@ pub struct Contract {
 pub const VERIFIER: Contract = Contract {
     operation: "verifier",
     schema_sha256: [
-        230, 180, 136, 170, 223, 245, 155, 17, 92, 108, 207, 128, 178, 196, 140, 248, 127, 188,
-        208, 223, 64, 194, 67, 39, 108, 38, 122, 32, 8, 231, 221, 249,
+        101, 226, 160, 220, 221, 16, 68, 190, 31, 174, 162, 245, 134, 2, 8, 250, 214, 172, 60, 134,
+        222, 250, 63, 150, 121, 181, 246, 87, 129, 233, 213, 176,
     ],
 };
 
@@ -43,8 +41,8 @@ pub const VERIFIER: Contract = Contract {
 pub const PLANNER: Contract = Contract {
     operation: "planner",
     schema_sha256: [
-        156, 85, 95, 87, 198, 229, 59, 91, 204, 251, 231, 167, 53, 127, 151, 106, 35, 28, 192, 141,
-        234, 230, 109, 139, 118, 122, 137, 77, 172, 156, 198, 244,
+        91, 41, 39, 223, 114, 74, 85, 78, 212, 153, 166, 10, 132, 54, 229, 157, 30, 15, 15, 30,
+        230, 112, 133, 187, 175, 94, 76, 13, 216, 157, 227, 118,
     ],
 };
 
@@ -52,7 +50,7 @@ pub const PLANNER: Contract = Contract {
 pub const SHOULD_STOP: Contract = Contract {
     operation: "should_stop",
     schema_sha256: [
-        84, 76, 223, 173, 180, 243, 252, 42, 226, 221, 79, 79, 185, 165, 80, 147, 20, 61, 127, 28,
-        137, 83, 40, 240, 223, 90, 141, 254, 69, 205, 192, 135,
+        168, 53, 147, 77, 133, 17, 98, 153, 143, 198, 217, 122, 91, 210, 145, 186, 62, 71, 114,
+        224, 83, 241, 152, 47, 229, 38, 100, 200, 202, 185, 86, 83,
     ],
 };

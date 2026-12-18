@@ -1,13 +1,12 @@
-//! All framing and allocation limits live here. Values are read only from
-//! the remaining slice, and length prefixes never drive a reservation.
+//! Validate field lengths against the remaining slice before consuming them.
+//! Untrusted length prefixes never drive a reservation.
 
-use crate::MAX_PAYLOAD;
 use std::fmt;
 
 /// Errors are independent of the host transport and its status codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    /// The encoded request or response exceeds the message limit.
+    /// A field or item count exceeds its wire width, or allocation failed.
     TooLarge,
     /// The message violates its schema.
     Invalid,
@@ -16,7 +15,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::TooLarge => "Loop message exceeds 24 KiB",
+            Self::TooLarge => "Loop message is too large",
             Self::Invalid => "invalid Loop message",
         })
     }
@@ -28,10 +27,21 @@ pub(super) struct Writer(Vec<u8>);
 
 impl Writer {
     pub fn new(capacity: usize) -> Result<Self, Error> {
-        if capacity > MAX_PAYLOAD {
-            return Err(Error::TooLarge);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::TooLarge)?;
+        Ok(Self(bytes))
+    }
+
+    // Lengths include the u16 prefixes. Validate them before reserving the buffer.
+    pub fn for_texts(header: usize, fields: &[&str]) -> Result<Self, Error> {
+        let mut capacity = header;
+        for text in fields {
+            let len = u16::try_from(text.len()).map_err(|_| Error::TooLarge)?;
+            capacity += 2 + usize::from(len);
         }
-        Ok(Self(Vec::with_capacity(capacity)))
+        Self::new(capacity)
     }
 
     pub fn finish(self) -> Vec<u8> {
@@ -39,9 +49,9 @@ impl Writer {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        if bytes.len() > MAX_PAYLOAD - self.0.len() {
-            return Err(Error::TooLarge);
-        }
+        self.0
+            .try_reserve(bytes.len())
+            .map_err(|_| Error::TooLarge)?;
         self.0.extend_from_slice(bytes);
         Ok(())
     }
@@ -61,9 +71,6 @@ impl Writer {
     }
 
     pub fn texts(&mut self, values: &[String]) -> Result<(), Error> {
-        if values.len() > (MAX_PAYLOAD - self.0.len()) / 2 {
-            return Err(Error::TooLarge);
-        }
         self.length(values.len())?;
         for value in values {
             self.text(value)?;
@@ -79,9 +86,6 @@ impl<'a> Reader<'a> {
         bytes: &'a [u8],
         read: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if bytes.len() > MAX_PAYLOAD {
-            return Err(Error::TooLarge);
-        }
         let mut reader = Reader(bytes);
         let value = read(&mut reader)?;
         if !reader.0.is_empty() {

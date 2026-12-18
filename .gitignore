@@ -9,4 +9,4 @@
 /packages
 node_modules/
 bundles/builtin/provider-anthropic/dist/
-/tests/hya-bus/goal-evaluator/native/Cargo.lock
+/tests/hya-bus/*/native/Cargo.lock

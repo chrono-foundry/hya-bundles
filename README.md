@@ -24,14 +24,17 @@ Choose the interface that corresponds to the bundle manifest.
 - Resource, agent, command, TUI and MCP-only bundles use the declarative
   manifest. These have no backend entry to register or extra process to start.
 
-The [Goal](tests/hya-bus/README.md) and [Loop](tests/hya-bus/loop-evaluator/README.md)
-drivers optionally discover a provider through interface 16. Authorize the
-caller, provider, operation, revision and schema digest explicitly. Only grant
-a provider access to transcripts it is allowed to read. Missing routes keep
-the existing hook or model behavior. After selecting a provider, a failed
-invocation cannot trigger a second delivery through a fallback. Loop keeps
-its existing fail-open stop check. Both evaluator fixtures live outside the
-official inventory.
+The [Loop driver](tests/hya-bus/loop-evaluator/README.md) optionally discovers
+providers through interface 16. Authorize the caller, provider, operation,
+revision and schema digest explicitly. Only grant a provider access to
+transcripts it is allowed to read. An absent route preserves the existing
+hook or model path. After dispatch, a failed invocation cannot trigger a
+second delivery. Loop keeps its fail-open stop check.
+
+The [Goal driver](bundles/builtin/goal/bundle.yaml) has its own reviewer agent.
+The worker reports completion with `goal_complete`. The reviewer receives the
+goal and the worker's report and checks the available evidence. The complete
+session transcript stays out of the review request.
 
 ## Building the Native ABI v3 workspace
 
@@ -63,6 +66,7 @@ python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
 python3 scripts/check-bus.py dist
 python3 scripts/test-process-bundles.py dist
 python3 scripts/test-bus-drivers.py .sdk-tools dist "$(mktemp -d)"
+python3 scripts/test-goal-review.py "$HYA_BIN" dist
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 ```
 
@@ -83,11 +87,16 @@ and the real-host suite to exercise their own interfaces.
 
 ### SDK compatibility
 
-Production builds require SDK layout 4, the packaged `hya-bus` crate and both
-`binary_driver` and `json_driver` in `sdk_features`. CI and release builds
-check the actual Goal and Loop archives on the host. Both direct binary calls
-and ordinary driver invocations must succeed with a grant, fall back or return
-a missing provider after revocation, and succeed again after reauthorization.
+Production builds require SDK layout 4, the packaged `hya-bus` crate and
+`binary_driver`, `json_driver` and `bus_attachments` in `sdk_features`. CI and
+release builds check the actual Loop archive on the host with the SDK tools
+package. The [packaged driver checks](tests/hya-bus/README.md) exercise Loop
+with both small and large messages. Direct binary calls and ordinary driver
+invocations must succeed with a grant, return a missing provider or use the
+configured default after revocation, then succeed again after
+reauthorization. The separate Goal check runs the CLI and session API
+against its own reviewer.
+
 The JavaScript check needs 7-Zip and Bun. It extracts each process into its
 own directory before exercising the installed adapter and reverse calls.
 
