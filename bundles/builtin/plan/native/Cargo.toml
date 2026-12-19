@@ -16,5 +16,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+uuid = { workspace = true }
 hya-bundle-iteration-driver = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
