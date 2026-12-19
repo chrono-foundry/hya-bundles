@@ -232,7 +232,7 @@ def test(hya, dist, count):
                 return done("mini child ran")
             if case != "hashline batch":
                 calls = {
-                    "plan approval": ("plan_exit", {}),
+                    "plan approval": ("plan_exit", {"plan": "Add a retry loop."}),
                     "network fetch": ("webfetch", {"url": f"{model}/network", "format": "text"}),
                     "normalize write": ("write", {"path": "normalize.fmt", "content": "original\n"}),
                     "project changes": ("project_activity", {"limit": 1}),
@@ -247,7 +247,7 @@ def test(hya, dist, count):
                 text = [message["content"] for message in messages if message["role"] == "tool"][-1]
                 result = json.loads(text) if isinstance(text, str) and text.startswith("{") else {"output": text}
                 if case == "plan approval":
-                    assert "User approved switching to build agent" in result["output"], result
+                    assert "The user approved the plan." in result["output"], result
                 elif case == "network fetch":
                     assert result["output"] == "network service response", result
                 elif case == "normalize write":
@@ -542,7 +542,8 @@ def test_stateful(hya, dist):
                 assert "## GOAL" in joined and "goal test prompt" in joined, joined
                 assert "goal worker complete" in joined and "## TRANSCRIPT" not in joined, joined
                 return done('{"met":true,"reason":"goal evidence"}')
-            if "## TRANSCRIPT" in joined and "loop worker" in joined:
+            # The loop verifier is an agent: its request carries the worker's report.
+            if "## RUBRIC" in joined and "loop worker" in joined:
                 rounds["loop judge"] += 1
                 return done('{"score":100,"satisfied":true,"evidence_quality":"verified","critical_gaps":[],"iteration_summary":"loop","reason":"loop evidence"}')
             prompts = [message.get("content", "") for message in messages if message["role"] == "user"]

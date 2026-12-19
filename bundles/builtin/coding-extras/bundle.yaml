@@ -27,8 +27,6 @@ resources:
       path: tools/glob.json
     - id: find
       path: tools/find.json
-    - id: apply_patch
-      path: tools/apply_patch.json
     - id: ask_user
       path: tools/ask_user.json
     - id: lsp

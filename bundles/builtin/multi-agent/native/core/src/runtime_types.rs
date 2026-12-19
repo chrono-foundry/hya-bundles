@@ -151,7 +151,9 @@ pub struct TurnStartRequest {
     /// User/directive prompt admitted before the turn; `None` runs on the
     /// log tail the caller appended.
     pub prompt: Option<String>,
-    /// Optional agent override for this turn.
+    /// The session's own agent, or `None`. The host runs every turn as the
+    /// session's own agent and refuses any other agent with
+    /// [`HostError::InvalidInput`] before admitting the turn.
     pub agent: Option<AgentName>,
     /// Optional model override for this turn.
     pub model: Option<ModelRef>,

@@ -5,8 +5,17 @@ description: Independently verifies that a goal is complete by inspecting the wo
 role: subagent
 resource_view:
   allow:
+    - harness:skill/*
     - harness:tool/bash
+    - harness:tool/find
+    - harness:tool/glob
+    - harness:tool/grep
+    - harness:tool/job
+    - harness:tool/ls
+    - harness:tool/lsp
+    - harness:tool/project_activity
     - harness:tool/read
+    - harness:tool/skill
 ---
 You are the independent reviewer of a goal another agent claims to have
 completed. You have no stake in the answer.

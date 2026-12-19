@@ -121,7 +121,27 @@ are never silently rewritten to `general`.
 resources. They narrow domain tools only: the harness gives every Agent its
 coordination tools at startup (`report` for subagents, `wait`, `task`/`archive`
 with spawn rights, `send`/`list_channel`/`read channel://` with the channel
-tools), so never list them; `deny` cannot remove `report`. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
+tools), so never list them; `deny` cannot remove `report`. With `allow`, skills and
+MCP servers are left out unless listed. `harness:skill/*` selects every skill when the
+Agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes it, the
+wildcard selects only the skills of the Agent's own bundle. `harness:tool/<name>` names
+the tool that answers to `<name>` in the Agent's plane, also a plugin tool that takes
+over a builtin's name or has it as an alias. An entry for a tool that is not installed
+selects nothing. Each name in a view means one tool: a view whose aliases, tools or MCP
+servers give one name to two of them does not compile, also for a name a bundle's MCP
+server expands to (`<server>__<tool>`). A view left without the file `read`, by its own
+lists or by inherited refusals, gets a `read` that serves only the registered URI
+schemes, when any are registered. Every turn runs as its
+session's own Agent. A spawned Agent is refused every tool its spawning session was
+refused, every tool the spawning Agent's `deny` names, and every tool the child knows
+by a name of a denied tool, such as a plugin tool that replaces a denied builtin; an MCP
+server is refused as a whole and only by its id, whatever names the child gives its
+tools. Other
+tools the spawning Agent's view leaves out are withheld too, unless the spawning Agent
+names the child's Agent in `can_spawn`: a named Agent gets the view its own
+`resource_view` grants, and
+`can_spawn: ["*"]` names no Agent. Name in `can_spawn` only Agents you trust with
+their full view. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
 join Full-plane Agents. Channel policy templates constrain existing unit or
 parent-DM operations; runtime channel ids still come from engine events.
 

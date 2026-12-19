@@ -6,7 +6,55 @@
 import type { ExtensionContext, HandlerResult, TuiExtensionApi } from "@hya/tui-sdk";
 import { refreshWorkflows, workflowName, type WorkflowProjectionView, type WorkflowUiState } from "./workflows";
 
-const usage = "Usage: /workflow [list | state | info <name> | select <name> | run [name] | close]";
+const usage = "Usage: /workflow [list | state | info <name> | select <name> | run [name] [key=value ...] | close]";
+
+/** Split on spaces, keeping quoted text together: `bug="a b"` is one token `bug=a b`. */
+export function tokenize(text: string): string[] | string {
+  const tokens: string[] = [];
+  let current = "";
+  let quote = "";
+  let open = false;
+  for (const char of text) {
+    if (quote) {
+      if (char === quote) quote = "";
+      else current += char;
+    } else if ((char === '"' || char === "'") && (!current || current.endsWith("="))) {
+      quote = char;
+      open = true;
+    } else if (/\s/.test(char)) {
+      if (current || open) tokens.push(current);
+      current = "";
+      open = false;
+    } else {
+      current += char;
+    }
+  }
+  if (quote) return "Unclosed quote in /workflow arguments";
+  if (current || open) tokens.push(current);
+  return tokens;
+}
+
+/**
+ * `run [name] [key=value ...]`: the first token without `=` names the workflow.
+ * No workflow name contains `=`, so the server checks the input names.
+ */
+export function parseRun(tokens: readonly string[]): { name?: string; inputs?: Record<string, string> } | string {
+  const run: { name?: string; inputs?: Record<string, string> } = {};
+  for (const token of tokens) {
+    const input = /^([^=]+)=(.*)$/s.exec(token);
+    if (input) {
+      // Without a prototype, `__proto__` is stored like any other input name.
+      const inputs: Record<string, string> = (run.inputs ??= Object.create(null));
+      if (Object.hasOwn(inputs, input[1]!)) return `Duplicate input "${input[1]}" in /workflow run`;
+      inputs[input[1]!] = input[2]!;
+    } else if (run.name === undefined && !run.inputs) {
+      run.name = token;
+    } else {
+      return `Usage: /workflow run [name] [key=value ...] (unexpected "${token}")`;
+    }
+  }
+  return run;
+}
 
 export function registerWorkflowCommands(api: TuiExtensionApi, ui: WorkflowUiState): void {
   api.registerCommand({
@@ -25,10 +73,11 @@ export function registerWorkflowCommands(api: TuiExtensionApi, ui: WorkflowUiSta
   api.registerCommand({
     name: "workflow",
     description: "List, inspect, select, or run a workflow in the current session",
-    argumentHint: "[list | state | info <name> | select <name> | run [name] | close]",
+    argumentHint: "[list | state | info <name> | select <name> | run [name] [k=v ...] | close]",
     execute: async ({ args }, context: ExtensionContext): Promise<HandlerResult> => {
-      const tokens = args.trim() ? args.trim().split(/\s+/) : [];
-      const action = tokens[0] ?? "";
+      const tokens = tokenize(args);
+      if (typeof tokens === "string") return { invalidate: false, notice: tokens };
+      const action = tokens[0] === "use" ? "select" : tokens[0] ?? "";
       const name = tokens[1];
       const sessionId = context.session?.id;
 
@@ -96,11 +145,13 @@ export function registerWorkflowCommands(api: TuiExtensionApi, ui: WorkflowUiSta
       }
 
       if (action === "run") {
-        await api.bundleApi.post("/command", { run: name ? { name } : {} }, { sessionId });
+        const run = parseRun(tokens.slice(1));
+        if (typeof run === "string") return { invalidate: false, notice: run };
+        await api.bundleApi.post("/command", { run }, { sessionId });
         ui.apiState = await api.bundleApi.get<WorkflowProjectionView>("/state", { sessionId }).catch(() => ui.apiState);
         return {
           invalidate: true,
-          notice: `Workflow run submitted${name ? ` (${name})` : ""}`,
+          notice: `Workflow run submitted${run.name ? ` (${run.name})` : ""}`,
           commands: [{ command: "pane.open", pane: "workflows", slot: "right", focus: false }],
         };
       }
