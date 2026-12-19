@@ -179,9 +179,12 @@ with tempfile.TemporaryDirectory() as scratch:
             assert dict(counts) == {"worker": 2, "reviewer": 2, "worker_final": 2}, dict(counts)
             print(f"ok /goal in a session: {state['outcome']}", flush=True)
 
-            # One goal per session; `/goal stop` ends the one that runs.
+            # One goal per session; `/goal stop` ends the one that runs. The stop
+            # always lands while the worker's model request is held, and the
+            # held request gets a plain reply once released.
             worker_may_answer.clear()
             counts.clear()
+            unreported[:] = ["I am done."]
             request(f"{api}/start", {"goal": "answer.txt holds 42"})
             try:
                 request(f"{api}/start", {"goal": "another goal"})
@@ -193,6 +196,10 @@ with tempfile.TemporaryDirectory() as scratch:
                 raise SystemExit("an empty goal started")
             except AssertionError as refused:
                 assert "HTTP 400" in str(refused) and "a goal is required" in str(refused), refused
+            deadline = time.monotonic() + 60
+            while not counts["worker"]:
+                assert time.monotonic() < deadline, "the worker never asked the model"
+                time.sleep(0.05)
             assert request(f"{api}/stop", {}) == {"stopping": True}
             state = finished()
             worker_may_answer.set()
