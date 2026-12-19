@@ -3,18 +3,15 @@
 use std::sync::Arc;
 
 use hya_bundle_iteration_driver::session_runs::SessionRuns;
-use hya_bundle_native_v3::error;
 use hya_bus::dispatch::bundle::{
     bundle_api, driver as driver_api, service as service_api, tool as tool_api,
 };
-use hya_bus::status::{STATUS_CANCELLED, STATUS_DATA_LOSS, STATUS_INTERNAL};
 use hya_bus::tools::Tools;
 use hya_bus::wire::handshake::{
     Concurrency, DescribeResponse, Export, Registration, registration::Descriptor,
 };
-use hya_bus::wire::host as h;
 use hya_bus::wire::{self as w, bundle as b};
-use hya_bus::{AttachmentData, BundleAuthor, CallError, Packet, Router};
+use hya_bus::{BundleAuthor, Router};
 /// Goal-mode iteration driver, safety caps, contract validation, and [`NativeGoalDriver`].
 pub mod driver;
 /// The worker's completion report and the independent review it starts.
@@ -27,29 +24,6 @@ pub use driver::{
 };
 pub use review::{ActiveGoals, GoalComplete, REVIEWER_AGENT};
 pub use service::{BUNDLE_ID, GOAL_SERVICE_ID, GoalDriverService};
-
-/// Extract only this turn's output, taking ownership of out-of-line text.
-fn turn_text(reply: Packet<h::TurnOutcome, AttachmentData>) -> Result<String, CallError> {
-    use hya_bus::wire::FinishReason;
-    if reply.message.finish_reason() == FinishReason::Cancelled {
-        return Err(STATUS_CANCELLED.into());
-    }
-    if let Some(message) = reply.message.error {
-        return Err(error(STATUS_INTERNAL, message));
-    }
-    if reply.message.finish_reason() == FinishReason::Error {
-        return Err(error(STATUS_INTERNAL, "turn failed"));
-    }
-    let Some(reference) = reply.message.output_body else {
-        return Ok(reply.message.output_text);
-    };
-    let data = reply
-        .attachments
-        .into_iter()
-        .nth(reference.index as usize)
-        .ok_or(STATUS_DATA_LOSS)?;
-    String::from_utf8(data.bytes).map_err(|_| STATUS_DATA_LOSS.into())
-}
 
 const DRIVER_HANDLE: u64 = 1;
 const TOOL_HANDLE: u64 = 3;
@@ -166,7 +140,7 @@ impl BundleAuthor for Goal {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.7");
 
 #[cfg(test)]
 mod tests;

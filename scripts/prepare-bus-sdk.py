@@ -18,8 +18,9 @@ def prepare(sdk: Path, *, require_release=False) -> None:
         features = manifest.get("sdk_features")
         if (layout != 4 or not isinstance(features, list)
                 or not all(isinstance(feature, str) for feature in features)
-                or not {"binary_driver", "bus_attachments"}.issubset(features)):
-            raise ValueError("Release requires SDK layout 4 with binary_driver and bus_attachments")
+                or not {"binary_driver", "json_driver", "bus_attachments"}.issubset(features)):
+            raise ValueError("Release requires SDK layout 4 with binary_driver, json_driver"
+                             " and bus_attachments")
     # 0.67 shipped layout 3 without a directory. Some experimental archives
     # used the same number but already packaged the facade.
     if layout == 4 or (layout == 3 and (facade / "src/lib.rs").is_file()):
@@ -30,6 +31,8 @@ def prepare(sdk: Path, *, require_release=False) -> None:
 
     # Earlier layouts support BundleAuthor/Router, without directory calls.
     # Isolate this local re-export from the signed SDK's workspace members.
+    # The facade package mirrors the current major so the workspace's `version
+    # = "1"` requirement still exercises only the historical SDK underneath.
     if not (sdk / "crates/hya-bundle-sdk/Cargo.toml").is_file():
         raise ValueError("Legacy SDK missing hya-bundle-sdk")
     if (facade / "legacy.rs").is_file() and (facade / "Cargo.toml").is_file():
@@ -40,7 +43,7 @@ def prepare(sdk: Path, *, require_release=False) -> None:
 
 [package]
 name = "hya-bus"
-version = "0.0.0"
+version = "1.0.0"
 edition = "2021"
 publish = false
 

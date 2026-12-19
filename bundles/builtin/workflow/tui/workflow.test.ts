@@ -98,10 +98,33 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
     // /workflow select and /workflow run hit POST /command.
     await call("tui/command", { name: "workflow", args: "select plan-impl-review", raw: "/workflow select plan-impl-review" });
     await call("tui/command", { name: "workflow", args: "run plan-impl-review", raw: "/workflow run plan-impl-review" });
+    // `use` is `select`; `run` takes quoted `key=value` inputs with or without a name.
+    await call("tui/command", { name: "workflow", args: "use plan-impl-review", raw: "/workflow use plan-impl-review" });
+    await call("tui/command", { name: "workflow", args: 'run bug="Reset button stays disabled" area=auth', raw: "" });
+    await call("tui/command", { name: "workflow", args: "run ship-fix bug='a=b c'", raw: "" });
+    const refused = await call("tui/command", { name: "workflow", args: "run ship-fix bug=x stray", raw: "" });
+    expect(refused.notice).toContain('unexpected "stray"');
+    await call("tui/command", { name: "workflow", args: "run ship-fix bug=can't area=auth", raw: "" });
+    // Input names follow the workflow grammar, which allows a leading digit or `-`.
+    await call("tui/command", { name: "workflow", args: "run 2fa=123", raw: "" });
+    await call("tui/command", { name: "workflow", args: "run ship-fix 2fa=123 -x=1", raw: "" });
+    const repeated = await call("tui/command", { name: "workflow", args: "run ship-fix bug=first bug=second", raw: "" });
+    expect(repeated.notice).toContain('Duplicate input "bug"');
+    await call("tui/command", { name: "workflow", args: "run __proto__=x", raw: "" });
+    const incomplete = await call("tui/command", { name: "workflow", args: 'run ship-fix bug="unfinished area=auth', raw: "" });
+    expect(incomplete.notice).toContain("Unclosed quote");
     const commandCalls = apiCalls.filter((c) => c.params.path === "/command");
-    expect(commandCalls.length).toBe(2);
-    expect(commandCalls[0]!.params.body).toEqual({ select: { name: "plan-impl-review" } });
-    expect(commandCalls[1]!.params.body).toEqual({ run: { name: "plan-impl-review" } });
+    expect(commandCalls.map((c) => c.params.body)).toEqual([
+      { select: { name: "plan-impl-review" } },
+      { run: { name: "plan-impl-review" } },
+      { select: { name: "plan-impl-review" } },
+      { run: { inputs: { bug: "Reset button stays disabled", area: "auth" } } },
+      { run: { name: "ship-fix", inputs: { bug: "a=b c" } } },
+      { run: { name: "ship-fix", inputs: { bug: "can't", area: "auth" } } },
+      { run: { inputs: { "2fa": "123" } } },
+      { run: { name: "ship-fix", inputs: { "2fa": "123", "-x": "1" } } },
+      { run: { inputs: JSON.parse('{"__proto__":"x"}') } },
+    ]);
   } finally {
     vm.dispose();
   }
