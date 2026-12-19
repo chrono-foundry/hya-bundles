@@ -107,12 +107,19 @@ async fn summary(
         .await
 }
 
-/// The parent of `child` and the token of the `/plan` run that started it.
-async fn plan_run(runtime: &CallContext<'_>, child: &str) -> Option<(String, u64)> {
-    let reply = summary(runtime, child).await.ok()?;
-    let summary = reply.message.metadata.as_ref()?;
-    let metadata: Value = decode_body(&reply, &summary.metadata).ok()??;
-    Some((summary.parent.clone()?, metadata.get(RUN_KEY)?.as_u64()?))
+/// The agent `session` runs and, for a child that a `/plan` run started, its
+/// parent and the run's token.
+async fn caller(
+    runtime: &CallContext<'_>,
+    session: &str,
+) -> Result<(Option<String>, Option<(String, u64)>), CallError> {
+    let reply = summary(runtime, session).await?;
+    let Some(summary) = reply.message.metadata.as_ref() else {
+        return Ok((None, None));
+    };
+    let metadata: Option<Value> = decode_body(&reply, &summary.metadata)?;
+    let token = metadata.and_then(|metadata| metadata.get(RUN_KEY)?.as_u64());
+    Ok((summary.agent.clone(), summary.parent.clone().zip(token)))
 }
 
 /// Runs `/plan <request>`: the plan agent in a child session, then the
@@ -445,7 +452,7 @@ impl Tool for PlanExit {
             })?;
         // Only the `/plan` run that started this session can hand the plan on:
         // the host owns the session's agent.
-        let run = plan_run(context, &session).await;
+        let (agent, run) = caller(context, &session).await?;
         // A new proposal replaces an earlier approval, whatever the user answers.
         if let Some((parent, token)) = &run {
             self.0.withdraw(parent, *token);
@@ -503,10 +510,12 @@ impl Tool for PlanExit {
         }
         let output = if run.is_some_and(|(parent, token)| self.0.approve(&parent, token, plan)) {
             "The user approved the plan. End your turn now: the session's agent implements it next."
-        } else {
+        } else if agent.as_deref() == Some(PLAN_AGENT) {
             "The user approved the plan. This session still runs the read-only plan agent, which \
              cannot implement it. Tell the user to switch agents with `/agent` and then ask for \
              the implementation."
+        } else {
+            "The user approved the plan. Implement it now."
         };
         Ok(ToolOutput {
             bytes: json!({
@@ -553,8 +562,9 @@ mod tests {
     use hya_bus::test_host::TestHost;
 
     /// Scripts the user's answer, and the metadata of `test-session`: a child
-    /// of `lead-session`, started by the `/plan` run with token `run`, if any.
-    fn answer(host: &TestHost, index: u32, run: Option<u64>) -> Result<(), CallError> {
+    /// of `lead-session` running `agent`, started by the `/plan` run with
+    /// token `run`, if any.
+    fn answer(host: &TestHost, index: u32, agent: &str, run: Option<u64>) -> Result<(), CallError> {
         host.script(
             tool_host::APPLY_EFFECTS,
             Ok(Packet::new(h::ApplyEffectsResponse {
@@ -576,6 +586,7 @@ mod tests {
             metadata: Some(h::SessionSummary {
                 session: "test-session".into(),
                 parent: Some("lead-session".into()),
+                agent: Some(agent.into()),
                 ..Default::default()
             }),
         });
@@ -625,7 +636,7 @@ mod tests {
             let approvals = Arc::new(Approvals::default());
             // Only the first call has a `/plan` run waiting on its approval.
             let run = (index == 0).then(|| approvals.begin("lead-session"));
-            answer(&host, index, run)?;
+            answer(&host, index, PLAN_AGENT, run)?;
             let plan = if index == 2 { "   " } else { "Add a retry." };
             let result = propose(&host, &approvals, plan).await;
             if index == 0 {
@@ -656,9 +667,9 @@ mod tests {
         let host = TestHost::new("hya/plan");
         let approvals = Arc::new(Approvals::default());
         let run = approvals.begin("lead-session");
-        answer(&host, 0, Some(run))?;
+        answer(&host, 0, PLAN_AGENT, Some(run))?;
         propose(&host, &approvals, "A").await?;
-        answer(&host, 1, Some(run))?;
+        answer(&host, 1, PLAN_AGENT, Some(run))?;
         let rejected = propose(&host, &approvals, "B").await;
         assert!(matches!(rejected, Err(error) if error.message.contains("rejected")));
         // What `PlanRunner::run` hands to the implementation turn.
@@ -674,14 +685,31 @@ mod tests {
         let run = approvals.begin("lead-session");
         // Another `hya-plan` child of the same parent: none, or an earlier run's token.
         for foreign in [None, Some(run ^ 1)] {
-            answer(&host, 0, foreign)?;
+            answer(&host, 0, PLAN_AGENT, foreign)?;
             let output = propose(&host, &approvals, "cache plan").await?;
             let output: serde_json::Value =
                 serde_json::from_slice(&output.bytes).map_err(|_| STATUS_INTERNAL)?;
             let text = output["output"].as_str().unwrap_or_default();
             assert!(!text.contains("implements it next"), "{text}");
+            assert!(text.contains("switch agents with `/agent`"), "{text}");
         }
         assert_eq!(approvals.finish("lead-session"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_that_can_implement_is_told_to_implement() -> Result<(), CallError> {
+        let host = TestHost::new("hya/plan");
+        let approvals = Arc::new(Approvals::default());
+        // Outside a `/plan` run, the session's own agent receives the approval.
+        answer(&host, 0, "hya-main", None)?;
+        let output = propose(&host, &approvals, "1. add the retry loop").await?;
+        let output: serde_json::Value =
+            serde_json::from_slice(&output.bytes).map_err(|_| STATUS_INTERNAL)?;
+        assert_eq!(
+            output["output"],
+            "The user approved the plan. Implement it now."
+        );
         Ok(())
     }
 
@@ -692,7 +720,7 @@ mod tests {
         let stale = Approvals::default().begin("lead-session");
         let approvals = Arc::new(Approvals::default());
         approvals.begin("lead-session");
-        answer(&host, 0, Some(stale))?;
+        answer(&host, 0, PLAN_AGENT, Some(stale))?;
         let output = propose(&host, &approvals, "stale plan").await?;
         let output: serde_json::Value =
             serde_json::from_slice(&output.bytes).map_err(|_| STATUS_INTERNAL)?;
