@@ -129,7 +129,9 @@ the tool that answers to `<name>` in the Agent's plane, also a plugin tool that 
 over a builtin's name or has it as an alias. An entry for a tool that is not installed
 selects nothing. Each name in a view means one tool: a view whose aliases, tools or MCP
 servers give one name to two of them does not compile, also for a name a bundle's MCP
-server expands to (`<server>__<tool>`). Every turn runs as its
+server expands to (`<server>__<tool>`). A view left without the file `read`, by its own
+lists or by inherited refusals, gets a `read` that serves only the registered URI
+schemes, when any are registered. Every turn runs as its
 session's own Agent. A spawned Agent is refused every tool its spawning session was
 refused, every tool the spawning Agent's `deny` names, and every tool the child knows
 by a name of a denied tool, such as a plugin tool that replaces a denied builtin; an MCP
