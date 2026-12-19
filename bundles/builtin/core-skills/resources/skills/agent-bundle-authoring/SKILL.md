@@ -127,9 +127,11 @@ Agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes 
 wildcard selects only the skills of the Agent's own bundle. An entry for a tool that is
 not installed selects nothing. Every turn runs as its
 session's own Agent. A spawned Agent is refused every tool its spawning session was
-refused and every tool the spawning Agent's `deny` names. Other tools the spawning
-Agent's view leaves out are withheld too, unless the spawning Agent names the child's
-Agent in `can_spawn`: a named Agent gets the view its own `resource_view` grants, and
+refused, every tool the spawning Agent's `deny` names, and every tool the child knows
+by a name of a denied tool, such as a plugin tool that replaces a denied builtin. Other
+tools the spawning Agent's view leaves out are withheld too, unless the spawning Agent
+names the child's Agent in `can_spawn`: a named Agent gets the view its own
+`resource_view` grants, and
 `can_spawn: ["*"]` names no Agent. Name in `can_spawn` only Agents you trust with
 their full view. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
 join Full-plane Agents. Channel policy templates constrain existing unit or
