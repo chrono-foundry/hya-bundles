@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hya_bundle_iteration_driver::session_runs::{SessionRunner, SessionRuns};
@@ -33,7 +32,9 @@ const PLAN_AGENT: &str = "hya-plan";
 const IMPLEMENT: &str = "The user approved this plan. Implement it now.";
 
 /// Session metadata key holding the token of the `/plan` run that started a
-/// plan child. Other `hya-plan` sessions under the same parent carry none.
+/// plan child. Other `hya-plan` sessions under the same parent carry none or
+/// another run's token. Tokens are random, so a child from before a restart
+/// never carries the token of a run in this process.
 const RUN_KEY: &str = "hya_plan_run";
 
 /// The `/plan` run waiting in a parent session.
@@ -44,7 +45,6 @@ struct Run {
 
 #[derive(Default)]
 struct Approvals {
-    next: AtomicU64,
     runs: Mutex<HashMap<String, Run>>,
 }
 
@@ -56,7 +56,7 @@ impl Approvals {
     /// Start waiting for the plan of a run in `session`. Returns the token
     /// its plan child carries.
     fn begin(&self, session: &str) -> u64 {
-        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        let token = uuid::Uuid::new_v4().as_u64_pair().0;
         self.lock().insert(
             session.to_owned(),
             Run {
@@ -673,7 +673,7 @@ mod tests {
         let approvals = Arc::new(Approvals::default());
         let run = approvals.begin("lead-session");
         // Another `hya-plan` child of the same parent: none, or an earlier run's token.
-        for foreign in [None, Some(run + 1)] {
+        for foreign in [None, Some(run ^ 1)] {
             answer(&host, 0, foreign)?;
             let output = propose(&host, &approvals, "cache plan").await?;
             let output: serde_json::Value =
@@ -681,6 +681,23 @@ mod tests {
             let text = output["output"].as_str().unwrap_or_default();
             assert!(!text.contains("implements it next"), "{text}");
         }
+        assert_eq!(approvals.finish("lead-session"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_child_from_before_a_restart_never_matches_a_new_run() -> Result<(), CallError> {
+        let host = TestHost::new("hya/plan");
+        // Each bundle process has its own `Approvals`; the child's token persists.
+        let stale = Approvals::default().begin("lead-session");
+        let approvals = Arc::new(Approvals::default());
+        approvals.begin("lead-session");
+        answer(&host, 0, Some(stale))?;
+        let output = propose(&host, &approvals, "stale plan").await?;
+        let output: serde_json::Value =
+            serde_json::from_slice(&output.bytes).map_err(|_| STATUS_INTERNAL)?;
+        let text = output["output"].as_str().unwrap_or_default();
+        assert!(!text.contains("implements it next"), "{text}");
         assert_eq!(approvals.finish("lead-session"), None);
         Ok(())
     }
