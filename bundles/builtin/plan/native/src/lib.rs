@@ -18,7 +18,9 @@ use hya_bus::dispatch::{
     bundle::{bundle_api, hook, service, tool},
     host::{session_store, tool_host, turn_runner},
 };
-use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bus::status::{
+    STATUS_CANCELLED, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
+};
 use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
 use hya_bus::wire::{self as w, bundle as b, handshake as hs, host as h};
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router, SessionId};
@@ -145,7 +147,7 @@ async fn plan_turn(
     spawn.message.metadata = Some(json(&mut spawn, &json!({ RUN_KEY: token }))?);
     let outcome = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+        () = cancel.cancelled() => return Err(STATUS_CANCELLED.into()),
         outcome = host.call(turn_runner::SPAWN_SESSION_AND_RUN, spawn) => outcome?,
     };
     turn_text(outcome).map(drop)
@@ -166,10 +168,59 @@ async fn implement_turn(
     });
     let outcome = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+        () = cancel.cancelled() => return Err(STATUS_CANCELLED.into()),
         outcome = host.call(turn_runner::RUN_TURN, start) => outcome?,
     };
     turn_text(outcome).map(drop)
+}
+
+/// Where a `/plan` run stands once the plan agent's turn has ended.
+#[derive(Debug, PartialEq)]
+enum Planned {
+    Implement(String),
+    Report(&'static str),
+}
+
+/// A turn that did not finish, as the run's failure: where the plan stands and why.
+fn unfinished(what: &str, error: CallError, effect: &str) -> CallError {
+    CallError {
+        message: format!("{what} did not finish ({}): {effect}", error.message),
+        ..error
+    }
+}
+
+/// A stopped plan turn is the user's choice, not a failure, and never leads
+/// to the implementation, whether or not a plan was approved before it.
+fn planned(turn: Result<(), CallError>, approved: Option<String>) -> Result<Planned, CallError> {
+    match (turn, approved) {
+        (Err(error), Some(_)) if error.code == STATUS_CANCELLED => Ok(Planned::Report(
+            "plan approved, but planning was stopped: nothing was changed",
+        )),
+        (Err(error), None) if error.code == STATUS_CANCELLED => Ok(Planned::Report(
+            "planning was stopped before a plan was approved: nothing was changed",
+        )),
+        (Err(error), None) => Err(unfinished("planning", error, "nothing was changed")),
+        (Ok(()), None) => Ok(Planned::Report(
+            "plan ready, not approved: nothing was changed",
+        )),
+        // An approved plan is complete even when the plan agent's turn failed after it.
+        (_, Some(plan)) => Ok(Planned::Implement(plan)),
+    }
+}
+
+/// The run's result once the implementation turn has ended.
+fn implemented(turn: Result<(), CallError>) -> Result<String, CallError> {
+    match turn {
+        Ok(()) => Ok("plan approved and implemented".to_owned()),
+        Err(error) if error.code == STATUS_CANCELLED => Ok(
+            "plan approved, but the implementation was stopped: changes may be partial".to_owned(),
+        ),
+        Err(error) => Err(unfinished(
+            "plan approved, but the implementation",
+            error,
+            "changes may be partial",
+        )),
+    }
 }
 
 impl SessionRunner for PlanRunner {
@@ -193,11 +244,10 @@ impl SessionRunner for PlanRunner {
             })?;
             let key = session.to_string();
             let token = self.0.begin(&key);
-            let planned = plan_turn(runtime, session, &request, token, &cancel).await;
-            let approved = self.0.finish(&key);
-            planned?;
-            let Some(plan) = approved else {
-                return Ok("plan ready, not approved: nothing was changed".to_owned());
+            let turn = plan_turn(runtime, session, &request, token, &cancel).await;
+            let plan = match planned(turn, self.0.finish(&key))? {
+                Planned::Implement(plan) => plan,
+                Planned::Report(state) => return Ok(state.to_owned()),
             };
             let own_agent = summary(runtime, &key)
                 .await?
@@ -210,8 +260,7 @@ impl SessionRunner for PlanRunner {
                      switch with /agent to implement it"
                 ));
             }
-            implement_turn(runtime, session, &plan, &cancel).await?;
-            Ok("plan approved and implemented".to_owned())
+            implemented(implement_turn(runtime, session, &plan, &cancel).await)
         })
     }
 }
@@ -667,9 +716,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stopped_or_failed_turn_is_not_success() -> Result<(), CallError> {
+    async fn a_stopped_or_failed_turn_reports_where_the_plan_stands() -> Result<(), CallError> {
         let cancel = CancellationToken::new();
         for reason in [w::FinishReason::Cancelled, w::FinishReason::Error] {
+            let stopped = reason == w::FinishReason::Cancelled;
             let outcome = || {
                 Ok(Packet::new(h::TurnOutcome {
                     finish_reason: reason as i32,
@@ -677,17 +727,50 @@ mod tests {
                 }))
             };
             let host = TestHost::new("hya/plan");
-            host.script(turn_runner::SPAWN_SESSION_AND_RUN, outcome())?;
-            host.script(turn_runner::RUN_TURN, outcome())?;
             let context = host.context();
-            let planned = plan_turn(&context, SessionId::new(), "Plan it.", 1, &cancel).await;
-            assert!(planned.is_err(), "a {reason:?} plan turn counts as planned");
-            let implemented =
-                implement_turn(&context, SessionId::new(), "Add a retry.", &cancel).await;
-            assert!(
-                implemented.is_err(),
-                "a {reason:?} implementation counts as implemented"
+            for approved in [None, Some("Add a retry.".to_owned())] {
+                host.script(turn_runner::SPAWN_SESSION_AND_RUN, outcome())?;
+                let turn = plan_turn(&context, SessionId::new(), "Plan it.", 1, &cancel).await;
+                let state = planned(turn, approved.clone());
+                match (stopped, approved) {
+                    // A stop is the user's choice: no failure, and nothing is implemented.
+                    (true, None) => assert_eq!(
+                        state?,
+                        Planned::Report(
+                            "planning was stopped before a plan was approved: nothing was changed"
+                        )
+                    ),
+                    (true, Some(_)) => assert_eq!(
+                        state?,
+                        Planned::Report(
+                            "plan approved, but planning was stopped: nothing was changed"
+                        )
+                    ),
+                    (false, None) => assert!(
+                        matches!(&state, Err(error) if error.message
+                            == "planning did not finish (turn failed): nothing was changed"),
+                        "{state:?}"
+                    ),
+                    (false, Some(plan)) => assert_eq!(state?, Planned::Implement(plan)),
+                }
+            }
+            host.script(turn_runner::RUN_TURN, outcome())?;
+            let run = implemented(
+                implement_turn(&context, SessionId::new(), "Add a retry.", &cancel).await,
             );
+            if stopped {
+                assert_eq!(
+                    run?,
+                    "plan approved, but the implementation was stopped: changes may be partial"
+                );
+            } else {
+                assert!(
+                    matches!(&run, Err(error) if error.message
+                        == "plan approved, but the implementation did not finish (turn failed): \
+                            changes may be partial"),
+                    "{run:?}"
+                );
+            }
         }
         Ok(())
     }
