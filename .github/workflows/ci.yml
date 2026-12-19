@@ -53,6 +53,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # The SDK tools host is a bare binary without the Bun adapter that a JS sidecar needs.
+      - name: Check out the Bun adapter of the pinned SDK host
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chrono-foundry/hya
+          ref: sdk-v${{ needs.pin.outputs.sdk_version }}
+          path: hya-adapter
+          sparse-checkout: |
+            crates/hya-plugin-bun/adapter
+            packages/hya-plugin-protocol
+          persist-credentials: false
       - run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           python3 -m venv "$RUNNER_TEMP/packaging"
@@ -65,6 +76,7 @@ jobs:
           python3 scripts/prepare-bus-sdk.py --require-release
           export HYA_BIN="$PWD/.sdk-tools/hya"
           export XTASK="$PWD/.sdk-tools/xtask"
+          export HYA_BUN_ADAPTER_DIR="$PWD/hya-adapter/crates/hya-plugin-bun/adapter"
           export CARGO_TARGET_DIR="$PWD/target"
           # Self-hosted runners share ~/.bun between concurrent jobs; reuse it.
           if [ "$(bun --version 2>/dev/null)" != 1.4.2 ]; then

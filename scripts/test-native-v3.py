@@ -868,7 +868,9 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
         cfg = root / "config" / "hya"
         cfg.mkdir(parents=True)
         (root / "home").mkdir()
-        env = {key: value for key, value in os.environ.items() if not key.startswith("HYA_")}
+        # The SDK tools host ships no Bun adapter; the sidecar probe uses the caller's.
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("HYA_") or key == "HYA_BUN_ADAPTER_DIR"}
         env.update(
             HOME=str(root / "home"),
             XDG_CONFIG_HOME=str(cfg.parent),
