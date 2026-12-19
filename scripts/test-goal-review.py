@@ -105,8 +105,10 @@ with tempfile.TemporaryDirectory() as scratch:
             [hya, *command], cwd=project, env=env, text=True, capture_output=True, timeout=120)
         return result.returncode, result.stdout + result.stderr
 
+    # No bypass for `hya goal`: dont_ask denies anything that would prompt,
+    # so the worker can only report through an unprompted `goal_complete`.
     (cfg / "permissions.toml").write_text(
-        'schema_version = 1\ndefault_mode = "danger"\n'
+        'schema_version = 1\ndefault_mode = "dont_ask"\n'
         f'[projects.{json.dumps(str(project))}]\ntrust = "all"\n')
     (cfg / "config.toml").write_text('schema_version = 3\ndefault_model = "fake/model"\n')
     for package in (archive("core-agents"), archive("provider-openai"), goal):
@@ -124,7 +126,7 @@ with tempfile.TemporaryDirectory() as scratch:
             verdicts[:] = script
             unreported[:] = silent
             counts.clear()
-            code, out = cli("--bundles", "full", "--yolo", "goal", "answer.txt holds 42",
+            code, out = cli("--bundles", "full", "goal", "answer.txt holds 42",
                             "--max-iterations", "3")
             assert not errors, errors
             assert code == 0, out
