@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use hya_bundle_sdk::{AgentName, MemberId, ModelRef, OperationId, OwnerRunId, SessionId};
+use hya_bus::{AgentName, MemberId, ModelRef, OperationId, OwnerRunId, SessionId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

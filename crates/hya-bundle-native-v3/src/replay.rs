@@ -1,11 +1,11 @@
 //! Test support for byte-for-byte replay of ABI v2 reducer recordings.
 
-use hya_bundle_sdk::conversion::encode_envelope;
-use hya_bundle_sdk::dispatch::bundle::reducer::Handler;
-use hya_bundle_sdk::reducer::{Reducer, Reducers};
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::bundle as b;
-use hya_bundle_sdk::{CallError, Envelope, Event, EventSeq, Packet, SessionId};
+use hya_bus::conversion::encode_envelope;
+use hya_bus::dispatch::bundle::reducer::Handler;
+use hya_bus::reducer::{Reducer, Reducers};
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::bundle as b;
+use hya_bus::{CallError, Envelope, Event, EventSeq, Packet, SessionId};
 use serde_json::Value;
 
 /// Compare the v3 state handles and per-event tool overrides with a v2 recording.

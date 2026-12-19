@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_bundle_native_v3::testing::{Rule, TestToolContext as ToolCtx};
-use hya_bundle_sdk::{Action, SessionId};
+use hya_bus::{Action, SessionId};
 use tokio_util::sync::CancellationToken;
 
 pub fn allow(action: Action, pat: &str) -> Rule {

@@ -8,8 +8,8 @@ use crate::hashline::{
 };
 use hya_bundle_native_v3::ToolContext;
 use hya_bundle_native_v3::path::{absolutize, display_path, normalize, resolve_file};
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolError;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

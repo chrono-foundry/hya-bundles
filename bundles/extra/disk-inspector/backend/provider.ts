@@ -14,7 +14,7 @@ export function inspectorInfo(): InspectorInfo {
 
 export const initialization = {
   protocol_version: 1,
-  plugin: { id: PLUGIN_ID, version: "0.1.0", kind: "bun" },
+  plugin: { id: PLUGIN_ID, version: "0.1.1", kind: "bun" },
   tools: [],
   hooks: [],
   apis: [{ name: "info", description: "Provider identity and implemented capabilities" }],

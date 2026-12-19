@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, Packet,
     dispatch::provider::oauth::{self, Handler},
     status::STATUS_NOT_FOUND,

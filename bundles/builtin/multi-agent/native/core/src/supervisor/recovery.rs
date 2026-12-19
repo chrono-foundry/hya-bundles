@@ -3,7 +3,7 @@
 //! `runtime.restored`, after the restore turns own their root leases.
 
 use crate::runtime_types::{HostError, HostRuntime};
-use hya_bundle_sdk::{OwnerRunId, SessionId};
+use hya_bus::{OwnerRunId, SessionId};
 
 use super::team::Slot;
 use super::{Supervisor, lineage, lock};
@@ -13,7 +13,7 @@ use crate::store::{self, Recovered};
 pub(crate) struct Staged {
     root: SessionId,
     handle: String,
-    agent: hya_bundle_sdk::AgentName,
+    agent: hya_bus::AgentName,
     lease: FencedActorLease,
     pending: bool,
 }
@@ -185,10 +185,10 @@ impl Supervisor {
                 .messages
                 .iter()
                 .rev()
-                .find(|message| message.role == hya_bundle_sdk::Role::Assistant)
+                .find(|message| message.role == hya_bus::Role::Assistant)
                 .is_some_and(|message| {
-                    message.finish == Some(hya_bundle_sdk::FinishReason::Cancelled)
-                        && message.cause == Some(hya_bundle_sdk::FinishCause::Shutdown)
+                    message.finish == Some(hya_bus::FinishReason::Cancelled)
+                        && message.cause == Some(hya_bus::FinishCause::Shutdown)
                 })
             {
                 interrupted.push(handle);

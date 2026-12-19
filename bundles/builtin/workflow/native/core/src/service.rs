@@ -11,8 +11,8 @@ use crate::rpc::{
 };
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hya_bundle_native_v3::session::{ScopeCatalog, resolve_scope_catalog};
-use hya_bundle_sdk::{AgentName, OwnerRunId, SessionId};
-use hya_bundle_sdk::{CallContext, CallError, OperationId, ServiceTask, wire::SessionFence};
+use hya_bus::{AgentName, OwnerRunId, SessionId};
+use hya_bus::{CallContext, CallError, OperationId, ServiceTask, wire::SessionFence};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -154,7 +154,7 @@ impl WorkflowService {
     pub(crate) fn cached_catalog(
         &self,
         roots: WorkflowCatalogRoots,
-        bundles: &[hya_bundle_sdk::bundle::Bundle],
+        bundles: &[hya_bus::bundle::Bundle],
     ) -> Arc<WorkflowCatalog> {
         let digest = WorkflowCatalog::cache_digest(&roots, bundles);
         if let Some(hit) = self
@@ -918,7 +918,7 @@ impl WorkflowService {
             .lock()
             .map_err(|_| {
                 hya_bundle_native_v3::error(
-                    hya_bundle_sdk::status::STATUS_INTERNAL,
+                    hya_bus::status::STATUS_INTERNAL,
                     "workflow active_runs lock poisoned",
                 )
             })?

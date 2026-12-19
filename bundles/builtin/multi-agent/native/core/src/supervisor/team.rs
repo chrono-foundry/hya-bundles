@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crate::runtime_types::ResolvedModelRoute;
-use hya_bundle_sdk::{ActorClaim, AgentName, FinishCause, MemberId, SessionId};
+use hya_bus::{ActorClaim, AgentName, FinishCause, MemberId, SessionId};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -458,9 +458,7 @@ impl Drop for TeamRegistration {
 }
 
 fn now_ms() -> u64 {
-    u64::try_from(hya_bundle_sdk::now_millis())
-        .unwrap_or(0)
-        .max(1)
+    u64::try_from(hya_bus::now_millis()).unwrap_or(0).max(1)
 }
 
 impl Team {
@@ -771,7 +769,7 @@ impl Team {
     }
 
     /// The `agent_heartbeat` of `handle` at `heartbeat_ms`.
-    pub(crate) fn heartbeat(&self, handle: &str, heartbeat_ms: u64) -> hya_bundle_sdk::Event {
+    pub(crate) fn heartbeat(&self, handle: &str, heartbeat_ms: u64) -> hya_bus::Event {
         crate::model::Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
             handle: handle.to_owned(),
             heartbeat_ms,

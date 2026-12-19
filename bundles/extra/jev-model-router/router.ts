@@ -4,13 +4,12 @@
 // request chain (or session) so a conversation stays on one provider/model and
 // its prompt cache stays warm.
 //
-// hya spawns this file directly (`bun run router.ts`); no adapter is injected,
-// so it speaks the hya plugin protocol v1 itself: newline-delimited JSON-RPC 2.0
-// over stdio. stdout carries protocol frames only; diagnostics go to stderr.
+// The hya-bus process adapter handles protocol v1 framing. Diagnostics go to stderr.
 //
 // Everything is fail-open: a missing or invalid config, a Jev error or timeout,
 // or any exception leaves requests routable (unchanged, or on `default_tier`).
 
+import { ProcessBus, sendFrame } from "./hya-bus";
 import { readFileSync } from "node:fs";
 
 /** Plugin id reported on initialize: the bundle namespace (identity name segment). */
@@ -461,35 +460,21 @@ async function main(): Promise<void> {
     router = new Router(null, async () => null);
   }
 
-  const write = (frame: RpcReply, then?: () => void) => {
-    process.stdout.write(`${JSON.stringify(frame)}\n`, then);
-  };
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for await (const chunk of Bun.stdin.stream()) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let newline: number;
-    while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (line === "") continue;
-      let message: RpcMessage;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        stderrLog("ignoring a non-JSON line");
-        continue;
-      }
-      // Hooks for different sessions may overlap: answer each as it completes.
+  await new ProcessBus().serve({
+    malformed(kind) {
+      if (kind === "json") stderrLog("ignoring a non-JSON line");
+    },
+    request(message) {
+      // Hooks for different sessions may overlap. Each writes its own reply.
       void handleMessage(message, router)
         .then((frame) => {
           if (!frame) return;
           const exit = message.method === "shutdown" ? () => process.exit(0) : undefined;
-          write(frame, exit);
+          sendFrame(frame, exit);
         })
         .catch((error) => stderrLog(`unhandled: ${String(error)}`));
-    }
-  }
+    },
+  });
 }
 
 if (import.meta.main) {

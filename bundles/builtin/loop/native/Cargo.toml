@@ -1,6 +1,7 @@
 [package]
 name = "hya-loop"
-version = "0.2.5"
+build = "../../../shared/bus-build.rs"
+version = "0.2.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,8 +11,13 @@ crate-type = ["rlib", "cdylib"]
 [lints]
 workspace = true
 
+[build-dependencies]
+serde_json.workspace = true
+
 [dependencies]
-hya-bundle-sdk = { workspace = true }
+hya-bundle-loop-contract = { workspace = true }
+hya-bus = { workspace = true }
+hya-bus-transport = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
 async-trait = { workspace = true }
 hya-bundle-iteration-driver = { workspace = true }

@@ -89,7 +89,7 @@ pub fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> 
     value.get(key).and_then(|v| v.as_str())
 }
 
-use hya_bundle_sdk::{
+use hya_bus::{
     CallContext, CallError, Packet, conversion,
     dispatch::provider::oauth_host,
     status::{STATUS_DATA_LOSS, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED},
@@ -205,7 +205,7 @@ pub async fn save(
         .ok_or_else(|| missing("expires_in"))?;
     let expires_at_millis = expires_in
         .checked_mul(1000)
-        .and_then(|delta| hya_bundle_sdk::now_millis().checked_add(delta))
+        .and_then(|delta| hya_bus::now_millis().checked_add(delta))
         .ok_or(STATUS_INVALID_ARGUMENT)?;
     let account_id = json_str(&response.body, "account_id")
         .or_else(|| json_str(&response.body, "chatgpt_account_id"))
@@ -257,7 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn opaque_credential_requires_expiry_metadata() {
-        let host = hya_bundle_sdk::test_host::TestHost::new("provider");
+        let host = hya_bus::test_host::TestHost::new("provider");
         let result = save(
             &host.context(),
             22,

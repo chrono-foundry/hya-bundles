@@ -1,12 +1,12 @@
 //! Provider-side request and stream codecs built on SDK domain types.
 pub use catalog_discovery::{CatalogFailure, DiscoveredModel};
-use hya_bundle_sdk::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_bus::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use thiserror::Error;
 
-pub use hya_bundle_sdk::context::{ReasoningReplayPolicy, current_turn_start};
-pub use hya_bundle_sdk::wire::provider::RequestPurpose;
+pub use hya_bus::context::{ReasoningReplayPolicy, current_turn_start};
+pub use hya_bus::wire::provider::RequestPurpose;
 
 /// Native provider interfaces.
 pub mod abi;

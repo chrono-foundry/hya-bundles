@@ -3,8 +3,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_bundle_native_v3::testing::TestToolContext as ToolCtx;
-use hya_bundle_sdk::Action;
-use hya_bundle_sdk::ToolError;
+use hya_bus::Action;
+use hya_bus::ToolError;
 use serde_json::json;
 
 use super::common::{TempDirGuard, allow, ctx_with, deny, tempdir};

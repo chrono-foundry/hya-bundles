@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::NetworkCall;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hya_bundle_native_v3::permission;
-use hya_bundle_sdk::{Action, Resource, ToolError};
+use hya_bus::{Action, Resource, ToolError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

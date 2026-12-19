@@ -4,6 +4,33 @@ This repository publishes the first-party, extra, and example bundles indexed
 by the official Hya registry. Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
+## Authoring with hya-bus
+
+Choose the interface that corresponds to the bundle manifest.
+
+- Native bundles import `hya_bus` for registration, host calls and routing.
+  Keep Native ABI v3 as the library boundary. Only
+  [hya-bus-transport](crates/hya-bus-transport/src/lib.rs) depends directly
+  on the wire crate for media constants, decoding and the service model stream.
+  Ordinary host calls and broadcast hooks do not need a capability directory.
+- JavaScript processes use [ProcessBus](bundles/shared/hya-bus-process/README.md)
+  over the host's process v1 JSON-RPC protocol. Source packages carry a copy
+  of the adapter as an asset. The Anthropic build inlines it.
+- Resource, agent, command, TUI and MCP-only bundles use the declarative
+  manifest. These have no backend entry to register or extra process to start.
+
+The [Loop driver](tests/hya-bus/loop-evaluator/README.md) optionally discovers
+providers through interface 16. Authorize the caller, provider, operation,
+revision and schema digest explicitly. Only grant a provider access to
+transcripts it is allowed to read. An absent route preserves the existing
+hook or model path. After dispatch, a failed invocation cannot trigger a
+second delivery. Loop keeps its fail-open stop check.
+
+The [Goal driver](bundles/builtin/goal/bundle.yaml) has its own reviewer agent.
+The worker reports completion with `goal_complete`. The reviewer receives the
+goal and the worker's report and checks the available evidence. The complete
+session transcript stays out of the review request.
+
 ## Building the Native ABI v3 workspace
 
 Every official native bundle targets Native ABI v3 only; packaging rejects any
@@ -19,8 +46,13 @@ export HYA_BIN=/path/to/hya/target/debug/hya
 XTASK=/path/to/hya/target/debug/xtask
 bash scripts/setup-abi-sdk.sh --host /path/to/hya --xtask "$XTASK" \
   --target "$(rustc -vV | sed -n 's/^host: //p')" --out sdk
+python3 scripts/prepare-bus-sdk.py --require-release
 python3 scripts/package.py "$XTASK" portable dist
 python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
+python3 scripts/check-bus.py dist
+python3 scripts/test-process-bundles.py dist
+python3 scripts/test-bus-drivers.py /path/to/hya dist "$(mktemp -d)"
+python3 scripts/test-goal-review.py "$HYA_BIN" dist
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 ```
 
@@ -31,6 +63,35 @@ The pinned host's `bundle verify --conformance` exercises its dedicated ABI
 fixture, which exports a tool named `conformance`, a service, a diagnostic
 stream, and the SessionStore grant. The shipped bundles use package verification
 and the real-host suite to exercise their own interfaces.
+
+### SDK compatibility
+
+Production builds require SDK layout 4, the packaged `hya-bus` crate and
+both `binary_driver` and `bus_attachments` in `sdk_features`. `json_driver` is
+optional. The [packaged driver checks](tests/hya-bus/README.md) exercise
+Loop with both small and large messages. Direct binary calls and ordinary
+driver invocations must succeed with a grant, return a missing provider or
+use the configured default after revocation, then succeed again after
+reauthorization. The separate Goal check runs the CLI and session API
+against its own reviewer.
+
+The JavaScript check needs 7-Zip and Bun. It extracts each process into its
+own directory before exercising the installed adapter and reverse calls.
+
+The compatibility job tests older SDKs separately. The released 0.67.0 SDK
+uses layout 3 without the directory. Some experimental layout 3 archives
+already include the facade. For SDKs without it the setup script generates
+a local re-export of the original SDK inside the unpacked build directory.
+The import path stays the same and directory calls remain disabled.
+Use the original archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
+The prepared legacy build directory contains an extra crate and cannot be
+used as a pristine `HYA_ABI_SDK_DIR`. Keep separate Cargo target directories
+when comparing SDKs that share package versions.
+
+Run `scripts/check-bus.py` after both package builds in a single-target output
+directory. It matches package IDs, runtime kinds, source directories and
+versions to the manifests, checks native dependencies and process assets,
+and includes all declarative bundles.
 
 ### Multi-agent stream governor defaults
 

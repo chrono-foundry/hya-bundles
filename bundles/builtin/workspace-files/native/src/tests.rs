@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
-use hya_bundle_sdk::dispatch::host::catalog_reader;
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::host as h;
+use hya_bus::dispatch::host::catalog_reader;
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::host as h;
 
 use super::*;
 use bundle_api::Handler as _;

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { createInterface } from "node:readline";
+import { ProcessBus, sendFrame } from "./hya-bus";
 import vm from "node:vm";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 
@@ -171,7 +171,7 @@ export function buildJevRequest(config: JudgeConfig, input: ClassifyInput): Reco
         for (const text of question.criteria) string(text, `question ${id}.criteria`);
         return [id, question];
       default:
-        throw new Error(`question ${id}: unknown type ${question.type}`);
+        throw new Error(`question ${id}: unknown type ${(question as { type: unknown }).type}`);
     }
   }));
   return { model: config.model, state: input.state, questions };
@@ -293,7 +293,7 @@ export async function runAgent(input: AgentInput, host: Host, signal: AbortSigna
       result.result = parseAgentResult(result.report, input.result);
       return result;
     }
-    if (metadata.running.some((entry) => entry.handle === result.handle && entry.state === "stopped_by_user")) {
+    if (metadata.running.some((entry: { handle: string; state: string }) => entry.handle === result.handle && entry.state === "stopped_by_user")) {
       result.status = "cancelled";
       return result;
     }
@@ -1126,20 +1126,19 @@ async function main(): Promise<void> {
     judgeError = `Invalid judge config: ${message(error)}`;
     process.stderr.write(`orchestrator: ${judgeError}\n`);
   }
-  const write = (frame: Record<string, unknown>) => { process.stdout.write(JSON.stringify(frame) + "\n"); };
-  const cap = new CapabilityClient(write);
+  const cap = new CapabilityClient(sendFrame);
   const active = new Set<Promise<void>>();
   let closing = false;
   const handle = async (frame: Frame) => {
-    const respond = (result: unknown) => write({ jsonrpc: "2.0", id: frame.id, result });
-    const error = (code: number, message: string) => write({ jsonrpc: "2.0", id: frame.id, error: { code, message } });
+    const respond = (result: unknown) => sendFrame({ jsonrpc: "2.0", id: frame.id, result });
+    const error = (code: number, message: string) => sendFrame({ jsonrpc: "2.0", id: frame.id, error: { code, message } });
     if (frame.id === undefined || frame.id === null) return;
     switch (frame.method) {
       case "initialize": respond(initializeResult(personality, { multiAgent })); return;
       case "shutdown":
         closing = true;
         await Promise.all(active);
-        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: {} }) + "\n", () => process.exit(0));
+        sendFrame({ jsonrpc: "2.0", id: frame.id, result: {} }, () => process.exit(0));
         return;
       case "tool/call": {
         const p = frame.params;
@@ -1162,24 +1161,23 @@ async function main(): Promise<void> {
       default: error(-32601, `Unknown method: ${frame.method}`);
     }
   };
-  const reader = createInterface({ input: process.stdin, terminal: false });
-  for await (const line of reader) {
-    if (!line.trim()) continue;
-    let frame: Frame;
-    try { frame = JSON.parse(line); }
-    catch { process.stderr.write("orchestrator: ignoring a non-JSON line\n"); continue; }
-    if (!record(frame)) continue;
-    if (cap.accept(frame)) continue;
-    if (closing) continue;
-    const pending = handle(frame).catch((error) => {
-      process.stderr.write(`orchestrator: ${message(error)}\n`);
-      if (frame.id !== undefined && frame.id !== null) write({ jsonrpc: "2.0", id: frame.id, error: { code: -32603, message: message(error) } });
-    });
-    if (frame.method !== "shutdown") {
-      active.add(pending);
-      void pending.finally(() => active.delete(pending));
-    }
-  }
+  await new ProcessBus().serve({
+    malformed(kind) {
+      if (kind === "json") process.stderr.write("orchestrator: ignoring a non-JSON line\n");
+    },
+    response(frame) { cap.accept(frame); },
+    request(frame) {
+      if (closing) return;
+      const pending = handle(frame).catch((error) => {
+        process.stderr.write(`orchestrator: ${message(error)}\n`);
+        if (frame.id !== undefined && frame.id !== null) sendFrame({ jsonrpc: "2.0", id: frame.id, error: { code: -32603, message: message(error) } });
+      });
+      if (frame.method !== "shutdown") {
+        active.add(pending);
+        void pending.finally(() => active.delete(pending));
+      }
+    },
+  });
   await Promise.all(active);
 }
 if (!isMainThread) void runVMWorker().catch((error) => parentPort!.postMessage({ type: "failed", error: located(error) }));

@@ -2,11 +2,11 @@
 
 pub use hya_multi_agent_core::*;
 
-hya_bundle_sdk::export_native_bundle_v3!(MultiAgent, id = "hya/multi-agent", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(MultiAgent, id = "hya/multi-agent", version = "0.2.7");
 
 #[cfg(test)]
 mod tests {
-    use hya_bundle_sdk::{BundleAuthor, wire::handshake::registration::Descriptor};
+    use hya_bus::{BundleAuthor, wire::handshake::registration::Descriptor};
 
     #[test]
     fn cdylib_registers_multi_agent_extensions() {

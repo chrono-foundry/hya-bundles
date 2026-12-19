@@ -2,10 +2,10 @@
 //! `send` and `list_channel` (`report` and `wait` belong to `hya/multi-agent`).
 
 use hya_bundle_native_v3::{arguments, error, output};
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest};
-use hya_bundle_sdk::wire::bundle as b;
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet, SessionId};
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::tools::{Tool, ToolOutput, ToolRequest};
+use hya_bus::wire::bundle as b;
+use hya_bus::{AttachmentData, CallContext, CallError, Packet, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -111,7 +111,7 @@ async fn default_endpoint(
     }
     match crate::model::scope::parent_path(&from) {
         Some(parent) => Ok((MailEndpoint::Handle(parent.to_string()), MailKind::Message)),
-        None => Err(hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+        None => Err(hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT,
             "no default channel: you neither lead a unit nor report to one; address a channel explicitly with `#channel` or a peer handle"
                 .to_string(),
         )),
@@ -153,7 +153,7 @@ async fn send(
     .await?;
     let receipt: Receipt = serde_json::from_value(reply).map_err(|err| {
         error(
-            hya_bundle_sdk::status::STATUS_INTERNAL,
+            hya_bus::status::STATUS_INTERNAL,
             format!("send receipt: {err}"),
         )
     })?;

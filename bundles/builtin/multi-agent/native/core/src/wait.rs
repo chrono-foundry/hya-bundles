@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use crate::tool_context::obj_schema;
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::{SessionId, ToolSchema};
+use hya_bus::ToolError;
+use hya_bus::{SessionId, ToolSchema};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -867,7 +867,7 @@ mod tests {
         assert_eq!(result["title"], "wait: members");
         let output = result["output"].as_str().unwrap();
         assert!(output.starts_with("Subagents finished."));
-        assert!(hya_bundle_sdk::context::tool_result_text(&result).contains(notice));
+        assert!(hya_bus::context::tool_result_text(&result).contains(notice));
         assert_eq!(
             result["metadata"]["mail"],
             json!([{"from": "harness", "chars": notice.chars().count()}])

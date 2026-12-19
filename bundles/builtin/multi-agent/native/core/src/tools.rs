@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::tool_context::obj_schema;
 use crate::tool_context::{Tool, ToolCtx};
 use async_trait::async_trait;
-use hya_bundle_sdk::ToolError;
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolError;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

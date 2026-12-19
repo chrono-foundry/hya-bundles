@@ -1,7 +1,7 @@
 //! Tool-result image attachment checks every image-capable protocol runs:
 //! images go only on the request right after their call, bounded to 2 MiB.
 
-use hya_bundle_sdk::{
+use hya_bus::{
     AgentName, Message, MessageId, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState,
 };
 use hya_provider_openai_core::codec::{CompletionRequest, Protocol};

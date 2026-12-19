@@ -1,30 +1,14 @@
-import { createInterface } from "node:readline";
+import { ProcessBus, flushFrame } from "../hya-bus";
 import { dispatch } from "./provider";
 
 /** Stdout is exclusively NDJSON JSON-RPC; diagnostics belong on stderr. */
 export async function serve(): Promise<void> {
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  try {
-    for await (const line of input) {
-      let message: unknown;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        await write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-        continue;
-      }
+  await new ProcessBus().serve({
+    async request(message) {
       const result = dispatch(message);
-      if (result.frame !== undefined) await write(result.frame);
-      if (result.shutdown) break;
-    }
-  } finally {
-    input.close();
-  }
-}
-
-function write(frame: unknown): Promise<void> {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(`${JSON.stringify(frame)}\n`, (error) => error ? reject(error) : resolve());
+      if (result.frame !== undefined) await flushFrame(result.frame);
+      return result.shutdown;
+    },
   });
 }
 

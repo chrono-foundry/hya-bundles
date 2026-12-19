@@ -12,12 +12,12 @@ use crate::runtime_types::{
     NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput, ToolVisibilityInput,
     ToolVisibilityOutcome,
 };
-use hya_bundle_sdk::{Envelope, Event, FinishReason, Role, SessionId};
+use hya_bus::{Envelope, Event, FinishReason, Role, SessionId};
 
-use hya_bundle_sdk::conversion::json;
-use hya_bundle_sdk::dispatch::host::session_store;
-use hya_bundle_sdk::wire::host as h;
-use hya_bundle_sdk::{CallContext, CallError, Packet, ToolCallId};
+use hya_bus::conversion::json;
+use hya_bus::dispatch::host::session_store;
+use hya_bus::wire::host as h;
+use hya_bus::{CallContext, CallError, Packet, ToolCallId};
 
 pub(crate) const COMMIT_HANDLE: u64 = 11;
 use crate::governor::MAX_SUBAGENT_DEPTH;

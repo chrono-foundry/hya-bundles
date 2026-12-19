@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
 use crate::runtime_types::{HostError, HostRuntime, TurnStatus};
-use hya_bundle_sdk::{ActorClaim, Envelope, FinishCause, MessageId, OwnerRunId, SessionId};
+use hya_bus::{ActorClaim, Envelope, FinishCause, MessageId, OwnerRunId, SessionId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -144,7 +144,7 @@ pub struct Supervisor {
     recovered: Mutex<Vec<recovery::Staged>>,
     wait_stalls: Mutex<HashMap<(SessionId, SessionId), WaitStall>>,
     /// The acknowledgement of each `wait` invocation in flight.
-    wait_acks: Mutex<HashMap<(SessionId, hya_bundle_sdk::ToolCallId), WaitAck>>,
+    wait_acks: Mutex<HashMap<(SessionId, hya_bus::ToolCallId), WaitAck>>,
     /// Handles Workflow released, by team root.
     released: Mutex<HashMap<SessionId, Vec<String>>>,
     /// Team roots whose wake signal changed, for [`Self::publish_wakes`].
@@ -488,7 +488,7 @@ impl Supervisor {
     }
 
     fn route(&self, envelope: &Envelope) {
-        if let hya_bundle_sdk::Event::Extension {
+        if let hya_bus::Event::Extension {
             session,
             bundle,
             kind,

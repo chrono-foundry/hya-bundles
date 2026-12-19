@@ -54,16 +54,16 @@ pub use uri::{ChannelUriSchemaHandler, parse_channel_uri};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hya_bundle_native_v3::error;
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::bundle::{
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::bundle::{
     bundle_api, commit_observer, hook as hook_api, reducer, service as service_api, tool,
     uri_handler,
 };
-use hya_bundle_sdk::dispatch::host::turn_runner;
-use hya_bundle_sdk::reducer::Reducers;
-use hya_bundle_sdk::status::*;
-use hya_bundle_sdk::tools::Tools;
-use hya_bundle_sdk::wire::{
+use hya_bus::dispatch::host::turn_runner;
+use hya_bus::reducer::Reducers;
+use hya_bus::status::*;
+use hya_bus::tools::Tools;
+use hya_bus::wire::{
     self as w, bundle as b,
     handshake::{
         Concurrency, ConduitDeclaration, DescribeResponse, Export, Registration,
@@ -72,7 +72,7 @@ use hya_bundle_sdk::wire::{
     host as h,
     stream::HookObservation,
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, CallContext, CallError, Event, NegotiateContext, Packet, Router,
     ServiceTask,
 };
@@ -220,13 +220,11 @@ impl BundleAuthor for AgentChannels {
                 "BundleStorage",
                 "EventBus",
             ]
-            .map(
-                |name| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
-                    interface: format!("hya.native.v3.host.{name}"),
-                    min_revision: 1,
-                    min_host_release: None,
-                },
-            )
+            .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
+                interface: format!("hya.native.v3.host.{name}"),
+                min_revision: 1,
+                min_host_release: None,
+            })
             .into(),
             exports: vec![
                 Export {
@@ -277,9 +275,9 @@ impl BundleAuthor for AgentChannels {
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.tools);
         Reducers::register(router, |bundle| &bundle.reducers);
-        hya_bundle_sdk::register_interface!(router, bundle_api);
-        hya_bundle_sdk::register_interface!(router, hook_api);
-        hya_bundle_sdk::register_interface!(router, service_api);
+        hya_bus::register_interface!(router, bundle_api);
+        hya_bus::register_interface!(router, hook_api);
+        hya_bus::register_interface!(router, service_api);
         router.register(uri_handler::ID, |bundle, ctx, req, packet| {
             Box::pin(uri_handler::dispatch(
                 &bundle.uri,
@@ -355,44 +353,41 @@ impl service_api::Handler<CallContext<'_>, AttachmentData> for AgentChannels {
     ) -> Reply<w::Empty> {
         let id = *self.conduit.get().ok_or(STATUS_FAILED_PRECONDITION)?;
         let hook = self.hook.clone();
-        let task =
-            host.spawn_service(move |host| {
-                Box::pin(async move {
-                    let conduit = host.conduit(id)?;
-                    loop {
-                        let records = tokio::select! {
-                            () = host.cancellation().cancelled() => return Ok(()),
-                            records = conduit.read(0, 32) => records?,
+        let task = host.spawn_service(move |host| {
+            Box::pin(async move {
+                let conduit = host.conduit(id)?;
+                loop {
+                    let records = tokio::select! {
+                        () = host.cancellation().cancelled() => return Ok(()),
+                        records = conduit.read(0, 32) => records?,
+                    };
+                    for record in records {
+                        let observation = hya_bus_transport::decode_message::<HookObservation>(
+                            &record.payload,
+                            host.encoding() as u32,
+                        )?;
+                        let Some(session) = observation.session else {
+                            continue;
                         };
-                        for record in records {
-                            let observation = hya_native_v3_wire::rpc::decode_message::<
-                                HookObservation,
-                            >(
-                                &record.payload, host.encoding() as u32
-                            )?;
-                            let Some(session) = observation.session else {
-                                continue;
-                            };
-                            let session = rpc::parse_session(&session)?;
-                            let status = host
-                                .host()
-                                .call(
-                                    turn_runner::TURN_STATUS,
-                                    Packet::new(w::SessionRef {
-                                        session: session.to_string(),
-                                    }),
-                                )
-                                .await;
-                            if !status
-                                .is_ok_and(|reply| reply.message.state() == h::TurnState::Running)
-                            {
-                                hook.clear(session);
-                                team_contract::clear_policy(host, session).await;
-                            }
+                        let session = rpc::parse_session(&session)?;
+                        let status = host
+                            .host()
+                            .call(
+                                turn_runner::TURN_STATUS,
+                                Packet::new(w::SessionRef {
+                                    session: session.to_string(),
+                                }),
+                            )
+                            .await;
+                        if !status.is_ok_and(|reply| reply.message.state() == h::TurnState::Running)
+                        {
+                            hook.clear(session);
+                            team_contract::clear_policy(host, session).await;
                         }
                     }
-                })
-            })?;
+                }
+            })
+        })?;
         *self
             .observer
             .lock()

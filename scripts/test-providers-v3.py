@@ -17,6 +17,8 @@ from threading import Thread
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from turn_wait import wait_turn
+
 PROVIDERS = {
     "anthropic": ("anthropic", "claude-opus-4-6"),
     "google": ("google", "gemini-3-pro"),
@@ -40,6 +42,10 @@ def api(base, path, body):
     request = Request(base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urlopen(request, timeout=55) as response:
         return json.load(response)
+
+
+def wait_provider_turn(base, route, expected="TURN_STATE_FINISHED"):
+    return wait_turn(base + route, 45_000, http_timeout=55, expected=expected)
 
 
 def frames(name, call):
@@ -522,24 +528,21 @@ def main():
                     route = f"/v2/sessions/{session}/turns"
                     if name == "chatgpt":
                         turn = api(base, route, {"prompt": {"text": "Read proof.txt before answering."}})["turn"]
-                        result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
-                        assert result["state"] == "TURN_STATE_FINISHED", result
+                        wait_provider_turn(base, f"{route}/{turn['id']}")
                         assert len(requests.get(name, [])) == 2, requests
                         assert "proof of local tool execution" in json.dumps(requests[name][1]), requests[name][1]
                         print("PASS chatgpt: namespaced tool call round trip over chunked SSE", flush=True)
                         continue
                     for prompt in ("Read proof.txt before answering.", "Continue with a second turn."):
                         turn = api(base, route, {"prompt": {"text": prompt}})["turn"]
-                        result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
-                        assert result["state"] == "TURN_STATE_FINISHED", result
+                        wait_provider_turn(base, f"{route}/{turn['id']}")
                     assert len(requests.get(name, [])) >= 3, requests
                     assert "proof of local tool execution" in json.dumps(requests[name][1]), requests[name][1]
                     compact = api(base, f"/v2/sessions/{session}/compact", {})
                     assert compact["compactedUntilSeq"], compact
                     previous = len(requests[name])
                     turn = api(base, route, {"prompt": {"text": "Continue after compaction."}})["turn"]
-                    result = api(base, f"{route}/{turn['id']}/wait", {"timeoutMs": "45000"})
-                    assert result["state"] == "TURN_STATE_FINISHED", result
+                    wait_provider_turn(base, f"{route}/{turn['id']}")
                     assert len(requests[name]) > previous, requests[name]
                     if args.compaction_archive and name in ("openai", "grok"):
                         assert compact["strategy"] == "native", compact
@@ -555,8 +558,7 @@ def main():
                 })["session"]["id"]
                 sdk_route = f"/v2/sessions/{sdk_session}/turns"
                 sdk_turn = api(base, sdk_route, {"prompt": {"text": "Read alpha.txt and beta.txt."}})["turn"]
-                sdk_result = api(base, f"{sdk_route}/{sdk_turn['id']}/wait", {"timeoutMs": "45000"})
-                assert sdk_result["state"] == "TURN_STATE_FINISHED", sdk_result
+                wait_provider_turn(base, f"{sdk_route}/{sdk_turn['id']}")
                 sdk_recorded = json.loads(sdk_verify.read_text())
                 assert "alpha-sdk-proof" in sdk_recorded["toolu_sdk_a"], sdk_recorded
                 assert "beta-sdk-proof" not in sdk_recorded["toolu_sdk_a"], sdk_recorded
@@ -577,8 +579,7 @@ def main():
                     ("Chat done fixture", "TURN_STATE_FINISHED"),
                     ("Chat malformed fixture", "TURN_STATE_FAILED"),
                 ]:
-                    result = api(base, f"{chat_turn(prompt)}/wait", {"timeoutMs": "45000"})
-                    assert result["state"] == state, result
+                    wait_provider_turn(base, chat_turn(prompt), state)
                 # EOF without [DONE] is an interrupted stream: the host retries the
                 # round with backoff instead of finishing the turn.
                 turn = chat_turn("Chat empty fixture")
@@ -592,8 +593,7 @@ def main():
                     time.sleep(0.1)
                 assert empty_attempts() >= 2, requests.get("chat")
                 api(base, f"{turn}/cancel", {})
-                result = api(base, f"{turn}/wait", {"timeoutMs": "45000"})
-                assert result["state"] == "TURN_STATE_CANCELLED", result
+                wait_provider_turn(base, turn, "TURN_STATE_CANCELLED")
                 print("PASS built-in Chat: DONE completes, malformed JSON fails, EOF without DONE is retried",
                       flush=True)
 

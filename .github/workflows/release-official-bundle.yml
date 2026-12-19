@@ -36,6 +36,8 @@ jobs:
       attestations: write
     env:
       RUSTUP_TOOLCHAIN: ${{ needs.pin.outputs.rust_toolchain }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -63,29 +65,35 @@ jobs:
           path: hya-host
           persist-credentials: false
       - name: Set up packaging tools
-        env:
-          MODE: ${{ matrix.mode }}
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           python3 -m venv "$RUNNER_TEMP/packaging"
           "$RUNNER_TEMP/packaging/bin/pip" install PyYAML==6.0.3
           echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
-          if [[ "$MODE" == portable ]]; then
-            cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
-          else
-            cargo fetch --locked --manifest-path hya-host/Cargo.toml
-            cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
-          fi
+          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
       - name: Pack and inventory release assets
         env:
           TARGET: ${{ matrix.target }}
           MODE: ${{ matrix.mode }}
         run: |
           xtask="$PWD/hya-host/target/debug/xtask"
+          export HYA_BIN="$PWD/hya-host/target/debug/hya"
           mkdir dist
+          # Validate the host pin before any lane can attest an artifact.
+          sdk_target="$TARGET"
+          if [[ "$MODE" == portable ]]; then
+            sdk_target="$(rustc -vV | sed -n 's/^host: //p')"
+          fi
+          bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" --target "$sdk_target" --out sdk
+          python3 scripts/prepare-bus-sdk.py --require-release
           if [[ "$MODE" == native ]]; then
-            bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" --target "$TARGET" --out sdk
             python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
+            python3 scripts/test-bus-drivers.py hya-host dist "$RUNNER_TEMP/loop-bus"
+            # This lane only packs native archives. Keep the review fixture outside dist.
+            review=$(mktemp -d "$RUNNER_TEMP/goal-review.XXXXXXXX")
+            "$HYA_BIN" bundle pack bundles/builtin/core-agents "$review/hya--core-agents-any.hyabundle"
+            ln -s "$PWD"/dist/hya--{provider-openai,goal}-*.hyabundle "$review/"
+            python3 scripts/test-goal-review.py "$HYA_BIN" "$review"
             cp sdk/hya-abi-v3-sdk-*.tar.gz dist/
           else
             # Self-hosted runners share ~/.bun between concurrent jobs; reuse it.
@@ -93,9 +101,8 @@ jobs:
               curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
             fi
             export PATH="$HOME/.bun/bin:$PATH"
-            export HYA_BIN="$PWD/hya-host/target/debug/hya"
             python3 scripts/package.py "$xtask" portable dist
-            "$HYA_BIN" bundle verify --strict --protocol-smoke dist/hya--provider-anthropic-any.hyabundle
+            python3 scripts/test-process-bundles.py dist
           fi
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         id: attest

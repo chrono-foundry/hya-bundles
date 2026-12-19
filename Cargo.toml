@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-exclude = [".abi-sdk-v3/crates/hya-bundle-sdk", ".abi-sdk-v3/crates/hya-native-v3-wire"]
+exclude = [".abi-sdk-v3"]
 members = [
     "crates/hya-bundle-native-v3",
+    "crates/hya-bus-transport",
     "bundles/builtin/agent-channels/native",
     "bundles/builtin/agent-channels/native/core",
     "bundles/builtin/coding-extras/native",
@@ -28,6 +29,7 @@ members = [
     "bundles/examples/cli-driver-example/native",
     "bundles/examples/mini-agents/native",
     "bundles/shared/file-diff",
+    "bundles/shared/loop-contract",
     "bundles/shared/iteration-driver",
     "bundles/shared/team-contract",
 ]
@@ -38,8 +40,10 @@ rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+hya-bus-transport = { path = "crates/hya-bus-transport" }
 hya-bundle-native-v3 = { path = "crates/hya-bundle-native-v3" }
-hya-bundle-sdk = { path = ".abi-sdk-v3/crates/hya-bundle-sdk" }
+hya-bus = { path = ".abi-sdk-v3/crates/hya-bus" }
+hya-bundle-loop-contract = { path = "bundles/shared/loop-contract" }
 hya-native-v3-wire = { path = ".abi-sdk-v3/crates/hya-native-v3-wire" }
 hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
 hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }

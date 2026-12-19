@@ -5,14 +5,14 @@ pub mod events;
 mod ladder;
 mod reducer;
 
-use hya_bundle_sdk::dispatch::bundle::{reducer as reducer_api, rewriter};
-use hya_bundle_sdk::reducer::Reducers;
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::wire::{
+use hya_bus::dispatch::bundle::{reducer as reducer_api, rewriter};
+use hya_bus::reducer::Reducers;
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::wire::{
     bundle as b,
     handshake::{Concurrency, DescribeResponse, Export, Registration, registration},
 };
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
 use events::BUNDLE_COMPACTION;
 pub use reducer::{CompactionProjectionReducer, CompactionReducerState, LastEvictionSummary};
@@ -39,7 +39,7 @@ impl BundleAuthor for Compaction {
                 ("RewriteHost", 2),
             ]
             .map(
-                |(name, min_revision)| hya_bundle_sdk::wire::handshake::InterfaceRequirement {
+                |(name, min_revision)| hya_bus::wire::handshake::InterfaceRequirement {
                     interface: format!("hya.native.v3.host.{name}"),
                     min_revision,
                     min_host_release: None,
@@ -68,7 +68,7 @@ impl BundleAuthor for Compaction {
     }
 
     fn route(router: &mut Router<Self>) {
-        hya_bundle_sdk::register_interface!(router, rewriter);
+        hya_bus::register_interface!(router, rewriter);
         Reducers::register(router, |bundle| &bundle.reducers);
     }
 }
@@ -97,4 +97,4 @@ impl rewriter::Handler<CallContext<'_>, AttachmentData> for Compaction {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Compaction, id = "hya/compaction", version = "0.2.5");
+hya_bus::export_native_bundle_v3!(Compaction, id = "hya/compaction", version = "0.2.6");

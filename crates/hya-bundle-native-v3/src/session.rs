@@ -1,19 +1,30 @@
 //! Typed RPCs shared by consumers of native session and model services.
 
-use hya_bundle_sdk::bundle::Bundle;
-use hya_bundle_sdk::conversion::{
-    decode_body, decode_bundle, encode_event, encode_message, json, model,
-};
-use hya_bundle_sdk::dispatch::host::{
+use hya_bus::bundle::Bundle;
+use hya_bus::conversion::{decode_body, decode_bundle, encode_event, encode_message, json, model};
+use hya_bus::dispatch::host::{
     catalog_reader, event_bus, extension_registry, model_caller, session_store,
 };
-use hya_bundle_sdk::status::STATUS_INTERNAL;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{
+use hya_bus::status::STATUS_INTERNAL;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{
     AttachmentData, CallContext, CallError, Event, Message, MessageId, ModelRef, Packet, Part,
     PartId, SessionId,
 };
 use serde_json::Value;
+
+/// Read a verifier's final JSON object, optionally in a Markdown fence.
+/// A quoted result followed by more commentary is not a verdict. The parser
+/// must consume the whole candidate, including any nested objects.
+pub fn parse_final_verdict<T>(reply: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let text = reply.trim_end();
+    let text = text.strip_suffix("```").unwrap_or(text).trim_end();
+    if !text.ends_with('}') {
+        return None;
+    }
+    text.rmatch_indices('{')
+        .find_map(|(start, _)| parse(&text[start..]))
+}
 
 /// Get prepared bundle resources from the scoped catalog.
 pub async fn get_bundle(host: &CallContext<'_>, id: &str) -> Result<Option<Bundle>, CallError> {
@@ -190,7 +201,7 @@ fn stale_bundle_error(id: &str, present: bool) -> CallError {
     } else {
         format!("prepared bundle {id} is unavailable in this scope")
     };
-    crate::error(hya_bundle_sdk::status::STATUS_NOT_FOUND, message)
+    crate::error(hya_bus::status::STATUS_NOT_FOUND, message)
 }
 
 /// Fetch one scope's prepared catalog across all pages.
@@ -255,7 +266,7 @@ pub async fn extension_projection(
     host: &CallContext<'_>,
     session: SessionId,
     observed: &[&str],
-) -> Result<hya_bundle_sdk::Projection, CallError> {
+) -> Result<hya_bus::Projection, CallError> {
     let mut reply = host
         .host()
         .call(
@@ -271,7 +282,7 @@ pub async fn extension_projection(
         )
         .await?;
     let view = reply.message.projection.take().ok_or(STATUS_INTERNAL)?;
-    hya_bundle_sdk::conversion::decode_projection(&reply, view, host.encoding())
+    hya_bus::conversion::decode_projection(&reply, view, host.encoding())
 }
 
 /// Call another bundle through the host's ABI-independent routing.
@@ -310,7 +321,7 @@ pub async fn invoke_bundle_api(
 #[cfg(test)]
 mod stale_bundle_tests {
     use super::stale_bundle_error;
-    use hya_bundle_sdk::status::STATUS_NOT_FOUND;
+    use hya_bus::status::STATUS_NOT_FOUND;
 
     #[test]
     fn digest_mismatch_names_the_upgrade_and_the_recovery() {

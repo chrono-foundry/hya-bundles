@@ -1,7 +1,7 @@
 //! The Grok Build CLI chat proxy protocol: the Responses wire with
 //! encrypted reasoning and Grok session headers.
 
-use hya_bundle_sdk::{MessageId, SessionId};
+use hya_bus::{MessageId, SessionId};
 use hya_provider_openai_core::codec::catalog_discovery::{LABEL_KEYS, RowShape, parse_rows};
 use hya_provider_openai_core::codec::{
     CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, MessageContext,
@@ -110,7 +110,7 @@ impl Protocol for GrokBuildProtocol {
 
     fn encode_message(
         &self,
-        message: &hya_bundle_sdk::Message,
+        message: &hya_bus::Message,
         context: &MessageContext<'_>,
     ) -> Result<MessageRows, ProviderError> {
         OpenAiResponsesProtocol.encode_message(message, context)

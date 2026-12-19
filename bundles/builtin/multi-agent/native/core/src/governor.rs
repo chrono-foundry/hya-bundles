@@ -1,8 +1,8 @@
 //! Team budgets and the host-native depth-tiered stream policy.
 
 use crate::runtime_types::HostError;
-use hya_bundle_sdk::wire::host::{ConfigureRequest, StreamTier};
-use hya_bundle_sdk::{CallContext, CallError};
+use hya_bus::wire::host::{ConfigureRequest, StreamTier};
+use hya_bus::{CallContext, CallError};
 
 /// Hardcoded subagent recursion depth limit (ADR-0015): root -> child -> grandchild.
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;

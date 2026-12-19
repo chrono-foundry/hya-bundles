@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use hya_bundle_native_v3::path::{display_path, resolve_file};
 use hya_bundle_native_v3::testing::TestToolContext;
-use hya_bundle_sdk::dispatch::host::tool_host;
-use hya_bundle_sdk::wire::host as h;
-use hya_bundle_sdk::{Action, Packet, Resource, ToolError};
+use hya_bus::dispatch::host::tool_host;
+use hya_bus::wire::host as h;
+use hya_bus::{Action, Packet, Resource, ToolError};
 use serde_json::Value;
 
 use crate::{EDIT, GREP, HashlineTools, READ, WRITE, assert_external_directory};
@@ -47,7 +47,7 @@ impl Registry {
 }
 
 impl Tool {
-    fn schema(&self) -> hya_bundle_sdk::ToolSchema {
+    fn schema(&self) -> hya_bus::ToolSchema {
         match self.handle {
             READ => self.tools.read.schema(),
             WRITE => self.tools.write.schema(),
@@ -107,7 +107,7 @@ pub(super) fn script_normalizer(
         test.host
             .script(
                 tool_host::APPLY_EFFECTS,
-                Err(hya_bundle_sdk::status::STATUS_UNAVAILABLE.into()),
+                Err(hya_bus::status::STATUS_UNAVAILABLE.into()),
             )
             .map_err(|err| ToolError::Other(err.to_string()))?;
     }

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hya_bundle_native_v3::{bundle_config, error as call_error};
-use hya_bundle_sdk::{CallContext, CallError, status::STATUS_INVALID_ARGUMENT};
+use hya_bus::{CallContext, CallError, status::STATUS_INVALID_ARGUMENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

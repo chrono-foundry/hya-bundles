@@ -1,6 +1,6 @@
 [package]
 name = "hya-workflow-core"
-version = "0.2.5"
+version = "0.2.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

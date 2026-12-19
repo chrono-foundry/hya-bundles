@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_bundle_sdk::CallError;
+use hya_bus::CallError;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -163,7 +163,7 @@ impl IterationGate for LoopGate<'_> {
         };
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => Err(hya_bus::status::STATUS_CANCELLED.into()),
             result = judgment => result,
         }
     }

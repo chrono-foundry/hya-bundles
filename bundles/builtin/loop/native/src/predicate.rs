@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_bundle_sdk::CallError;
+use hya_bus::CallError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -107,20 +107,20 @@ impl LoopPredicate {
     pub fn from_json_value(value: &Value, fallback_workdir: &Path) -> Result<Self, CallError> {
         let spec: LoopPredicateSpec = serde_json::from_value(value.clone()).map_err(|error| {
             hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                hya_bus::status::STATUS_INVALID_ARGUMENT,
                 format!("invalid loop predicate: {error}"),
             )
         })?;
         if spec.command.trim().is_empty() {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                hya_bus::status::STATUS_INVALID_ARGUMENT,
                 "loop predicate command must not be empty".to_string(),
             ));
         }
         let timeout_secs = spec.timeout_secs.unwrap_or(DEFAULT_PREDICATE_TIMEOUT_SECS);
         if timeout_secs == 0 {
             return Err(hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+                hya_bus::status::STATUS_INVALID_ARGUMENT,
                 "loop predicate timeout_secs must be greater than zero".to_string(),
             ));
         }

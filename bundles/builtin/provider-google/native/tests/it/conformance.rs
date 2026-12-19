@@ -5,7 +5,7 @@ use crate::fixtures::{
     assert_canonical_text_tool_usage, assistant_tool_request, decode_frames as decode_with,
     request as req, summarize,
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolCallId,
     ToolName, ToolPartState, ToolSchema,
 };
@@ -28,7 +28,7 @@ fn google_meets_the_canonical_decoding_contract() {
         &[
             r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":6,"thoughtsTokenCount":4,"cachedContentTokenCount":9}}"#,
         ],
-        hya_bundle_sdk::TokenUsage {
+        hya_bus::TokenUsage {
             input: 8,
             output: 10,
             reasoning: 4,
@@ -73,7 +73,7 @@ fn google_meets_the_canonical_decoding_contract() {
 
 #[test]
 fn google_encoding_media_and_thought_signatures_clusters_and_model_switch() {
-    use hya_bundle_sdk::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE};
+    use hya_bus::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE};
 
     // 1. System, user, tools, and audio/video inlineData media encoding.
     let media_req = CompletionRequest {

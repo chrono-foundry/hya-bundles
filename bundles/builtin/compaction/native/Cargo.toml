@@ -1,6 +1,6 @@
 [package]
 name = "hya-compaction"
-version = "0.2.5"
+version = "0.2.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ crate-type = ["rlib", "cdylib"]
 workspace = true
 
 [dependencies]
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

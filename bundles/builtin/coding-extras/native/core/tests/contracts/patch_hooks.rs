@@ -2,15 +2,15 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::formatter::{FormatterError, FormatterPlane, FormatterProvider, FormatterStatus};
 use crate::lsp_service::{LspError, LspOperation, LspPlane, LspProvider, LspRequest};
 use async_trait::async_trait;
-use hya_bundle_sdk::Action;
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::ToolError;
+use hya_bus::Action;
+use hya_bus::SessionId;
+use hya_bus::ToolError;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -344,7 +344,7 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
         result: vec![],
         requests: requests.clone(),
     }));
-    let dot = PathBuf::from(".");
+    let dot = std::path::PathBuf::from(".");
     lsp.workspace_symbols(&dot.join("."), "symbol".into())
         .await
         .unwrap();

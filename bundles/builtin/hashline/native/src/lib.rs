@@ -9,14 +9,14 @@ use hya_bundle_native_v3::{
     ToolContext, apply_effect, arguments, decode_arguments, decode_path, effect_request, output,
     tool_error,
 };
-use hya_bundle_sdk::conversion::decode_body;
-use hya_bundle_sdk::dispatch::bundle::tool;
-use hya_bundle_sdk::status::{
+use hya_bus::conversion::decode_body;
+use hya_bus::dispatch::bundle::tool;
+use hya_bus::status::{
     STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE,
 };
-use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs, host as h};
-use hya_bundle_sdk::{
+use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bus::wire::{self as w, bundle as b, handshake as hs, host as h};
+use hya_bus::{
     Action, AttachmentData, BundleAuthor, CallContext, CallError, Packet, Resource, Router,
     ToolError,
 };
@@ -41,7 +41,7 @@ fn closed_obj_schema(
     description: &str,
     properties: Value,
     required: &[&str],
-) -> hya_bundle_sdk::ToolSchema {
+) -> hya_bus::ToolSchema {
     let mut schema = hya_bundle_native_v3::obj_schema(name, description, properties, required);
     let Value::Object(input) = &mut schema.input_schema else {
         unreachable!("obj_schema always produces an object")
@@ -80,7 +80,7 @@ async fn assert_external_search_target(
 fn host_error(error: CallError, action: Action, resource: Resource) -> ToolError {
     match error.code {
         STATUS_CANCELLED => ToolError::Cancelled,
-        STATUS_PERMISSION_DENIED => hya_bundle_sdk::PermissionError::Denied {
+        STATUS_PERMISSION_DENIED => hya_bus::PermissionError::Denied {
             action,
             resource,
             reason: None,
@@ -179,7 +179,7 @@ async fn write_uri(
     }));
     let reference = request
         .attach(AttachmentData {
-            media: hya_native_v3_wire::ffi::MEDIA_TEXT,
+            media: hya_bus_transport::media::MEDIA_TEXT,
             bytes: content.as_bytes().to_vec(),
         })
         .map_err(map_error)?;
@@ -332,7 +332,7 @@ impl Tool for HashlineTools {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(Hashline, id = "hya/hashline", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(Hashline, id = "hya/hashline", version = "0.2.7");
 
 #[cfg(test)]
 #[path = "../tests/contracts/main.rs"]

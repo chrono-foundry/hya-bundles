@@ -11,7 +11,7 @@ mod patch_hooks;
 use std::sync::Arc;
 
 use hya_bundle_native_v3::testing::TestToolContext;
-use hya_bundle_sdk::ToolError;
+use hya_bus::ToolError;
 use serde_json::Value;
 
 use crate::formatter::FormatterPlane;
@@ -61,7 +61,7 @@ impl Registry {
 }
 
 impl Tool {
-    fn schema(&self) -> hya_bundle_sdk::ToolSchema {
+    fn schema(&self) -> hya_bus::ToolSchema {
         match self.handle {
             LS => LsTool.schema(),
             GLOB => GlobTool.schema(),

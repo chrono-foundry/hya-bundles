@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::NetworkCall;
 use hya_bundle_native_v3::permission;
-use hya_bundle_sdk::{Action, Resource, ToolError};
+use hya_bus::{Action, Resource, ToolError};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

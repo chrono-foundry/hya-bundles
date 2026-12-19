@@ -6,3 +6,4 @@
 /packages
 node_modules/
 bundles/builtin/provider-anthropic/dist/
+/tests/hya-bus/*/native/Cargo.lock

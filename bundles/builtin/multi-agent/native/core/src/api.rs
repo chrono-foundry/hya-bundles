@@ -10,8 +10,8 @@ use std::sync::Arc;
 use crate::runtime_types::{
     HostError, NativeApiEndpoint, NativeBundleApiReply, NativeBundleApiRequest,
 };
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::bundle::{ApiMethod, ApiScope};
+use hya_bus::SessionId;
+use hya_bus::bundle::{ApiMethod, ApiScope};
 use serde_json::{Value, json};
 
 /// `/members`, `/archive`, and `/steer`, session-scoped and global.
@@ -203,8 +203,8 @@ struct SpawnBody {
     /// Optional legacy caller field; authorization always derives the
     /// principal from `session`'s metadata and rejects mismatches.
     #[serde(default)]
-    caller: Option<hya_bundle_sdk::AgentName>,
-    agent: hya_bundle_sdk::AgentName,
+    caller: Option<hya_bus::AgentName>,
+    agent: hya_bus::AgentName,
     #[serde(default)]
     label: String,
     #[serde(default)]

@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use hya_bundle_sdk::SessionId;
+use hya_bus::SessionId;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::MutexGuard;
@@ -1576,12 +1576,12 @@ pub(super) fn format_handle_lines(
     lines: &[&str],
     start: usize,
     end: usize,
-) -> Result<String, hya_bundle_sdk::ToolError> {
+) -> Result<String, hya_bus::ToolError> {
     if lines.is_empty() {
         return Ok(String::new());
     }
     hash::format_hashline_region_with_width(lines, start, end, DEFAULT_HASH_LENGTH)
-        .map_err(|error| hya_bundle_sdk::ToolError::Input(error.diagnostic()))
+        .map_err(|error| hya_bus::ToolError::Input(error.diagnostic()))
 }
 
 #[cfg(test)]

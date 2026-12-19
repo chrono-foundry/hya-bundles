@@ -1,4 +1,4 @@
-use hya_bundle_sdk::{Message, MessageId, ModelRef, Part, SessionId};
+use hya_bus::{Message, MessageId, ModelRef, Part, SessionId};
 use serde_json::{Value, json};
 
 use crate::codec::catalog_discovery::models_resource_url;
@@ -216,7 +216,7 @@ pub fn encode_input_items(messages: &[Message], images: bool) -> Result<Vec<Valu
 pub fn encode_input_items_for_model(
     messages: &[Message],
     images: bool,
-    target_model: Option<&hya_bundle_sdk::ModelRef>,
+    target_model: Option<&hya_bus::ModelRef>,
 ) -> Result<Vec<Value>, ProviderError> {
     let images = ToolImages::new(messages, images);
     let mut input = Vec::new();
@@ -246,8 +246,8 @@ fn encode_message(
             }
         }
         Message::Assistant { model, parts, .. } => {
-            let same_model = target_model
-                .is_none_or(|target| hya_bundle_sdk::context::same_model_id(model, target));
+            let same_model =
+                target_model.is_none_or(|target| hya_bus::context::same_model_id(model, target));
             emit_assistant(input, parts, same_model, images)?;
         }
     }
@@ -385,7 +385,7 @@ fn user_content(parts: &[Part]) -> Result<Option<Value>, ProviderError> {
 mod tests {
     use super::*;
     use crate::codec::compact::format_responses_compact_system;
-    use hya_bundle_sdk::{MessageId, PartId};
+    use hya_bus::{MessageId, PartId};
 
     #[test]
     fn native_compaction_preserves_the_response_items_and_carried_todo_text() {
@@ -449,9 +449,9 @@ mod tests {
         };
         let call = Part::Tool {
             id: PartId::new(),
-            call_id: hya_bundle_sdk::ToolCallId::new(),
-            name: hya_bundle_sdk::ToolName::new("read"),
-            state: hya_bundle_sdk::ToolPartState::Completed {
+            call_id: hya_bus::ToolCallId::new(),
+            name: hya_bus::ToolName::new("read"),
+            state: hya_bus::ToolPartState::Completed {
                 input: json!({"path": "a.txt"}),
                 output: json!("contents"),
                 time_ms: 1,
@@ -460,8 +460,8 @@ mod tests {
         };
         let assistant = |parts| Message::Assistant {
             id: MessageId::new(),
-            agent: hya_bundle_sdk::AgentName::new("build"),
-            model: hya_bundle_sdk::ModelRef::new("model"),
+            agent: hya_bus::AgentName::new("build"),
+            model: hya_bus::ModelRef::new("model"),
             parts,
             finish: None,
             tokens: None,

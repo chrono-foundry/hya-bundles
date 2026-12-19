@@ -1,4 +1,4 @@
-import { createInterface } from "node:readline";
+import { ProcessBus, flushFrame } from "../../../shared/hya-bus-process/process";
 import { ProviderRpcServer, type RpcServerOptions } from "./rpc";
 
 const CONCURRENT_METHODS = new Set([
@@ -7,61 +7,41 @@ const CONCURRENT_METHODS = new Set([
   "provider/oauth_refresh",
 ]);
 
-function writeStdout(frame: unknown): Promise<void> {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(`${JSON.stringify(frame)}\n`, (err) => (err ? reject(err) : resolve()));
-  });
-}
-
 /** Stdout is exclusively NDJSON JSON-RPC 2.0; all diagnostics go to stderr. */
 export async function serve(opts?: Pick<RpcServerOptions, "oauthOpts">): Promise<void> {
-  const server = new ProviderRpcServer({ ...opts, write: writeStdout });
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const server = new ProviderRpcServer({ ...opts, write: flushFrame });
+  const bus = new ProcessBus();
 
   const requests = new Set<Promise<void>>();
   let stopping = false;
   const onSignal = () => {
     stopping = true;
     server.shutdownAll();
-    input.close();
+    bus.close();
   };
   process.on("SIGTERM", onSignal);
   process.on("SIGINT", onSignal);
 
   try {
-    for await (const line of input) {
-      if (stopping) break;
-      if (line.trim().length === 0) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        await writeStdout({
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        });
-        continue;
-      }
-      if (typeof parsed === "object" && parsed !== null && "method" in parsed &&
-          typeof parsed.method === "string" && CONCURRENT_METHODS.has(parsed.method)) {
-        const task = server.handleMessage(parsed)
-          .then(() => {})
-          .catch((err: unknown) => {
-            console.error("Concurrent RPC failed", err);
-            process.exitCode = 1;
-            onSignal();
-          })
-          .finally(() => requests.delete(task));
-        requests.add(task);
-        continue;
-      }
-      const shouldShutdown = await server.handleMessage(parsed);
-      if (shouldShutdown) {
-        stopping = true;
-        break;
-      }
-    }
+    await bus.serve({
+      async request(parsed) {
+        if (stopping) return true;
+        if (CONCURRENT_METHODS.has(parsed.method)) {
+          const task = server.handleMessage(parsed)
+            .then(() => {})
+            .catch((err: unknown) => {
+              console.error("Concurrent RPC failed", err);
+              process.exitCode = 1;
+              onSignal();
+            })
+            .finally(() => requests.delete(task));
+          requests.add(task);
+          return;
+        }
+        if (await server.handleMessage(parsed)) stopping = true;
+        return stopping;
+      },
+    });
     // A piped client can close stdin while still waiting for its responses.
     if (!stopping) await Promise.all(requests);
   } finally {
@@ -70,7 +50,6 @@ export async function serve(opts?: Pick<RpcServerOptions, "oauthOpts">): Promise
     server.shutdownAll();
     await Promise.all(requests);
     await server.flush();
-    input.close();
   }
 }
 

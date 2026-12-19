@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use hya_bundle_sdk::reducer::Reducer;
-use hya_bundle_sdk::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId};
-use hya_bundle_sdk::{Envelope, EventSeq};
+use hya_bus::reducer::Reducer;
+use hya_bus::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId};
+use hya_bus::{Envelope, EventSeq};
 use serde_json::{Value, json};
 
 use super::TeamReducer;

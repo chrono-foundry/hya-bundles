@@ -30,7 +30,9 @@ archives=("$out"/hya-abi-v3-sdk-*-"$target".tar.gz)
 
 rm -rf .abi-sdk-v3
 mkdir -p .abi-sdk-v3
-tar -xzf "${archives[0]}" -C .abi-sdk-v3
+# SDK revisions may keep the same crate versions and archive timestamps.
+# Use fresh mtimes so Cargo rechecks path dependencies after a host change.
+tar -xmzf "${archives[0]}" -C .abi-sdk-v3
 python3 - abi-pin.json .abi-sdk-v3/abi-manifest.json "$host/versions.toml" "$target" "${HYA_ABI_SKIP_PIN_CHECK:-0}" <<'PY'
 import json, re, sys
 pin_path, manifest_path, versions_path, target, skip_pin = sys.argv[1:]
@@ -46,6 +48,7 @@ if skip_pin != "1":
     )
 print(f"ABI v3 SDK ready: abi_semver={abi_semver} sdk_version={manifest['sdk_version']} target={target}")
 PY
+python3 scripts/prepare-bus-sdk.py
 cp .abi-sdk-v3/Cargo.lock.abi .abi-sdk-v3/Cargo.lock
 # Seed the workspace lockfile with the host-tested SDK dependency versions.
 cp .abi-sdk-v3/Cargo.lock.abi Cargo.lock

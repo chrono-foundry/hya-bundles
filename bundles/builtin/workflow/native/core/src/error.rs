@@ -1,7 +1,7 @@
 //! Error types and stable error-code mappings for `hya/workflow`.
 
-use hya_bundle_sdk::SessionId;
-use hya_bundle_sdk::{CallError, status::STATUS_UNAVAILABLE};
+use hya_bus::SessionId;
+use hya_bus::{CallError, status::STATUS_UNAVAILABLE};
 use thiserror::Error;
 
 use crate::compile::{WorkflowCompileError, WorkflowRenderError};

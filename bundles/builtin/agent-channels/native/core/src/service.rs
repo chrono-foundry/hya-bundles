@@ -9,7 +9,7 @@ use crate::model::{
     BUNDLE_CHANNELS, ChannelProjection, ExtensionEvent, RosterStatus, TeamProjection, scope,
     team_projection,
 };
-use hya_bundle_sdk::{CallContext, CallError, Event, SessionId, wire::SessionFence};
+use hya_bus::{CallContext, CallError, Event, SessionId, wire::SessionFence};
 
 use crate::mail::{
     ChannelHistoryRead, ChannelRow, MAIN_HANDLE, MemberStatusRow, SteeredMail, mail_preview,
@@ -99,7 +99,7 @@ impl AgentChannelsService {
         if session == root {
             return Ok((root, MAIN_HANDLE.to_string(), team));
         }
-        Err(hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+        Err(hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT,
             "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
                 .to_string(),
         ))
@@ -122,7 +122,7 @@ impl AgentChannelsService {
         if session == root {
             return Ok(MAIN_HANDLE.to_string());
         }
-        Err(hya_bundle_native_v3::error(hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+        Err(hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT,
             "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
                 .to_string(),
         ))
@@ -193,7 +193,7 @@ impl AgentChannelsService {
         session: SessionId,
     ) -> Result<Vec<MemberStatusRow>, CallError> {
         let (_root, handle, team) = Self::resolve_team_handle(runtime, session).await?;
-        let now = u64::try_from(hya_bundle_sdk::now_millis()).unwrap_or(0);
+        let now = u64::try_from(hya_bus::now_millis()).unwrap_or(0);
         let mut rows = Vec::new();
         for (path, entry) in team.roster.iter() {
             if scope::parent_path(path) != Some(handle.as_str()) {
@@ -493,13 +493,13 @@ pub(crate) async fn append_extension(
     session: SessionId,
     event: ExtensionEvent,
     actor_claim: Option<SessionFence>,
-) -> Result<hya_bundle_sdk::Envelope, CallError> {
+) -> Result<hya_bus::Envelope, CallError> {
     crate::rpc::append_batch(runtime, session, None, actor_claim, [event.into_event()])
         .await?
         .pop()
         .ok_or_else(|| {
             hya_bundle_native_v3::error(
-                hya_bundle_sdk::status::STATUS_INTERNAL,
+                hya_bus::status::STATUS_INTERNAL,
                 "mail append returned no envelope",
             )
         })
@@ -593,7 +593,7 @@ fn unknown_channel(team: &TeamProjection, caller: &str, raw: &str) -> CallError 
         format!("your channels: {}", mine.join(", "))
     };
     hya_bundle_native_v3::error(
-        hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+        hya_bus::status::STATUS_INVALID_ARGUMENT,
         format!(
             "unknown channel `#{raw}`; {yours}. Read one with `read channel://<id>`; `list_channel` lists them with unread counts."
         ),
@@ -602,7 +602,7 @@ fn unknown_channel(team: &TeamProjection, caller: &str, raw: &str) -> CallError 
 
 pub(crate) fn mail_rejected(sender: &str, channel: &str, reason: &str) -> CallError {
     hya_bundle_native_v3::error(
-        hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT,
+        hya_bus::status::STATUS_INVALID_ARGUMENT,
         format!("mail authorization rejected for `{sender}` on `{channel}`: {reason}"),
     )
 }

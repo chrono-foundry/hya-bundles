@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::oneshot;
 
 use hya_bundle_native_v3::{error, tool_error};
-use hya_bundle_sdk::conversion::{decode_body, decode_cause, decode_finish, json};
-use hya_bundle_sdk::dispatch::bundle::{
+use hya_bus::conversion::{decode_body, decode_cause, decode_finish, json};
+use hya_bus::dispatch::bundle::{
     admission, bundle_api, commit_observer, hook, reducer, service, tool,
 };
-use hya_bundle_sdk::dispatch::host::{deadline_service, tool_host};
-use hya_bundle_sdk::reducer::Reducers;
-use hya_bundle_sdk::status::*;
-use hya_bundle_sdk::tools::{ToolOutput, ToolRequest, Tools};
-use hya_bundle_sdk::wire::{
+use hya_bus::dispatch::host::{deadline_service, tool_host};
+use hya_bus::reducer::Reducers;
+use hya_bus::status::*;
+use hya_bus::tools::{ToolOutput, ToolRequest, Tools};
+use hya_bus::wire::{
     self as w, bundle as b,
     handshake::{
         Concurrency, ConduitDeclaration, DescribeResponse, Export, InterfaceRequirement,
@@ -22,7 +22,7 @@ use hya_bundle_sdk::wire::{
     },
     host as h,
 };
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, CallContext, CallError, NegotiateContext, Packet, Router,
 };
 use serde_json::Value;
@@ -163,12 +163,8 @@ impl BundleAuthor for MultiAgent {
                             id: entry.id.clone(),
                             method: http_method(entry.method),
                             scope: match entry.scope {
-                                hya_bundle_sdk::bundle::ApiScope::Session => {
-                                    b::ApiScope::Session as i32
-                                }
-                                hya_bundle_sdk::bundle::ApiScope::Global => {
-                                    b::ApiScope::Global as i32
-                                }
+                                hya_bus::bundle::ApiScope::Session => b::ApiScope::Session as i32,
+                                hya_bus::bundle::ApiScope::Global => b::ApiScope::Global as i32,
                             },
                             path: entry.path.clone(),
                             description: entry.description.clone(),
@@ -267,11 +263,11 @@ impl BundleAuthor for MultiAgent {
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.tools);
         Reducers::register(router, |bundle| &bundle.reducers);
-        hya_bundle_sdk::register_interface!(router, admission);
-        hya_bundle_sdk::register_interface!(router, bundle_api);
-        hya_bundle_sdk::register_interface!(router, commit_observer);
-        hya_bundle_sdk::register_interface!(router, hook);
-        hya_bundle_sdk::register_interface!(router, service);
+        hya_bus::register_interface!(router, admission);
+        hya_bus::register_interface!(router, bundle_api);
+        hya_bus::register_interface!(router, commit_observer);
+        hya_bus::register_interface!(router, hook);
+        hya_bus::register_interface!(router, service);
     }
 }
 
@@ -291,7 +287,7 @@ fn call_error(err: HostError) -> CallError {
 
 struct TeamTools(Arc<[Box<dyn Tool>; 6]>);
 
-impl hya_bundle_sdk::tools::Tool for TeamTools {
+impl hya_bus::tools::Tool for TeamTools {
     async fn effects(
         &self,
         request: Packet<b::EffectsRequest, AttachmentData>,
@@ -438,7 +434,7 @@ impl bundle_api::Handler<CallContext<'_>, AttachmentData> for MultiAgent {
         _: &CallContext<'_>,
         req: Packet<b::HandleRequest, AttachmentData>,
     ) -> Reply<w::BundleApiResult> {
-        use hya_bundle_sdk::bundle::{ApiMethod, ApiScope};
+        use hya_bus::bundle::{ApiMethod, ApiScope};
         let body: Value = decode_body(&req, &req.message.body)?.unwrap_or(Value::Null);
         let request = req.message;
         let method = match request.method() {

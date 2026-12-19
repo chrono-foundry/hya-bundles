@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_bundle_native_v3::session::{complete_prompt, invoke_hook};
-use hya_bundle_sdk::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
+use hya_bus::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{
-    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerifierVerdict,
+    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerdictWire,
+    VerifierVerdict,
 };
 
 /// Default system prompt for [`ModelLoopVerifier`]: an independent grader with
@@ -120,7 +121,7 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
         cancel: &CancellationToken,
     ) -> Result<VerifierVerdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
         let prompt = format!(
             "## TARGET\n{target}\n\n## TRANSCRIPT\n{transcript}\n\nReply with ONLY a JSON \
@@ -131,13 +132,13 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
         );
         let call = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             response = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 1024, UsagePurpose::Unspecified) => response,
         };
         let response = match call {
             Ok(response) => response,
-            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
-                return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
+                return Err(hya_bus::status::STATUS_CANCELLED.into());
             }
             Err(error) => {
                 return Ok(not_satisfied(format!("verifier provider failed: {error}")));
@@ -147,7 +148,7 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
             return Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string()));
         };
         match serde_json::from_str::<VerifierReplyJson>(json) {
-            Ok(reply) => Ok(VerifierVerdict {
+            Ok(reply) if reply.score.is_none_or(|score| score <= 100) => Ok(VerifierVerdict {
                 score: reply.score.unwrap_or(0),
                 satisfied: reply.satisfied.unwrap_or(false),
                 evidence_quality: EvidenceQuality::from_wire(reply.evidence_quality.as_deref()),
@@ -157,7 +158,7 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
                     .reason
                     .unwrap_or_else(|| "no reason given".to_string()),
             }),
-            Err(_) => Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string())),
+            _ => Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string())),
         }
     }
 }
@@ -219,7 +220,7 @@ impl LoopPlanner for ModelLoopPlanner<'_> {
         cancel: &CancellationToken,
     ) -> Result<PlannerOutput, CallError> {
         if cancel.is_cancelled() {
-            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
         let prompt = format!(
             "## TARGET\n{target}\n\n## ITERATION SUMMARIES\n{}\n\n## LAST VERDICT\nscore={} \
@@ -236,13 +237,13 @@ impl LoopPlanner for ModelLoopPlanner<'_> {
         );
         let call = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             response = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 1024, UsagePurpose::Unspecified) => response,
         };
         let response = match call {
             Ok(response) => response,
-            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
-                return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
+                return Err(hya_bus::status::STATUS_CANCELLED.into());
             }
             Err(error) => {
                 tracing::warn!(%error, "loop planner provider failed; planning neutrally");
@@ -270,8 +271,7 @@ impl LoopPlanner for ModelLoopPlanner<'_> {
     }
 }
 
-/// Host-hook loop verifier (`hya/loop:verifier`) with fallback when unregistered or
-/// failing.
+/// Session-scoped verifier. Without a bus provider the legacy hook and model still apply.
 pub struct HookLoopVerifier<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
@@ -279,7 +279,7 @@ pub struct HookLoopVerifier<'a> {
 }
 
 impl<'a> HookLoopVerifier<'a> {
-    /// Try host `loop.verifier` hooks first, then fall back to `fallback`.
+    /// Try the authorized verifier, then the legacy hook on absence.
     #[must_use]
     pub fn new(
         runtime: &'a CallContext<'a>,
@@ -303,22 +303,35 @@ impl LoopVerifier for HookLoopVerifier<'_> {
         cancel: &CancellationToken,
     ) -> Result<VerifierVerdict, CallError> {
         if cancel.is_cancelled() {
-            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            return Err(hya_bus::status::STATUS_CANCELLED.into());
+        }
+        #[cfg(hya_bus)]
+        if let Some(verdict) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+            result = crate::via_bus::verify(self.runtime, target, transcript) => result?,
+        } {
+            return Ok(verdict);
         }
         let hook_result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             res = invoke_hook(self.runtime,
                 Some(self.session),
                 crate::types::VERIFIER_HOOK,
                 serde_json::json!({ "target": target, "transcript": transcript }),
             ) => res,
         };
-        match hook_result.map(|reply| reply.and_then(|value| serde_json::from_value(value).ok())) {
+        // A score outside 0..=100 is not a verdict, as on the bus contract.
+        match hook_result.map(|reply| {
+            reply
+                .and_then(|value| serde_json::from_value::<VerdictWire>(value).ok())
+                .filter(|wire| wire.score <= 100)
+        }) {
             Ok(Some(wire)) => Ok(VerifierVerdict::from_wire(wire)),
             Ok(None) => self.fallback.grade(target, transcript, cancel).await,
-            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
-                Err(hya_bundle_sdk::status::STATUS_CANCELLED.into())
+            Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
+                Err(hya_bus::status::STATUS_CANCELLED.into())
             }
             Err(error) => {
                 tracing::warn!(%error, "loop.verifier hook failed; using model fallback");
@@ -328,8 +341,7 @@ impl LoopVerifier for HookLoopVerifier<'_> {
     }
 }
 
-/// Host-hook loop planner (`hya/loop:planner`) with fallback when unregistered or
-/// failing.
+/// Session-scoped planner. Without a bus provider the legacy hook and model still apply.
 pub struct HookLoopPlanner<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
@@ -337,7 +349,7 @@ pub struct HookLoopPlanner<'a> {
 }
 
 impl<'a> HookLoopPlanner<'a> {
-    /// Try host `loop.planner` hooks first, then fall back to `fallback`.
+    /// Try the authorized planner, then the legacy hook on absence.
     #[must_use]
     pub fn new(
         runtime: &'a CallContext<'a>,
@@ -363,7 +375,15 @@ impl LoopPlanner for HookLoopPlanner<'_> {
         cancel: &CancellationToken,
     ) -> Result<PlannerOutput, CallError> {
         if cancel.is_cancelled() {
-            return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into());
+            return Err(hya_bus::status::STATUS_CANCELLED.into());
+        }
+        #[cfg(hya_bus)]
+        if let Some(directive) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+            result = crate::via_bus::plan(self.runtime, target, history, last, planner_notes) => result?,
+        } {
+            return Ok(directive);
         }
         let input = crate::types::PlanHookInput {
             target: target.to_string(),
@@ -373,7 +393,7 @@ impl LoopPlanner for HookLoopPlanner<'_> {
         };
         let hook_result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(hya_bundle_sdk::status::STATUS_CANCELLED.into()),
+            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             res = invoke_hook(self.runtime,
                 Some(self.session),
                 crate::types::PLANNER_HOOK,
@@ -395,8 +415,8 @@ impl LoopPlanner for HookLoopPlanner<'_> {
                     .plan_next(target, history, last, planner_notes, cancel)
                     .await
             }
-            Err(err) if err.code == hya_bundle_sdk::status::STATUS_CANCELLED => {
-                Err(hya_bundle_sdk::status::STATUS_CANCELLED.into())
+            Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
+                Err(hya_bus::status::STATUS_CANCELLED.into())
             }
             Err(error) => {
                 tracing::warn!(%error, "loop.planner hook failed; using model fallback");
@@ -408,7 +428,7 @@ impl LoopPlanner for HookLoopPlanner<'_> {
     }
 }
 
-/// [`LoopShouldStopHook`] backed by [`HostRuntime::extension_registry`].
+/// A fail-open stop consult. Only an absent bus route permits the legacy hook.
 pub struct RuntimeShouldStopHook<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
@@ -425,6 +445,16 @@ impl<'a> RuntimeShouldStopHook<'a> {
 #[async_trait]
 impl LoopShouldStopHook for RuntimeShouldStopHook<'_> {
     async fn should_stop(&self, target: &str, transcript: &str) -> Option<String> {
+        // The enclosing LoopGate cancels this consult with the full judgment.
+        #[cfg(hya_bus)]
+        match crate::via_bus::should_stop(self.runtime, target, transcript).await {
+            Ok(Some(reply)) => return stop_reason(reply.stop, reply.reason),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "loop.should_stop bus consult failed; continuing loop");
+                return None;
+            }
+        }
         match invoke_hook(
             self.runtime,
             Some(self.session),
@@ -437,18 +467,21 @@ impl LoopShouldStopHook for RuntimeShouldStopHook<'_> {
                 .and_then(|value| {
                     serde_json::from_value::<crate::types::ShouldStopWire>(value).ok()
                 })
-                .filter(|wire| wire.stop)
-                .map(|wire| {
-                    if wire.reason.is_empty() {
-                        "no reason given".to_string()
-                    } else {
-                        wire.reason
-                    }
-                }),
+                .and_then(|wire| stop_reason(wire.stop, wire.reason)),
             Err(error) => {
                 tracing::warn!(%error, "loop.should_stop hook failed; continuing loop");
                 None
             }
         }
     }
+}
+
+fn stop_reason(stop: bool, reason: String) -> Option<String> {
+    stop.then(|| {
+        if reason.is_empty() {
+            "no reason given".into()
+        } else {
+            reason
+        }
+    })
 }

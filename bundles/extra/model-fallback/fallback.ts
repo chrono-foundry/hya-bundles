@@ -1,17 +1,11 @@
-// hya-extra/model-fallback — a self-contained Bun script that speaks the hya
-// plugin protocol v1 (newline-delimited JSON-RPC 2.0 over stdio) directly.
-//
-// Declared with `extensions.process: { kind: bun, command: [...] }`, so it
-// does NOT get the `hya-plugin-bun` adapter injected (that only happens for
-// implicit JavaScript Plugins) — this file owns the whole wire surface it
-// needs: `initialize` and `hook/model.fallback`, plus `{}` replies to any
-// other id-bearing method it is asked. See docs/plugin-protocol.md.
-//
+// The hya-bus process adapter handles framing. This hook keeps one decision
+// configuration for its lifetime, and ignores notifications without an ID.
+
 // Pure decision logic (`parseConfig`, `decide`) is exported for `bun test`
 // and does not touch stdio; the process loop below is guarded by
 // `import.meta.main` so importing this file for tests never starts it.
 
-import { createInterface } from "node:readline"
+import { ProcessBus, sendFrame } from "./hya-bus"
 
 const PLUGIN_ID = "model-fallback"
 const PLUGIN_VERSION = "1.0.0"
@@ -254,58 +248,46 @@ async function readConfigFile(): Promise<string | undefined> {
   }
 }
 
-function reply(id: number, result: unknown): void {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`)
+function reply(id: number | string, result: unknown): void {
+  sendFrame({ jsonrpc: "2.0", id, result })
 }
 
 async function main(): Promise<void> {
   const config = parseConfig(await readConfigFile())
-  const rl = createInterface({ input: process.stdin, terminal: false })
-  for await (const rawLine of rl) {
-    const line = rawLine.trim()
-    if (line.length === 0) {
-      continue
-    }
-    let request: unknown
-    try {
-      request = JSON.parse(line)
-    } catch {
-      // Malformed frame; there is no id to reply to.
-      continue
-    }
-    if (!isRecord(request)) {
-      continue
-    }
-    const id = request.id
-    // Notifications (no id, e.g. `event`) never get a reply.
-    if (typeof id !== "number") {
-      continue
-    }
-    const method = request.method
-    if (method === "initialize") {
-      reply(id, {
-        protocol_version: 1,
-        plugin: { id: PLUGIN_ID, version: PLUGIN_VERSION, kind: "bun" },
-        hooks: [{ name: "model.fallback" }],
-        tools: [],
-        skills: [],
-      })
-      continue
-    }
-    if (method === "hook/model.fallback") {
-      try {
-        const params = request.params as FallbackParams
-        reply(id, decide(params, config))
-      } catch (error) {
-        logError(`hook/model.fallback request failed: ${describe(error)}`)
-        reply(id, GIVE_UP)
+  await new ProcessBus().serve({
+    malformed() {},
+    request(request) {
+      const id = request.id
+      // Notifications (no id, e.g. `event`) never get a reply.
+      if (id === undefined) {
+        return
       }
-      continue
-    }
-    // Every other id-bearing method (including `shutdown`) gets an empty
-    // reply; the host closes stdin afterward and this loop exits on EOF.
-    reply(id, {})
-  }
+      const method = request.method
+      if (method === "initialize") {
+        reply(id, {
+          protocol_version: 1,
+          plugin: { id: PLUGIN_ID, version: PLUGIN_VERSION, kind: "bun" },
+          hooks: [{ name: "model.fallback" }],
+          tools: [],
+          skills: [],
+        })
+        return
+      }
+      if (method === "hook/model.fallback") {
+        try {
+          const params = request.params as FallbackParams
+          reply(id, decide(params, config))
+        } catch (error) {
+          logError(`hook/model.fallback request failed: ${describe(error)}`)
+          reply(id, GIVE_UP)
+        }
+        return
+      }
+      // Every other id-bearing method (including `shutdown`) gets an empty
+      // reply; the host closes stdin afterward and this loop exits on EOF.
+      reply(id, {})
+    },
+  })
 }
 
 if (import.meta.main) {

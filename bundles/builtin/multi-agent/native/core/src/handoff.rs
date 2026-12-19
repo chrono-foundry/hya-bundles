@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use crate::runtime_types::{HostRuntime, ModelCallRequest};
-use hya_bundle_sdk::{
+use hya_bus::{
     Message, MessageId, ModelRef, Part, PartId, PartProjection, Projection, Role, SessionId,
     TokenUsage, UsagePurpose,
 };
@@ -228,11 +228,11 @@ fn projection_to_messages(projection: &Projection) -> Vec<Message> {
                     agent: msg
                         .agent
                         .clone()
-                        .unwrap_or_else(|| hya_bundle_sdk::AgentName::new("hya-task")),
+                        .unwrap_or_else(|| hya_bus::AgentName::new("hya-task")),
                     model: msg
                         .model
                         .clone()
-                        .unwrap_or_else(|| hya_bundle_sdk::ModelRef::new("unknown/model")),
+                        .unwrap_or_else(|| hya_bus::ModelRef::new("unknown/model")),
                     parts: vec![part],
                     last_step_start: None,
                     last_round: None,

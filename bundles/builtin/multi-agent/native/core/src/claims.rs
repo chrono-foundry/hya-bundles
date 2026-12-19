@@ -8,7 +8,7 @@
 use crate::runtime_types::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, SESSION_FENCE_CLAIMS,
 };
-use hya_bundle_sdk::{ActorClaim, ActorEpoch, OwnerRunId, SessionId};
+use hya_bus::{ActorClaim, ActorEpoch, OwnerRunId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

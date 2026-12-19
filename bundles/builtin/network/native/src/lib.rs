@@ -9,13 +9,11 @@ mod websearch;
 use std::sync::{Arc, LazyLock};
 
 use hya_bundle_native_v3::{arguments, output, tool_error};
-use hya_bundle_sdk::dispatch::bundle::{hook, service as service_rpc, tool};
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs};
-use hya_bundle_sdk::{
-    AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router, ToolError,
-};
+use hya_bus::dispatch::bundle::{hook, service as service_rpc, tool};
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bus::wire::{self as w, bundle as b, handshake as hs};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router, ToolError};
 
 pub use config::{
     BUNDLE_ID, NetworkConfig, NetworkPlane, WebFetchConfig, WebSearchConfig, WebSearchProvider,
@@ -135,8 +133,8 @@ impl BundleAuthor for NetworkService {
 
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.tools);
-        hya_bundle_sdk::register_interface!(router, hook);
-        hya_bundle_sdk::register_interface!(router, service_rpc);
+        hya_bus::register_interface!(router, hook);
+        hya_bus::register_interface!(router, service_rpc);
     }
 }
 
@@ -181,7 +179,7 @@ impl Tool for NetworkTools {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(NetworkService, id = "hya/network", version = "0.2.5");
+hya_bus::export_native_bundle_v3!(NetworkService, id = "hya/network", version = "0.2.6");
 
 #[cfg(test)]
 mod tests;

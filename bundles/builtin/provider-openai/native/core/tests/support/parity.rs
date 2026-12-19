@@ -1,7 +1,7 @@
 //! Replay reference requests through the SDK test host.
 use std::collections::BTreeMap;
 
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, Packet, conversion,
     dispatch::provider::protocol::Handler,
     test_host::TestHost,
@@ -13,7 +13,7 @@ mod scenario;
 
 pub async fn assert_parity<B>(kind: &str, handle: u64, expected: &str)
 where
-    B: BundleAuthor + for<'ctx> Handler<hya_bundle_sdk::CallContext<'ctx>, AttachmentData>,
+    B: BundleAuthor + for<'ctx> Handler<hya_bus::CallContext<'ctx>, AttachmentData>,
 {
     let host = TestHost::new("provider-golden");
     let context = host.context();

@@ -6,13 +6,11 @@ use hya_bundle_native_v3::path::{display_path, resolve_file};
 use hya_bundle_native_v3::{
     ToolContext, arguments, decode_arguments, decode_path, output, tool_error,
 };
-use hya_bundle_sdk::dispatch::bundle::{
-    bundle_api, hook, post_write, service as service_rpc, tool,
-};
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs};
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::dispatch::bundle::{bundle_api, hook, post_write, service as service_rpc, tool};
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bus::wire::{self as w, bundle as b, handshake as hs};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
 mod apply_patch;
 mod ask_user;
@@ -157,10 +155,10 @@ impl BundleAuthor for CodingExtras {
 
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.tools);
-        hya_bundle_sdk::register_interface!(router, hook);
-        hya_bundle_sdk::register_interface!(router, service_rpc);
-        hya_bundle_sdk::register_interface!(router, post_write);
-        hya_bundle_sdk::register_interface!(router, bundle_api);
+        hya_bus::register_interface!(router, hook);
+        hya_bus::register_interface!(router, service_rpc);
+        hya_bus::register_interface!(router, post_write);
+        hya_bus::register_interface!(router, bundle_api);
     }
 }
 

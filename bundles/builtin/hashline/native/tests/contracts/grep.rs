@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use hya_bundle_native_v3::testing::TestToolContext as ToolCtx;
-use hya_bundle_sdk::{Action, ToolError};
+use hya_bus::{Action, ToolError};
 use serde_json::{Value, json};
 
 use super::common::{TempDirGuard, allow, ctx_with, tempdir};

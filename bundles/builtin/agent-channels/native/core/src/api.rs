@@ -1,8 +1,8 @@
 //! Session-scoped mailbox and team inspection routes.
 
-use hya_bundle_sdk::status::STATUS_INVALID_ARGUMENT;
-use hya_bundle_sdk::wire::{self as w, bundle as b};
-use hya_bundle_sdk::{CallContext, CallError};
+use hya_bus::status::STATUS_INVALID_ARGUMENT;
+use hya_bus::wire::{self as w, bundle as b};
+use hya_bus::{CallContext, CallError};
 use serde_json::{Value, json};
 
 use crate::mail::ChannelKind;

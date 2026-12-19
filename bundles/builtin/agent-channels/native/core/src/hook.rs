@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::{bundle::commit_observer, host::session_store};
-use hya_bundle_sdk::status::STATUS_INTERNAL;
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Event, Packet, SessionId};
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::{bundle::commit_observer, host::session_store};
+use hya_bus::status::STATUS_INTERNAL;
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{AttachmentData, CallContext, CallError, Event, Packet, SessionId};
 use serde_json::{Value, json};
 
 use crate::service::AgentChannelsService;

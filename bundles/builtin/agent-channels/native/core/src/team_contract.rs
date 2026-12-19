@@ -4,11 +4,11 @@ use hya_bundle_native_v3::{
     error,
     session::{invoke_bundle_api, publish_extension, resolve_scope_catalog},
 };
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::host::bundle_storage;
-use hya_bundle_sdk::status::*;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{CallContext, CallError, Packet, SessionId};
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::host::bundle_storage;
+use hya_bus::status::*;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{CallContext, CallError, Packet, SessionId};
 use serde_json::{Value, json};
 
 use crate::contract::{

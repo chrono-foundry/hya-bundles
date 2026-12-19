@@ -1,7 +1,7 @@
-use hya_bundle_sdk::dispatch::bundle::{hook, service};
-use hya_bundle_sdk::test_host::TestHost;
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake::ConduitGrant};
-use hya_bundle_sdk::{BundleAuthor, CallError, Packet, SessionId};
+use hya_bus::dispatch::bundle::{hook, service};
+use hya_bus::test_host::TestHost;
+use hya_bus::wire::{self as w, bundle as b, handshake::ConduitGrant};
+use hya_bus::{BundleAuthor, CallError, Packet, SessionId};
 
 use crate::{OBSERVATIONS, SessionTitle, TITLE_SERVICE};
 
@@ -10,16 +10,16 @@ async fn session_title_stops_its_conduit_reader() -> Result<(), CallError> {
     let bundle = SessionTitle::new();
     let host = TestHost::new("hya/session-title");
     let context = host.context();
-    let conduit = context.open_conduit(hya_bundle_sdk::conduit::ConduitConfig {
-        direction: hya_native_v3_wire::ffi::HOST_TO_BUNDLE,
-        delivery_class: hya_native_v3_wire::ffi::DELIVERY_LOSSLESS_ORDERED,
-        record_kind: hya_native_v3_wire::ffi::CONDUIT_RECORD_DATA,
+    let conduit = context.open_conduit(hya_bus::conduit::ConduitConfig {
+        direction: hya_bus_transport::media::HOST_TO_BUNDLE,
+        delivery_class: hya_bus_transport::media::DELIVERY_LOSSLESS_ORDERED,
+        record_kind: hya_bus_transport::media::CONDUIT_RECORD_DATA,
         session_byte_cap: 65536,
         global_byte_cap: 131072,
         session_record_cap: 32,
         global_record_cap: 64,
     })?;
-    bundle.negotiate(&hya_bundle_sdk::NegotiateContext {
+    bundle.negotiate(&hya_bus::NegotiateContext {
         conduits: vec![ConduitGrant {
             name: OBSERVATIONS.into(),
             conduit: Some(w::ConduitRef {
@@ -84,15 +84,15 @@ async fn session_title_stops_its_conduit_reader() -> Result<(), CallError> {
     Ok(())
 }
 
-use hya_bundle_sdk::conduit::{ConduitBatch, ConduitRecord};
-use hya_bundle_sdk::dispatch::host::{busy_leases, catalog_reader, model_caller, session_store};
-use hya_bundle_sdk::status::{STATUS_CANCELLED, STATUS_NOT_FOUND, STATUS_UNAVAILABLE};
-use hya_bundle_sdk::wire::{
+use hya_bus::conduit::{ConduitBatch, ConduitRecord};
+use hya_bus::dispatch::host::{busy_leases, catalog_reader, model_caller, session_store};
+use hya_bus::status::{STATUS_CANCELLED, STATUS_NOT_FOUND, STATUS_UNAVAILABLE};
+use hya_bus::wire::{
     host as h,
     stream::{HookObservation, ModelChunk, model_chunk::Update},
 };
-use hya_bundle_sdk::{Envelope, Event, EventSeq, MessageId, ModelRef, PartId, Role, UsagePurpose};
-use hya_native_v3_wire::ffi;
+use hya_bus::{Envelope, Event, EventSeq, MessageId, ModelRef, PartId, Role, UsagePurpose};
+use hya_bus_transport::media as ffi;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -107,7 +107,7 @@ impl TitleHarness {
         let host = TestHost::new("hya/session-title");
         let bundle = SessionTitle::new();
         let conduit = host
-            .open_conduit(hya_bundle_sdk::conduit::ConduitConfig {
+            .open_conduit(hya_bus::conduit::ConduitConfig {
                 direction: ffi::HOST_TO_BUNDLE,
                 delivery_class: ffi::DELIVERY_LOSSLESS_ORDERED,
                 record_kind: ffi::CONDUIT_RECORD_DATA,
@@ -117,7 +117,7 @@ impl TitleHarness {
                 global_record_cap: 32,
             })?
             .id();
-        bundle.negotiate(&hya_bundle_sdk::NegotiateContext {
+        bundle.negotiate(&hya_bus::NegotiateContext {
             conduits: vec![ConduitGrant {
                 name: OBSERVATIONS.into(),
                 conduit: Some(w::ConduitRef {
@@ -223,12 +223,12 @@ impl TitleHarness {
                 ts_millis: 0,
                 event: event.clone(),
             })
-            .unwrap();
+            .unwrap_or_else(|err| panic!("failed to encode observation {seq}: {err}"));
             batch.push_back(ConduitRecord {
                 kind: ffi::CONDUIT_RECORD_DATA,
                 session_id: 1,
                 seq,
-                payload: Packet::<_, hya_bundle_sdk::AttachmentData>::new(HookObservation {
+                payload: Packet::<_, hya_bus::AttachmentData>::new(HookObservation {
                     handle: 2,
                     hook_point_id: "event.observe".into(),
                     session: event.session().map(|id| id.to_string()),
@@ -261,7 +261,7 @@ impl TitleHarness {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("timed out waiting for title of session {session}"));
     }
 
     async fn stop(&self) -> Result<(), CallError> {
@@ -407,7 +407,7 @@ async fn partial_usage(code: u32) -> Result<(), CallError> {
     if code == STATUS_CANCELLED {
         token.cancel();
     }
-    let error = finish_title(
+    let Err(error) = finish_title(
         &host.context(),
         session,
         ModelRef::new("test/title"),
@@ -416,7 +416,9 @@ async fn partial_usage(code: u32) -> Result<(), CallError> {
         Err(code.into()),
     )
     .await
-    .unwrap_err();
+    else {
+        panic!("title completion unexpectedly succeeded for error code {code}");
+    };
     assert_eq!(error.code, code);
     let log = host.events(session);
     assert_eq!(log.len(), 1);
@@ -571,11 +573,11 @@ async fn child_session_created_event_skips_projection_read() -> Result<(), CallE
             Event::SessionCreated {
                 session: child,
                 parent: Some(root),
-                agent: hya_bundle_sdk::AgentName::new("child"),
+                agent: hya_bus::AgentName::new("child"),
                 model: ModelRef::new("test/model"),
                 workdir: "/project".into(),
                 project: None,
-                kind: hya_bundle_sdk::SessionKind::Project,
+                kind: hya_bus::SessionKind::Project,
             },
             started(child),
             started(root),
@@ -604,9 +606,7 @@ async fn a_second_user_prompt_makes_the_title_job_ineligible() -> Result<(), Cal
     Ok(())
 }
 
-fn service_session(
-    session: SessionId,
-) -> Packet<b::ServiceSession, hya_bundle_sdk::AttachmentData> {
+fn service_session(session: SessionId) -> Packet<b::ServiceSession, hya_bus::AttachmentData> {
     Packet::new(b::ServiceSession {
         handle: TITLE_SERVICE,
         session: session.to_string(),
@@ -743,7 +743,7 @@ async fn session_deleted_during_the_call_is_not_titled() -> Result<(), CallError
 #[tokio::test(start_paused = true)]
 async fn deadline_cancels_the_call_and_keeps_its_terminal_usage() {
     use crate::service::within_deadline;
-    use hya_bundle_sdk::status::STATUS_DEADLINE_EXCEEDED;
+    use hya_bus::status::STATUS_DEADLINE_EXCEEDED;
     let (job, deadline) = (
         CancellationToken::new(),
         tokio::time::Instant::now() + Duration::from_secs(30),

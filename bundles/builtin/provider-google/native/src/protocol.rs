@@ -1,5 +1,5 @@
-use hya_bundle_sdk::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, same_model_id};
-use hya_bundle_sdk::{
+use hya_bus::context::{GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, same_model_id};
+use hya_bus::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId, TokenUsage,
     ToolCallId, ToolName,
 };
@@ -106,8 +106,7 @@ fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderErr
 pub struct GoogleProtocol;
 
 fn uses_google_thinking_level(model_id: &str) -> bool {
-    let bare =
-        hya_bundle_sdk::context::bare_model_id(&ModelRef::new(model_id)).to_ascii_lowercase();
+    let bare = hya_bus::context::bare_model_id(&ModelRef::new(model_id)).to_ascii_lowercase();
     let Some(rest) = bare.strip_prefix("gemini-") else {
         return false;
     };

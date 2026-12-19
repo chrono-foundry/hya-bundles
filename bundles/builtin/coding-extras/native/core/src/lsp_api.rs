@@ -4,14 +4,14 @@ use std::path::Path;
 
 use hya_bundle_native_v3::decode_path;
 use hya_bundle_native_v3::{ProjectScope, path::display_path};
-use hya_bundle_sdk::conversion::json as attach_json;
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::json as attach_json;
+use hya_bus::dispatch::{
     bundle::bundle_api,
     host::{catalog_reader, session_store},
 };
-use hya_bundle_sdk::status::STATUS_PERMISSION_DENIED;
-use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::status::STATUS_PERMISSION_DENIED;
+use hya_bus::wire::{self as w, bundle as b, host as h};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::{Value, json};
 
 use crate::{CodingExtras, lsp_service::uri_to_file_path};

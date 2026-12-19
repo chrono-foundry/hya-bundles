@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 
 use hya_bundle_native_v3::decode_path;
 use hya_bundle_native_v3::path::display_path;
-use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::{
+use hya_bus::conversion::{decode_body, json as attach_json};
+use hya_bus::dispatch::{
     bundle::{hook, post_write},
     host::session_store,
 };
-use hya_bundle_sdk::status::STATUS_CANCELLED;
-use hya_bundle_sdk::wire::{self as w, bundle as b};
-use hya_bundle_sdk::{AttachmentData, CallContext, CallError, Packet};
+use hya_bus::status::STATUS_CANCELLED;
+use hya_bus::wire::{self as w, bundle as b};
+use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::{Value, json};
 
 use crate::{CodingExtras, lsp_post_edit};

@@ -1,6 +1,6 @@
 ---
 name: goal-contract
-description: Use when authoring or reviewing a structured goal condition (the five `##` sections) for hya goal mode, or when writing the rubric a `hya/goal:evaluate` plugin applies.
+description: Use when authoring or reviewing a structured goal condition (the five `##` sections) for hya goal mode, or when defining the checks for independent review.
 ---
 
 # Goal condition contract
@@ -18,18 +18,18 @@ A structured goal condition uses exactly these five `##` sections, in order:
 5. `## Stop conditions` — explicit stop and escalation triggers, including the
    attempt cap. "Until it works" is not a stop condition.
 
-Re-ask rules when interviewing an author: a vague done with no checkable
-signal; uncapped iteration; self-graded success with no verification command.
+Ask for clarification if a condition has no checkable signal, permits uncapped
+iteration or lets the worker certify its own success.
 
-# Evaluator rubric (for `hya/goal:evaluate` providers)
+# Independent review
 
-Audit the transcript against the objective's deliverables, in this order:
+Call `goal_complete` with a brief account of the result and where to verify
+it. The reviewer inspects the output independently and runs the checks in
+the goal.
 
-1. Map each success criterion to current-repo evidence. Never rely on
-   earlier-session memory — the repo may have changed.
-2. Verification scope equals claim scope: a narrow check does not prove a
-   broad claim.
-3. Uncertainty is not achievement: if evidence is ambiguous, `met=false`.
+1. Map each success criterion to current evidence from the workspace.
+2. Check the full scope of each claim.
+3. Return `met=false` if evidence is ambiguous.
 4. Never redefine success as a smaller or already-completed subset.
 5. Budget exhaustion is not completion.
 6. A boundary violation or triggered stop condition prevents achievement even

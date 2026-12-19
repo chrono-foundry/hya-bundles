@@ -1,11 +1,9 @@
 use hya_bundle_native_v3::{error, session::extension_projection};
-use hya_bundle_sdk::conversion::{decode_body, decode_envelope, encode_event};
-use hya_bundle_sdk::dispatch::host::{busy_leases, session_store};
-use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{
-    CallContext, CallError, Envelope, Event, OwnerRunId, Packet, Projection, SessionId,
-};
+use hya_bus::conversion::{decode_body, decode_envelope, encode_event};
+use hya_bus::dispatch::host::{busy_leases, session_store};
+use hya_bus::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{CallContext, CallError, Envelope, Event, OwnerRunId, Packet, Projection, SessionId};
 use serde_json::Value;
 
 use crate::service::WORKFLOW_BUNDLE_ID;

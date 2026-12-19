@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use hya_bundle_sdk::{
+use hya_bus::{
     AttachmentData, BundleAuthor, CallContext, CallError, Message, MessageId, ModelRef,
     NegotiateContext, Packet, Router, SessionId, ToolName, ToolSchema,
     conduit::{ConduitBatch, ConduitConfig, ConduitRecord},
@@ -16,7 +16,7 @@ use hya_bundle_sdk::{
     status::*,
     wire::{self as w, handshake as h, provider as p},
 };
-use hya_native_v3_wire::ffi::{
+use hya_bus_transport::media::{
     BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, DELIVERY_LOSSLESS_ORDERED, MEDIA_JSON, MEDIA_OPAQUE,
     MEDIA_TEXT,
 };
@@ -168,9 +168,9 @@ impl<P: Providers> BundleAuthor for ProviderBundle<P> {
     }
 
     fn route(router: &mut Router<Self>) {
-        hya_bundle_sdk::register_interface!(router, protocol);
+        hya_bus::register_interface!(router, protocol);
         if P::Auth::registration().is_some() {
-            hya_bundle_sdk::register_interface!(router, oauth);
+            hya_bus::register_interface!(router, oauth);
         }
     }
 }
@@ -650,7 +650,7 @@ impl Encoder {
 }
 
 fn bare_model(model: &ModelRef) -> &str {
-    hya_bundle_sdk::context::bare_model_id(model)
+    hya_bus::context::bare_model_id(model)
 }
 
 struct DecodeSession {
@@ -661,8 +661,8 @@ struct DecodeSession {
     seq: u64,
 }
 
-fn push_coalesced(events: &mut Vec<hya_bundle_sdk::Event>, incoming: Vec<hya_bundle_sdk::Event>) {
-    use hya_bundle_sdk::Event;
+fn push_coalesced(events: &mut Vec<hya_bus::Event>, incoming: Vec<hya_bus::Event>) {
+    use hya_bus::Event;
     for event in incoming {
         match (events.last_mut(), &event) {
             (
@@ -734,7 +734,7 @@ fn push_coalesced(events: &mut Vec<hya_bundle_sdk::Event>, incoming: Vec<hya_bun
 fn frames(
     request: &WirePacket<p::DecodeReadRequest>,
     decoder: &mut dyn Decoder,
-    events: &mut Vec<hya_bundle_sdk::Event>,
+    events: &mut Vec<hya_bus::Event>,
 ) -> Result<(), CallError> {
     let input = &request.message;
     let mut push = |bytes: &[u8]| -> Result<(), CallError> {
@@ -1091,7 +1091,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
     }
 }
 
-use hya_bundle_sdk::dispatch::provider::oauth;
+use hya_bus::dispatch::provider::oauth;
 use std::future::Future;
 
 /// Bundle-supplied control-plane flow. The host owns I/O, credentials and waits.
@@ -1220,7 +1220,7 @@ const OAUTH_HANDLE: u64 = u64::MAX;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_bundle_sdk::{dispatch::provider::protocol::Handler, test_host::TestHost};
+    use hya_bus::{dispatch::provider::protocol::Handler, test_host::TestHost};
 
     struct Responses;
 

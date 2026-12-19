@@ -1,11 +1,11 @@
 //! Claims inbound `!` commands as user-owned Bash calls. The host executes
 //! these calls and owns their background-job supervision and shutdown drain.
 
-use hya_bundle_sdk::conversion::json as attach_json;
-use hya_bundle_sdk::dispatch::bundle::hook;
-use hya_bundle_sdk::serde_json::json;
-use hya_bundle_sdk::wire::{self as w, bundle as b, handshake as hs};
-use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_bus::conversion::json as attach_json;
+use hya_bus::dispatch::bundle::hook;
+use hya_bus::serde_json::json;
+use hya_bus::wire::{self as w, bundle as b, handshake as hs};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
 struct DirectShell;
 
@@ -34,7 +34,7 @@ impl BundleAuthor for DirectShell {
     }
 
     fn route(router: &mut Router<Self>) {
-        hya_bundle_sdk::register_interface!(router, hook);
+        hya_bus::register_interface!(router, hook);
     }
 }
 
@@ -66,14 +66,14 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for DirectShell {
     }
 }
 
-hya_bundle_sdk::export_native_bundle_v3!(DirectShell, id = "hya/direct-shell", version = "0.2.5");
+hya_bus::export_native_bundle_v3!(DirectShell, id = "hya/direct-shell", version = "0.2.6");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hook::Handler;
-    use hya_bundle_sdk::conversion::decode_body;
-    use hya_bundle_sdk::test_host::TestHost;
+    use hya_bus::conversion::decode_body;
+    use hya_bus::test_host::TestHost;
 
     #[tokio::test]
     async fn only_bang_claims_a_bash_call() -> Result<(), CallError> {

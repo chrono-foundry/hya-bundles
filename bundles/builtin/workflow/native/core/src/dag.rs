@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use hya_bundle_sdk::conversion::{model, model_ref};
-use hya_bundle_sdk::dispatch::host::{catalog_reader, model_caller};
-use hya_bundle_sdk::status::*;
-use hya_bundle_sdk::wire::{self as w, host as h};
-use hya_bundle_sdk::{AgentName, CallContext, CallError, ModelRef, Packet, SessionId};
+use hya_bus::conversion::{model, model_ref};
+use hya_bus::dispatch::host::{catalog_reader, model_caller};
+use hya_bus::status::*;
+use hya_bus::wire::{self as w, host as h};
+use hya_bus::{AgentName, CallContext, CallError, ModelRef, Packet, SessionId};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -1036,7 +1036,7 @@ async fn persist_route_outcomes(
     session: SessionId,
     run: WorkflowRunId,
     stage: &str,
-    member: hya_bundle_sdk::MemberId,
+    member: hya_bus::MemberId,
     role: WorkflowMemberRole,
     iteration: u32,
     outcomes: &[TurnRouteOutcome],
@@ -1151,9 +1151,9 @@ fn parse_verdict(text: &str) -> Verdict {
 pub(crate) mod members {
     use super::{ResolvedModelRoute, TurnRouteOutcome};
     use hya_bundle_native_v3::{error, session::invoke_bundle_api};
-    use hya_bundle_sdk::status::*;
-    use hya_bundle_sdk::wire::HttpMethod;
-    use hya_bundle_sdk::{AgentName, CallContext, CallError, MemberId, SessionId};
+    use hya_bus::status::*;
+    use hya_bus::wire::HttpMethod;
+    use hya_bus::{AgentName, CallContext, CallError, MemberId, SessionId};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;

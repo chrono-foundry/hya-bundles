@@ -1,5 +1,5 @@
 //! Recorded provider inputs replayed against the golden outputs.
-use hya_bundle_sdk::{
+use hya_bus::{
     AgentName, Message, MessageId, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState,
     ToolSchema,
 };
@@ -134,7 +134,7 @@ pub fn sse(kind: &str) -> &'static [&'static str] {
 }
 
 pub fn stable_event(
-    event: &hya_bundle_sdk::Event,
+    event: &hya_bus::Event,
     ids: &mut std::collections::BTreeMap<String, usize>,
 ) -> Value {
     let mut event = serde_json::to_value(event).unwrap();
@@ -148,7 +148,7 @@ pub fn stable_event(
     event
 }
 
-pub fn session() -> hya_bundle_sdk::SessionId {
+pub fn session() -> hya_bus::SessionId {
     "hysec_00000000000000000000".parse().unwrap()
 }
 

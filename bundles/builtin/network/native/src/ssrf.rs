@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use hya_bundle_sdk::ToolError;
+use hya_bus::ToolError;
 use reqwest::Url;
 use tokio_util::sync::CancellationToken;
 

@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/disk-inspector
-  version: "0.1.0"
+  version: "0.1.1"
   publisher: hya-extra
 runtime:
   kind: js
@@ -10,6 +10,7 @@ runtime:
   entry: backend/main.ts
   command: [bun, run, '${BUNDLE_ROOT}/backend/main.ts']
 assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
   - { id: backend-main, path: backend/main.ts }
   - { id: backend-provider, path: backend/provider.ts }
   - { id: contract, path: shared/contracts.ts }

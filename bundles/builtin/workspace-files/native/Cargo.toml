@@ -1,6 +1,6 @@
 [package]
 name = "hya-workspace-files"
-version = "0.2.5"
+version = "0.2.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 base64 = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 thiserror = { workspace = true }
 mime_guess = { workspace = true }
 pbjson-types = { workspace = true }

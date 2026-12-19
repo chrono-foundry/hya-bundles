@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hya_bundle_sdk::ToolSchema;
+use hya_bus::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -11,7 +11,7 @@ use hya_bundle_native_v3::ToolContext;
 use hya_bundle_native_v3::obj_schema;
 use hya_bundle_native_v3::path::{display_path, resolve_file};
 use hya_bundle_native_v3::{ProjectScope, glob_match};
-use hya_bundle_sdk::{Action, Resource, ToolError};
+use hya_bus::{Action, Resource, ToolError};
 
 const SEARCH_LIMIT: usize = 100;
 const SEARCH_BUDGET: Duration = Duration::from_secs(30);

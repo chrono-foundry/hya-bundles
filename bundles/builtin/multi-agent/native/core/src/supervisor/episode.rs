@@ -10,7 +10,7 @@ use crate::runtime_types::{
     HostError, HostRuntime, ResolvedModelRoute, TurnAdmission, TurnRouteOutcome, TurnStart,
     TurnStartRequest,
 };
-use hya_bundle_sdk::{ActorClaim, FinishCause, FinishReason, MemberId, MessageId, Role, SessionId};
+use hya_bus::{ActorClaim, FinishCause, FinishReason, MemberId, MessageId, Role, SessionId};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -41,7 +41,7 @@ struct WakeAdmission {
     parent: Option<SessionId>,
     member_id: Option<MemberId>,
     started_ms: Option<u64>,
-    heartbeat: Option<hya_bundle_sdk::Event>,
+    heartbeat: Option<hya_bus::Event>,
     coalesced: Arc<AtomicBool>,
 }
 
@@ -552,7 +552,7 @@ impl Team {
         heartbeat_ms: Option<u64>,
     ) -> Result<(), HostError> {
         let host = self.supervisor().ok_or(HostError::Cancelled)?.host()?;
-        let mut events: Vec<(SessionId, hya_bundle_sdk::Event)> = heartbeat_ms
+        let mut events: Vec<(SessionId, hya_bus::Event)> = heartbeat_ms
             .map(|heartbeat_ms| (self.root, self.heartbeat(handle, heartbeat_ms)))
             .into_iter()
             .collect();

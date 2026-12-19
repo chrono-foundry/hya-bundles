@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "hya-coding-extras-core"
-version = "0.2.6"
+version = "0.2.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 hya-bundle-file-diff = { workspace = true }
-hya-bundle-sdk = { workspace = true }
+hya-bus = { workspace = true }
 hya-bundle-native-v3 = { workspace = true }
 async-trait = { workspace = true }
 libc = { workspace = true }
