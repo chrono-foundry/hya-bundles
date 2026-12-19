@@ -553,7 +553,7 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for Plan {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Plan, id = "hya/plan", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(Plan, id = "hya/plan", version = "0.2.7");
 
 #[cfg(test)]
 mod tests {

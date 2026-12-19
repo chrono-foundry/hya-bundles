@@ -4,65 +4,79 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      hya_ref:
-        description: "Optional override for chrono-foundry/hya ref (branch, tag, or commit)"
-        required: false
-        default: ""
 permissions:
   contents: read
 jobs:
   pin:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     outputs:
-      hya_repo: ${{ steps.read.outputs.hya_repo }}
-      hya_ref: ${{ steps.read.outputs.hya_ref }}
+      sdk_version: ${{ steps.read.outputs.sdk_version }}
       rust_toolchain: ${{ steps.read.outputs.rust_toolchain }}
-      skip_pin_check: ${{ steps.read.outputs.skip_pin_check }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: read
-        env:
-          OVERRIDE_REF: ${{ inputs.hya_ref || '' }}
         run: |
-          python3 - abi-pin.json <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os, sys
+          python3 - abi-pin.json rust-toolchain.toml <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib, re, sys
           pin = json.load(open(sys.argv[1]))
-          override = os.environ.get("OVERRIDE_REF", "").strip()
-          print(f"hya_repo={pin['hya_repo']}")
-          print(f"hya_ref={override or pin['hya_ref']}")
-          print(f"rust_toolchain={pin['rust_toolchain']}")
-          print(f"skip_pin_check={'1' if override else '0'}")
+          if set(pin) != {"sdk_version"}:
+              raise SystemExit("abi-pin.json must contain only sdk_version")
+          version = pin["sdk_version"]
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+              raise SystemExit(f"invalid sdk_version {version!r}")
+          toolchain = re.search(r'^channel = "([^"]+)"$', pathlib.Path(sys.argv[2]).read_text(), re.M)[1]
+          print(f"sdk_version={version}")
+          print(f"rust_toolchain={toolchain}")
           PY
+  immutable:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check immutable bundle versions relative to the base revision
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          base="$BASE"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base="origin/main"
+          fi
+          python3 scripts/check-immutable-versions.py --base "$base"
   verify:
     needs: pin
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     env:
       RUSTUP_TOOLCHAIN: ${{ needs.pin.outputs.rust_toolchain }}
-      HYA_ABI_SKIP_PIN_CHECK: ${{ needs.pin.outputs.skip_pin_check }}
       # Compiler cache on self-hosted runners; empty (no wrapper) when unset.
       RUSTC_WRAPPER: ${{ vars.CI_RUSTC_WRAPPER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # The SDK tools host is a bare binary without the Bun adapter that a JS sidecar needs.
+      - name: Check out the Bun adapter of the pinned SDK host
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ needs.pin.outputs.hya_repo }}
-          ref: ${{ needs.pin.outputs.hya_ref }}
-          path: hya-host
+          repository: chrono-foundry/hya
+          ref: sdk-v${{ needs.pin.outputs.sdk_version }}
+          path: hya-adapter
+          sparse-checkout: |
+            crates/hya-plugin-bun/adapter
+            packages/hya-plugin-protocol
           persist-credentials: false
       - run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           python3 -m venv "$RUNNER_TEMP/packaging"
           source "$RUNNER_TEMP/packaging/bin/activate"
           pip install PyYAML==6.0.3
-          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask -p hya-backend
-          xtask="$PWD/hya-host/target/debug/xtask"
-          bash scripts/setup-abi-sdk.sh --host hya-host --xtask "$xtask" \
-            --target x86_64-unknown-linux-gnu --out sdk
+          bash scripts/setup-abi-sdk.sh --target x86_64-unknown-linux-gnu \
+            --components native,tools
           python3 scripts/test-bus-gates.py
           python3 scripts/test-turn-wait.py
           python3 scripts/prepare-bus-sdk.py --require-release
-          export HYA_BIN="$PWD/hya-host/target/debug/hya"
+          export HYA_BIN="$PWD/.sdk-tools/hya"
+          export XTASK="$PWD/.sdk-tools/xtask"
+          export HYA_BUN_ADAPTER_DIR="$PWD/hya-adapter/crates/hya-plugin-bun/adapter"
           export CARGO_TARGET_DIR="$PWD/target"
           # Self-hosted runners share ~/.bun between concurrent jobs; reuse it.
           if [ "$(bun --version 2>/dev/null)" != 1.4.2 ]; then
@@ -70,8 +84,8 @@ jobs:
           fi
           export PATH="$HOME/.bun/bin:$PATH"
           cargo test --workspace
-          python3 scripts/package.py "$xtask" portable dist
-          python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
+          python3 scripts/package.py "$XTASK" portable dist
+          python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
           python3 scripts/check-bus.py dist
           python3 scripts/test-process-bundles.py dist
           for archive in dist/*.hyabundle; do
@@ -81,7 +95,7 @@ jobs:
           "$HYA_BIN" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 scripts/test-native-v3.py "$HYA_BIN" dist
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --stateful
-          python3 scripts/test-bus-drivers.py hya-host dist "$RUNNER_TEMP/loop-bus"
+          python3 scripts/test-bus-drivers.py .sdk-tools dist "$RUNNER_TEMP/loop-bus"
           python3 scripts/test-goal-review.py "$HYA_BIN" dist
           python3 scripts/test-providers-v3.py --hya "$HYA_BIN" --archives dist \
             --compaction-archive dist/hya--compaction-x86_64-unknown-linux-gnu.hyabundle
@@ -98,13 +112,13 @@ jobs:
           - 012f0f25771d52f5301d5d98cf75df73ef7d7b4f # 0.67.0
     env:
       RUSTUP_TOOLCHAIN: ${{ needs.pin.outputs.rust_toolchain }}
-      HYA_ABI_SKIP_PIN_CHECK: "1"
       RUSTC_WRAPPER: ${{ vars.CI_RUSTC_WRAPPER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out historical host revision for legacy SDK fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ needs.pin.outputs.hya_repo }}
+          repository: chrono-foundry/hya
           ref: ${{ matrix.host }}
           path: hya-host
           persist-credentials: false
@@ -113,7 +127,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo fetch --locked --manifest-path hya-host/Cargo.toml
           cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
-          bash scripts/setup-abi-sdk.sh --host hya-host --xtask hya-host/target/debug/xtask \
+          bash scripts/setup-legacy-sdk.sh --host hya-host --xtask hya-host/target/debug/xtask \
             --target x86_64-unknown-linux-gnu --out sdk
           CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/legacy.XXXXXXXX")"
           export CARGO_TARGET_DIR
@@ -124,12 +138,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ needs.pin.outputs.hya_repo }}
-          ref: ${{ needs.pin.outputs.hya_ref }}
-          path: hya-host
-          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Run JavaScript and TUI bundle tests
         shell: bash
         run: |
@@ -138,7 +147,8 @@ jobs:
             curl -fsSL https://bun.sh/install | bash -s bun-v1.4.2
           fi
           export PATH="$HOME/.bun/bin:$PATH"
-          HYA_SRC=hya-host bash scripts/link-hya.sh
+          bash scripts/setup-abi-sdk.sh --target x86_64-unknown-linux-gnu --components tui
+          bash scripts/link-hya.sh
           bun install --cwd bundles/builtin/provider-anthropic --frozen-lockfile --ignore-scripts --omit=optional
           bun run --cwd bundles/builtin/provider-anthropic typecheck
           bun run --cwd bundles/builtin/provider-anthropic build

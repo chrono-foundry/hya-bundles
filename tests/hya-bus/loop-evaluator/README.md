@@ -47,19 +47,19 @@ feature and a live grant.
 ## Local verification
 
 This provider accepts only scripted test data and remains outside the inventory.
-Use a disposable checkout with a layout 4 SDK. From the bundles repository root
-on macOS or Linux, run the following with the matching host build.
+Install the verified layout 4 SDK and tools package, then from the bundles
+repository root on macOS or Linux run:
 
 ```sh
-export HOST=/absolute/path/to/hya
+export CARGO_TARGET_DIR="$PWD/target"
+bash scripts/setup-abi-sdk.sh --target "$(rustc -vV | sed -n 's/^host: //p')" \
+  --components native,tools
 export PACKAGES="$PWD/target/loop-bus-test"
-bash tests/hya-bus/loop-evaluator/build.sh "$HOST/target/debug/xtask" "$PACKAGES"
-cd "$HOST"
-cargo build --locked -p hya-app --example test_v3_host_peer
+bash tests/hya-bus/loop-evaluator/build.sh "$PWD/.sdk-tools/xtask" "$PACKAGES"
 HYA_BUS_CONSUMER="$PACKAGES/loop.hyabundle" \
 HYA_BUS_PROVIDER="$PACKAGES/loop-evaluator.hyabundle" \
 HYA_BUS_SCENARIO="$PACKAGES/loop-scenario.json" \
-cargo test --locked -p hya-app --lib hya_bus_external_driver -- --ignored --nocapture
+"$PWD/.sdk-tools/hya-app-tests" hya_bus_external_driver --ignored --nocapture
 ```
 
 The first worker yields a draft. The planner checks the verifier's exact

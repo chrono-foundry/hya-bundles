@@ -1,4 +1,5 @@
-"""Check both Loop driver entry points with ordinary and large packaged messages."""
+"""Check both Loop driver entry points with ordinary and large packaged messages
+against the pinned SDK tools package."""
 import json
 import os
 from pathlib import Path
@@ -40,18 +41,19 @@ def check_grants(scenario, log):
         raise ValueError(f"incomplete binary or ordinary Loop driver evidence: {markers!r}")
 
 
-def verify(host: Path, dist: Path, out: Path) -> None:
-    host_target = Path(os.environ.get("HYA_HOST_TARGET", host / "target")).resolve()
-    xtask = host_target / "debug/xtask"
-    subprocess.run(["bash", "tests/hya-bus/build.sh", xtask, out], check=True)
+def verify(tools: Path, dist: Path, out: Path) -> None:
     sdk = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_bytes())
-    env = dict(os.environ, CARGO_TARGET_DIR=str(host_target))
-    subprocess.run(["cargo", "build", "--locked", "-p", "hya-app", "--example", "test_v3_host_peer"],
-                   cwd=host, env=env, check=True)
-    env.update(
-        HYA_BUS_CONSUMER=str(dist / f"hya--loop-{sdk['target']}.hyabundle"),
-        HYA_BUS_PROVIDER=str(out / "loop-evaluator.hyabundle"),
-    )
+    xtask = tools / "xtask"
+    test_binary = tools / "hya-app-tests"
+    suffix = "dylib" if sdk["target"].endswith("-apple-darwin") else "so"
+    peer = tools / f"examples/libtest_v3_host_peer.{suffix}"
+    for path in (xtask, test_binary, peer):
+        if not path.is_file():
+            raise FileNotFoundError(f"SDK tools package is missing {path.relative_to(tools)}")
+    subprocess.run(["bash", "tests/hya-bus/build.sh", xtask, out], check=True)
+    env = dict(os.environ,
+               HYA_BUS_CONSUMER=str(dist / f"hya--loop-{sdk['target']}.hyabundle"),
+               HYA_BUS_PROVIDER=str(out / "loop-evaluator.hyabundle"))
     for name, large in (("loop", False), ("loop-large", True)):
         path = out / f"{name}-scenario.json"
         scenario = json.loads(path.read_bytes())
@@ -59,9 +61,8 @@ def verify(host: Path, dist: Path, out: Path) -> None:
         env["HYA_BUS_SCENARIO"] = str(path)
         # The grant markers are emitted on stderr. Preserve diagnostics even on failure.
         result = subprocess.run(
-            ["cargo", "test", "--locked", "-p", "hya-app", "--lib",
-             "hya_bus_external_driver", "--", "--ignored", "--nocapture"],
-            cwd=host, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            [test_binary, "hya_bus_external_driver", "--ignored", "--nocapture"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         print(f"{name} driver checks\n{result.stdout}")
         (out / f"{name}-engine.log").write_text(result.stdout)

@@ -1,4 +1,7 @@
 /.abi-sdk-v3/
+/.sdk-tools/
+/.sdk-stage-*/
+/.sdk-stage-*.previous
 /Cargo.lock
 /dist/
 /sdk/
