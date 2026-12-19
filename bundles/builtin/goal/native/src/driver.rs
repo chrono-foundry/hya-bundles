@@ -274,7 +274,8 @@ fn start_goal(body: &Value) -> Result<GoalArgs, String> {
 }
 
 /// Runs a goal in an open session for the `/goal` command, on the same path
-/// as `hya goal`: the session's own agent works, `goal_complete` reviews.
+/// as `hya goal`: the session's own agent works, and its `goal_complete`
+/// report is reviewed after the turn.
 #[derive(Debug, Default, Clone)]
 pub struct GoalRunner {
     /// Shared with the `goal_complete` tool of the same bundle instance.
