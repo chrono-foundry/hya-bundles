@@ -122,8 +122,10 @@ resources. They narrow domain tools only: the harness gives every Agent its
 coordination tools at startup (`report` for subagents, `wait`, `task`/`archive`
 with spawn rights, `send`/`list_channel`/`read channel://` with the channel
 tools), so never list them; `deny` cannot remove `report`. With `allow`, skills and
-MCP servers are left out unless listed (`harness:skill/*` selects every skill), and an
-entry for a tool that is not installed selects nothing. Every turn runs as its
+MCP servers are left out unless listed. `harness:skill/*` selects every skill when the
+Agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes it, the
+wildcard selects only the skills of the Agent's own bundle. An entry for a tool that is
+not installed selects nothing. Every turn runs as its
 session's own Agent. A spawned Agent is refused every tool its spawning session was
 refused and every tool the spawning Agent's `deny` names. Other tools the spawning
 Agent's view leaves out are withheld too, unless the spawning Agent names the child's
