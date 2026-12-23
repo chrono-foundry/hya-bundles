@@ -30,7 +30,12 @@ def prepare(sdk: Path, *, require_release=False) -> None:
         if (layout != 4 or not isinstance(features, list)
                 or not all(isinstance(feature, str) for feature in features)
                 or not REQUIRED_RELEASE_FEATURES.issubset(features)):
-            missing = sorted(REQUIRED_RELEASE_FEATURES - set(features)) if isinstance(features, list) else sorted(REQUIRED_RELEASE_FEATURES)
+            valid_features = (
+                {f for f in features if isinstance(f, str)}
+                if isinstance(features, list)
+                else set()
+            )
+            missing = sorted(REQUIRED_RELEASE_FEATURES - valid_features)
             raise ValueError(
                 "Release requires SDK layout 4 with "
                 + ", ".join(sorted(REQUIRED_RELEASE_FEATURES))
