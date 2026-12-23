@@ -142,12 +142,15 @@ async function exerciseBusV2(): Promise<void> {
   await blockedSend;
   assert.equal(sent.length, 2);
 
+  const iter = stream[Symbol.asyncIterator]();
   bus.dispatchBusFrame(streamFrame(openParams.stream_id, 1, { reply: "a" }));
-  bus.dispatchBusFrame(streamClose(openParams.stream_id));
-  const received: unknown[] = [];
-  for await (const frame of stream) received.push(frame.payload);
-  assert.deepEqual(received, [{ reply: "a" }]);
+  const first = await iter.next();
+  assert.equal(first.done, false);
+  assert.deepEqual(first.value.payload, { reply: "a" });
   assert.ok(sent.some((frame) => frame.method === "bus/stream_credit"), "expected credit replenishment");
+  bus.dispatchBusFrame(streamClose(openParams.stream_id));
+  const ended = await iter.next();
+  assert.equal(ended.done, true);
   bus.close();
   console.log("ProcessBus v2 invoke/invokeNext/stream PASS");
 }
