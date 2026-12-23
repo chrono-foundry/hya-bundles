@@ -223,6 +223,11 @@ impl WorkflowHarness {
                 script_peer_status(&self.host, 200, stage_reply.clone()).unwrap();
             }
         }
+        if response_status != "done" {
+            for _ in 0..stages {
+                script_peer_status(&self.host, 200, json!({})).unwrap();
+            }
+        }
         script_peer_status(&self.host, release_activity.0, release_activity.1).unwrap();
     }
 
