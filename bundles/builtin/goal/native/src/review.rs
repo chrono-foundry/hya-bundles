@@ -70,6 +70,12 @@ impl ActiveGoals {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether `session` currently has an active goal.
+    #[must_use]
+    pub fn is_active(&self, session: &str) -> bool {
+        self.lock().contains_key(session)
+    }
+
     pub(crate) fn begin(
         self: &Arc<Self>,
         session: SessionId,
