@@ -102,7 +102,7 @@ class SdkGate(unittest.TestCase):
         self.write_manifest(3, ["binary_driver"])
         prepare(self.sdk)
         self.assertTrue((self.facade / "legacy.rs").exists())
-        self.assertIn('version = "1.0.0"', (self.facade / "Cargo.toml").read_text())
+        self.assertIn('version = "2.1.0"', (self.facade / "Cargo.toml").read_text())
         # Compatibility shim is idempotent and never satisfies release.
         before = (self.facade / "Cargo.toml").read_text()
         prepare(self.sdk)
@@ -121,7 +121,15 @@ class SdkGate(unittest.TestCase):
             prepare(self.sdk, require_release=True)
 
     def test_release_needs_the_real_facade_and_feature_list(self):
-        needed = ["binary_driver", "json_driver", "bus_attachments"]
+        needed = [
+            "binary_driver",
+            "json_driver",
+            "bus_attachments",
+            "unified_mounts",
+            "invoke_next",
+            "bus_streams",
+            "scoped_bus",
+        ]
         self.write_manifest(4, needed)
         with self.assertRaises(ValueError):
             prepare(self.sdk, require_release=True)
@@ -130,9 +138,10 @@ class SdkGate(unittest.TestCase):
         (self.facade / "Cargo.toml").touch()
         prepare(self.sdk, require_release=True)
         for layout, features in [(3, needed), (4, []), (4, ["binary_driver", "json_driver"]),
-                                 (4, ["binary_driver", "bus_attachments"]),
-                                 (4, ["json_driver", "bus_attachments"]),
-                                 (4, "binary_driver json_driver bus_attachments"),
+                                 (4, ["binary_driver", "json_driver", "bus_attachments"]),
+                                 (4, [f for f in needed if f != "unified_mounts"]),
+                                 (4, [f for f in needed if f != "scoped_bus"]),
+                                 (4, " ".join(needed)),
                                  (4, [*needed, {}])]:
             with self.subTest(layout=layout, features=features):
                 self.write_manifest(layout, features)

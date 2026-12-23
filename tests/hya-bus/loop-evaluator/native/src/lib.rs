@@ -122,6 +122,7 @@ fn respond(
     Ok(Packet::new(ExecuteCapabilityResponse {
         exact: msg.exact,
         payload,
+        prepared_event_offers: Vec::new(),
     }))
 }
 
@@ -146,6 +147,7 @@ mod tests {
             handle: 1,
             exact: Some(spec(VERIFIER)),
             payload,
+            ..Default::default()
         })
     }
 
