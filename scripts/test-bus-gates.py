@@ -18,6 +18,9 @@ check_grants = drivers["check_grants"]
 check_case = drivers["check_case"]
 release = runpy.run_path("scripts/sdk-release.py")
 immutable = runpy.run_path("scripts/check-immutable-versions.py")["check"]
+check_bus = runpy.run_path("scripts/check-bus.py")
+validate_mount_point = check_bus["validate_mount_point"]
+check_mounts = check_bus["check_mounts"]
 TARGET = "x86_64-unknown-linux-gnu"
 VERSION = "1.0.0"
 
@@ -573,6 +576,106 @@ class DriverGate(unittest.TestCase):
         self.assertTrue(Path("tests/fixtures/sigstore.rs").is_file())
         text = Path("scripts/test-native-v3.py").read_text()
         self.assertIn('local = Path(__file__).resolve().parents[1] / "tests/fixtures/sigstore.rs"', text)
+
+
+class MountGate(unittest.TestCase):
+    def test_valid_mount_points_match_domain_rules(self):
+        for point in (
+            "hya.tool/read",
+            "hya.hook/tool.execute.after",
+            "hya.api/token-summary",
+            "hya.driver/hya/loop:loop",
+            "acme/op",
+            "acme/sub.v1/run-task_2",
+            "a/" + "b" * 254,
+        ):
+            with self.subTest(point=point):
+                validate_mount_point("test/bundle", point)
+
+    def test_invalid_mount_points_are_rejected(self):
+        for point in (
+            "",
+            "a/" + "b" * 255,
+            "noslash",
+            "acme/../op",
+            "acme//op",
+            "acme/./op",
+            "acme/a..b/op",
+            "acme/.hidden",
+            "acme/op:1",
+            "acme/op\n",
+            "acme/op\x00",
+            "acme/op\t",
+            "acme/café",
+            "hya/op",
+            "host/op",
+            "host.tool/op",
+            "hya.unknown/read",
+            "hya.tool",
+            "hya.tool/",
+            "hya.tool/.",
+            "hya.tool/..",
+            "hya.tool/../read",
+            "hya.tool/a..b",
+            "hya.tool//read",
+            "hya.tool/read/",
+            "hya.tool/op name",
+            "hya.tool/op\n",
+            123,
+        ):
+            with self.subTest(point=point):
+                with self.assertRaises(ValueError):
+                    validate_mount_point("test/bundle", point)
+
+    def test_canonical_api_mount_uses_identity_id_basename(self):
+        base_bundle = {
+            "identity": {"id": "acme/foo", "version": "1.0.0", "publisher": "acme"},
+            "namespace": "bar",
+            "apis": [
+                {
+                    "id": "status",
+                    "method": "GET",
+                    "scope": "global",
+                    "path": "/status",
+                }
+            ],
+        }
+        wrong_bundle = {
+            **base_bundle,
+            "mounts": {
+                "exports": [
+                    {"point": "hya.api/bar", "topology": "exclusive", "mode": "scoped"},
+                ]
+            },
+        }
+        with self.assertRaisesRegex(ValueError, r"hya\.api/foo"):
+            check_mounts("acme/foo", wrong_bundle, {})
+
+        right_bundle = {
+            **base_bundle,
+            "mounts": {
+                "exports": [
+                    {"point": "hya.api/foo", "topology": "exclusive", "mode": "scoped"},
+                ]
+            },
+        }
+        check_mounts("acme/foo", right_bundle, {})
+
+        cap_bundle = {
+            "identity": {"id": "acme/foo", "version": "1.0.0", "publisher": "acme"},
+            "namespace": "bar",
+            "mounts": {
+                "exports": [
+                    {"point": "hya.api/bar", "topology": "exclusive", "mode": "scoped"},
+                ]
+            },
+        }
+        with self.assertRaisesRegex(ValueError, r"hya\.api/foo"):
+            check_mounts("acme/foo", cap_bundle, {"capabilities": ["apis"]})
+        cap_bundle["mounts"]["exports"] = [
+            {"point": "hya.api/foo", "topology": "exclusive", "mode": "scoped"},
+        ]
+        check_mounts("acme/foo", cap_bundle, {"capabilities": ["apis"]})
 
 
 if __name__ == "__main__":

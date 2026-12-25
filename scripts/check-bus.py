@@ -5,8 +5,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-import yaml
-
 
 SYSTEM_MOUNT_KINDS = {
     "tool",
@@ -28,6 +26,7 @@ MOUNT_TOPOLOGIES = {"exclusive", "pipeline", "fan_out"}
 MOUNT_MODES = {"pure", "scoped"}
 RESERVED_TOOL_MOUNTS = {"hya.tool/todo", "hya.tool/rewrite"}
 PROTECTED_TOOL_ALIASES = {"todo", "rewrite", "read"}
+MAX_MOUNT_POINT_BYTES = 256
 
 
 def require(ok, subject, message):
@@ -35,16 +34,70 @@ def require(ok, subject, message):
         raise ValueError(f"{subject}: {message}")
 
 
+def _is_ascii_alnum(byte):
+    return (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
+
+
+def _is_valid_contract_token(seg):
+    if not seg or seg in {".", ".."} or ".." in seg:
+        return False
+    raw = seg.encode("utf-8")
+    if not _is_ascii_alnum(raw[0]):
+        return False
+    return all(_is_ascii_alnum(b) or b in b"._-" for b in raw)
+
+
+def _is_valid_contract_namespace(ns):
+    return bool(ns) and all(_is_valid_contract_token(seg) for seg in ns.split("/"))
+
+
+def _is_valid_system_target(target):
+    if not target or target.startswith("/") or target.endswith("/"):
+        return False
+    for seg in target.split("/"):
+        if not seg or seg in {".", ".."} or ".." in seg:
+            return False
+        if not all(_is_ascii_alnum(b) or b in b"._-:" for b in seg.encode("utf-8")):
+            return False
+    return True
+
+
 def validate_mount_point(subject, point):
-    require(isinstance(point, str) and "/" in point, subject, f"invalid mount point {point!r}")
-    prefix, _, target = point.partition("/")
-    require(bool(prefix) and bool(target), subject, f"empty segment in mount point {point!r}")
-    if prefix.startswith("hya."):
-        kind = prefix.removeprefix("hya.")
-        require(kind in SYSTEM_MOUNT_KINDS, subject, f"unknown system mount kind {kind!r} in {point!r}")
-    else:
-        require(prefix not in {"hya", "host"} and not prefix.startswith("host."),
-                subject, f"reserved mount prefix in {point!r}")
+    require(isinstance(point, str), subject, f"invalid mount point {point!r}")
+    raw_bytes = point.encode("utf-8")
+    require(1 <= len(raw_bytes) <= MAX_MOUNT_POINT_BYTES, subject,
+            f"mount point {point!r} must be 1..={MAX_MOUNT_POINT_BYTES} bytes")
+    require(not any(b <= 0x20 or b == 0x7F for b in raw_bytes), subject,
+            f"mount point {point!r} must not contain whitespace or control characters")
+    if point.startswith("hya."):
+        rest = point.removeprefix("hya.")
+        kind, sep, target = rest.partition("/")
+        require(bool(sep), subject,
+                f"system mount must have `hya.<kind>/<target>` form: {point!r}")
+        require(kind in SYSTEM_MOUNT_KINDS, subject,
+                f"unknown system mount kind {kind!r} in {point!r}")
+        require(_is_valid_system_target(target), subject,
+                f"invalid system mount target in {point!r}")
+        return
+    require(
+        point not in {"hya", "host"}
+        and not point.startswith(("hya/", "host/", "host.")),
+        subject,
+        f"reserved mount prefix in {point!r}",
+    )
+    namespace, sep, operation = point.rpartition("/")
+    require(bool(sep), subject, f"mount point must contain `/`: {point!r}")
+    first_seg = namespace.split("/", 1)[0]
+    require(
+        first_seg not in {"hya", "host"}
+        and not first_seg.startswith(("hya.", "host.")),
+        subject,
+        f"reserved contract namespace prefix in {point!r}",
+    )
+    require(_is_valid_contract_namespace(namespace), subject,
+            f"invalid contract namespace in {point!r}")
+    require(_is_valid_contract_token(operation), subject,
+            f"invalid contract operation in {point!r}")
 
 
 def _declared_cli_drivers(items):
@@ -114,10 +167,14 @@ def check_mounts(name, bundle, runtime, root=None):
             expected_points.add(f"hya.uri/{scheme}")
     for driver in _declared_cli_drivers(bundle.get("cli")):
         expected_points.add(f"hya.driver/{driver}")
-    for api in bundle.get("apis") or []:
-        api_name = api.get("name") if isinstance(api, dict) else api
-        if api_name:
-            expected_points.add(f"hya.api/{api_name}")
+    has_apis = bool(bundle.get("apis")) or "apis" in (runtime.get("capabilities") or [])
+    if has_apis:
+        identity = bundle.get("identity")
+        bundle_id = identity.get("id") if isinstance(identity, dict) else None
+        bundle_id = bundle_id or name
+        service = bundle_id.split("/", 1)[-1]
+        if service:
+            expected_points.add(f"hya.api/{service}")
     missing = sorted(expected_points - exported_points)
     require(not missing, name, f"explicit mounts.exports missing declared capabilities: {missing}")
 
@@ -158,6 +215,8 @@ def check_process(root, runtime):
 
 
 def main(dist):
+    import yaml
+
     authors = native_authors()
     sdk_version = json.loads(Path("abi-pin.json").read_text())["sdk_version"]
     manifest = json.loads(Path(".abi-sdk-v3/abi-manifest.json").read_text())
