@@ -9,32 +9,34 @@ import sys
 
 
 def check_case(scenario, *, large):
-    """Reject duplicate small fixtures and partial grant sequences before the run."""
+    """Reject duplicate small fixtures and partial provider sequences before the run."""
     binary = scenario.get("binary", {})
     runs = scenario["runs"]
     if (scenario.get("driver") != "hya/loop:loop" or binary.get("revision") != 1
-            or [r["grant"] for r in runs] != [True, False, True]):
-        raise ValueError("Loop needs a binary case and a grant/revoke/regrant sequence")
+            or [r["provider"] for r in runs] != [True, False, True]):
+        raise ValueError("Loop needs a binary case and an enable/disable/enable sequence")
+    if "policy" in scenario:
+        raise ValueError("Loop scenario must not include deprecated policy rules")
     # The historical inline boundary is used only to distinguish the test vectors.
     sizes = [len(bytes.fromhex(binary[key])) for key in ("request_hex", "response_hex")]
     for run in (runs[0], runs[2]):
         if len(run["replies"]) != 2:
-            raise ValueError("expected two authorized Loop worker turns")
+            raise ValueError("expected two enabled Loop worker turns")
         sizes.extend(len(text.encode()) for text in run["replies"])
     if not all((size > 24 * 1024) == large and size > 0 for size in sizes):
         raise ValueError(f"wrong Loop fixture sizes for large={large}: {sizes}")
 
 
-def check_grants(scenario, log):
+def check_runs(scenario, log):
     expected = []
     for run in scenario["runs"]:
-        grant = json.dumps(run["grant"])
+        provider = json.dumps(run["provider"])
         expected.extend([
-            f"binary grant={grant} revision=1 verified",
-            f"grant={grant} loop outcome: {run['expected_stdout']}",
+            f"binary provider={provider} revision=1 verified",
+            f"provider={provider} loop outcome: {run['expected_stdout']}",
         ])
     # Cargo's serial harness may emit the test name before the first diagnostic.
-    markers = re.findall(r"(?:binary )?grant=.*", log)
+    markers = re.findall(r"(?:binary )?provider=.*", log)
     if (markers != expected
             or "running 1 test" not in log
             or "test result: ok. 1 passed; 0 failed;" not in log):
@@ -59,7 +61,7 @@ def verify(tools: Path, dist: Path, out: Path) -> None:
         scenario = json.loads(path.read_bytes())
         check_case(scenario, large=large)
         env["HYA_BUS_SCENARIO"] = str(path)
-        # The grant markers are emitted on stderr. Preserve diagnostics even on failure.
+        # The run markers are emitted on stderr. Preserve diagnostics even on failure.
         result = subprocess.run(
             [test_binary, "hya_bus_external_driver", "--ignored", "--nocapture"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -67,7 +69,7 @@ def verify(tools: Path, dist: Path, out: Path) -> None:
         print(f"{name} driver checks\n{result.stdout}")
         (out / f"{name}-engine.log").write_text(result.stdout)
         result.check_returncode()
-        check_grants(scenario, result.stdout)
+        check_runs(scenario, result.stdout)
 
 
 if __name__ == "__main__":

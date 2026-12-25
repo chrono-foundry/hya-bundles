@@ -14,7 +14,7 @@ import unittest
 
 prepare = runpy.run_path("scripts/prepare-bus-sdk.py")["prepare"]
 drivers = runpy.run_path("scripts/test-bus-drivers.py")
-check_grants = drivers["check_grants"]
+check_runs = drivers["check_runs"]
 check_case = drivers["check_case"]
 release = runpy.run_path("scripts/sdk-release.py")
 immutable = runpy.run_path("scripts/check-immutable-versions.py")["check"]
@@ -524,11 +524,11 @@ class DriverGate(unittest.TestCase):
         return {
             "driver": "hya/loop:loop",
             "binary": {"revision": 1, "request_hex": "00" * size, "response_hex": "ff" * size},
-            "runs": [{"grant": grant, "expected_stdout": "out", "replies": ["x" * size] * 2}
-                     for grant in (True, False, True)],
+            "runs": [{"provider": provider, "expected_stdout": "out", "replies": ["x" * size] * 2}
+                     for provider in (True, False, True)],
         }
 
-    def test_requires_distinct_vector_sizes_and_all_grant_transitions(self):
+    def test_requires_distinct_vector_sizes_and_all_provider_transitions(self):
         for large, size in [(False, 4), (True, 25600)]:
             with self.subTest(large=large):
                 scenario = self.scenario(size)
@@ -544,9 +544,11 @@ class DriverGate(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_case(scenario, large=large)
         scenario = self.scenario(4)
-        scenario["runs"][1]["grant"] = True
+        scenario["runs"][1]["provider"] = True
         with self.assertRaises(ValueError):
             check_case(scenario, large=False)
+        with self.assertRaises(ValueError):
+            check_case({**self.scenario(4), "policy": {"rules": []}}, large=False)
         for binary in ({}, {"revision": 2}):
             with self.assertRaises(ValueError):
                 check_case({**self.scenario(4), "binary": binary}, large=False)
@@ -555,22 +557,22 @@ class DriverGate(unittest.TestCase):
         scenario = self.scenario(4)
         lines = [
             "running 1 test",
-            "binary grant=true revision=1 verified",
-            "grant=true loop outcome: out",
-            "binary grant=false revision=1 verified",
-            "grant=false loop outcome: out",
-            "binary grant=true revision=1 verified",
-            "grant=true loop outcome: out",
+            "binary provider=true revision=1 verified",
+            "provider=true loop outcome: out",
+            "binary provider=false revision=1 verified",
+            "provider=false loop outcome: out",
+            "binary provider=true revision=1 verified",
+            "provider=true loop outcome: out",
             "test result: ok. 1 passed; 0 failed;",
         ]
-        check_grants(scenario, "\n".join(lines))
+        check_runs(scenario, "\n".join(lines))
         for index in range(len(lines)):
             with self.subTest(omitted=index), self.assertRaises(ValueError):
-                check_grants(scenario, "\n".join(lines[:index] + lines[index + 1:]))
+                check_runs(scenario, "\n".join(lines[:index] + lines[index + 1:]))
         with self.assertRaises(ValueError):
-            check_grants(scenario, "\n".join(lines).replace("revision=1", "revision=2"))
+            check_runs(scenario, "\n".join(lines).replace("revision=1", "revision=2"))
         with self.assertRaises(ValueError):
-            check_grants(scenario, "\n".join(lines).replace("false", "true"))
+            check_runs(scenario, "\n".join(lines).replace("false", "true"))
 
     def test_sigstore_fixture_runs_without_a_host_checkout(self):
         self.assertTrue(Path("tests/fixtures/sigstore.rs").is_file())
