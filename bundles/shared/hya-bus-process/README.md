@@ -25,10 +25,10 @@ Use `flushFrame` when a serial stream or shutdown requires a completed write. Re
 Edit `process.ts` here. The Anthropic build imports this module directly. Each of the five source-only extras declares a generated `hya-bus.ts` asset so that an extracted package never imports files from its neighbors. Run these commands from the repository root.
 
 ```sh
-bun bundles/shared/hya-bus-process/sync.ts
-bun bundles/shared/hya-bus-process/sync.ts --check
-bun run --cwd bundles/builtin/provider-anthropic build
-bun bundles/shared/hya-bus-process/smoke.ts
+bun bundle/shared/hya-bus-process/sync.ts
+bun bundle/shared/hya-bus-process/sync.ts --check
+bun run --cwd bundle/builtin/provider-anthropic build
+bun bundle/shared/hya-bus-process/smoke.ts
 ```
 
 To test trusted local archives, unpack the six packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization (including `mounts`), a notification and shutdown, interleaves a token-summary reverse request with an incoming request using the same ID, and exercises `ProcessBus` v2 `invoke`, `invokeNext`, `AsyncLocalStorage` concurrency, `BusRpcError` `1..16` status fidelity, dual byte+frame credit-windowed streaming, accepting or refusing a stream in `streamOpen`, and ending one direction.
