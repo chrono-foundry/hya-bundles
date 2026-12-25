@@ -14,10 +14,13 @@ import unittest
 
 prepare = runpy.run_path("scripts/prepare-bus-sdk.py")["prepare"]
 drivers = runpy.run_path("scripts/test-bus-drivers.py")
-check_grants = drivers["check_grants"]
+check_runs = drivers["check_runs"]
 check_case = drivers["check_case"]
 release = runpy.run_path("scripts/sdk-release.py")
 immutable = runpy.run_path("scripts/check-immutable-versions.py")["check"]
+check_bus = runpy.run_path("scripts/check-bus.py")
+validate_mount_point = check_bus["validate_mount_point"]
+check_mounts = check_bus["check_mounts"]
 TARGET = "x86_64-unknown-linux-gnu"
 VERSION = "1.0.0"
 
@@ -102,7 +105,7 @@ class SdkGate(unittest.TestCase):
         self.write_manifest(3, ["binary_driver"])
         prepare(self.sdk)
         self.assertTrue((self.facade / "legacy.rs").exists())
-        self.assertIn('version = "1.0.0"', (self.facade / "Cargo.toml").read_text())
+        self.assertIn('version = "4.0.0"', (self.facade / "Cargo.toml").read_text())
         # Compatibility shim is idempotent and never satisfies release.
         before = (self.facade / "Cargo.toml").read_text()
         prepare(self.sdk)
@@ -121,7 +124,15 @@ class SdkGate(unittest.TestCase):
             prepare(self.sdk, require_release=True)
 
     def test_release_needs_the_real_facade_and_feature_list(self):
-        needed = ["binary_driver", "json_driver", "bus_attachments"]
+        needed = [
+            "binary_driver",
+            "json_driver",
+            "bus_attachments",
+            "unified_mounts",
+            "invoke_next",
+            "bus_streams",
+            "scoped_bus",
+        ]
         self.write_manifest(4, needed)
         with self.assertRaises(ValueError):
             prepare(self.sdk, require_release=True)
@@ -130,9 +141,10 @@ class SdkGate(unittest.TestCase):
         (self.facade / "Cargo.toml").touch()
         prepare(self.sdk, require_release=True)
         for layout, features in [(3, needed), (4, []), (4, ["binary_driver", "json_driver"]),
-                                 (4, ["binary_driver", "bus_attachments"]),
-                                 (4, ["json_driver", "bus_attachments"]),
-                                 (4, "binary_driver json_driver bus_attachments"),
+                                 (4, ["binary_driver", "json_driver", "bus_attachments"]),
+                                 (4, [f for f in needed if f != "unified_mounts"]),
+                                 (4, [f for f in needed if f != "scoped_bus"]),
+                                 (4, " ".join(needed)),
                                  (4, [*needed, {}])]:
             with self.subTest(layout=layout, features=features):
                 self.write_manifest(layout, features)
@@ -512,11 +524,11 @@ class DriverGate(unittest.TestCase):
         return {
             "driver": "hya/loop:loop",
             "binary": {"revision": 1, "request_hex": "00" * size, "response_hex": "ff" * size},
-            "runs": [{"grant": grant, "expected_stdout": "out", "replies": ["x" * size] * 2}
-                     for grant in (True, False, True)],
+            "runs": [{"provider": provider, "expected_stdout": "out", "replies": ["x" * size] * 2}
+                     for provider in (True, False, True)],
         }
 
-    def test_requires_distinct_vector_sizes_and_all_grant_transitions(self):
+    def test_requires_distinct_vector_sizes_and_all_provider_transitions(self):
         for large, size in [(False, 4), (True, 25600)]:
             with self.subTest(large=large):
                 scenario = self.scenario(size)
@@ -532,9 +544,11 @@ class DriverGate(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_case(scenario, large=large)
         scenario = self.scenario(4)
-        scenario["runs"][1]["grant"] = True
+        scenario["runs"][1]["provider"] = True
         with self.assertRaises(ValueError):
             check_case(scenario, large=False)
+        with self.assertRaises(ValueError):
+            check_case({**self.scenario(4), "policy": {"rules": []}}, large=False)
         for binary in ({}, {"revision": 2}):
             with self.assertRaises(ValueError):
                 check_case({**self.scenario(4), "binary": binary}, large=False)
@@ -543,27 +557,127 @@ class DriverGate(unittest.TestCase):
         scenario = self.scenario(4)
         lines = [
             "running 1 test",
-            "binary grant=true revision=1 verified",
-            "grant=true loop outcome: out",
-            "binary grant=false revision=1 verified",
-            "grant=false loop outcome: out",
-            "binary grant=true revision=1 verified",
-            "grant=true loop outcome: out",
+            "binary provider=true revision=1 verified",
+            "provider=true loop outcome: out",
+            "binary provider=false revision=1 verified",
+            "provider=false loop outcome: out",
+            "binary provider=true revision=1 verified",
+            "provider=true loop outcome: out",
             "test result: ok. 1 passed; 0 failed;",
         ]
-        check_grants(scenario, "\n".join(lines))
+        check_runs(scenario, "\n".join(lines))
         for index in range(len(lines)):
             with self.subTest(omitted=index), self.assertRaises(ValueError):
-                check_grants(scenario, "\n".join(lines[:index] + lines[index + 1:]))
+                check_runs(scenario, "\n".join(lines[:index] + lines[index + 1:]))
         with self.assertRaises(ValueError):
-            check_grants(scenario, "\n".join(lines).replace("revision=1", "revision=2"))
+            check_runs(scenario, "\n".join(lines).replace("revision=1", "revision=2"))
         with self.assertRaises(ValueError):
-            check_grants(scenario, "\n".join(lines).replace("false", "true"))
+            check_runs(scenario, "\n".join(lines).replace("false", "true"))
 
     def test_sigstore_fixture_runs_without_a_host_checkout(self):
         self.assertTrue(Path("tests/fixtures/sigstore.rs").is_file())
         text = Path("scripts/test-native-v3.py").read_text()
         self.assertIn('local = Path(__file__).resolve().parents[1] / "tests/fixtures/sigstore.rs"', text)
+
+
+class MountGate(unittest.TestCase):
+    def test_valid_mount_points_match_domain_rules(self):
+        for point in (
+            "hya.tool/read",
+            "hya.hook/tool.execute.after",
+            "hya.api/token-summary",
+            "hya.driver/hya/loop:loop",
+            "acme/op",
+            "acme/sub.v1/run-task_2",
+            "a/" + "b" * 254,
+        ):
+            with self.subTest(point=point):
+                validate_mount_point("test/bundle", point)
+
+    def test_invalid_mount_points_are_rejected(self):
+        for point in (
+            "",
+            "a/" + "b" * 255,
+            "noslash",
+            "acme/../op",
+            "acme//op",
+            "acme/./op",
+            "acme/a..b/op",
+            "acme/.hidden",
+            "acme/op:1",
+            "acme/op\n",
+            "acme/op\x00",
+            "acme/op\t",
+            "acme/café",
+            "hya/op",
+            "host/op",
+            "host.tool/op",
+            "hya.unknown/read",
+            "hya.tool",
+            "hya.tool/",
+            "hya.tool/.",
+            "hya.tool/..",
+            "hya.tool/../read",
+            "hya.tool/a..b",
+            "hya.tool//read",
+            "hya.tool/read/",
+            "hya.tool/op name",
+            "hya.tool/op\n",
+            123,
+        ):
+            with self.subTest(point=point):
+                with self.assertRaises(ValueError):
+                    validate_mount_point("test/bundle", point)
+
+    def test_canonical_api_mount_uses_identity_id_basename(self):
+        base_bundle = {
+            "identity": {"id": "acme/foo", "version": "1.0.0", "publisher": "acme"},
+            "namespace": "bar",
+            "apis": [
+                {
+                    "id": "status",
+                    "method": "GET",
+                    "scope": "global",
+                    "path": "/status",
+                }
+            ],
+        }
+        wrong_bundle = {
+            **base_bundle,
+            "mounts": {
+                "exports": [
+                    {"point": "hya.api/bar", "topology": "exclusive", "mode": "scoped"},
+                ]
+            },
+        }
+        with self.assertRaisesRegex(ValueError, r"hya\.api/foo"):
+            check_mounts("acme/foo", wrong_bundle, {})
+
+        right_bundle = {
+            **base_bundle,
+            "mounts": {
+                "exports": [
+                    {"point": "hya.api/foo", "topology": "exclusive", "mode": "scoped"},
+                ]
+            },
+        }
+        check_mounts("acme/foo", right_bundle, {})
+
+        cap_bundle = {
+            "identity": {"id": "acme/foo", "version": "1.0.0", "publisher": "acme"},
+            "namespace": "bar",
+            "mounts": {
+                "exports": [
+                    {"point": "hya.api/bar", "topology": "exclusive", "mode": "scoped"},
+                ]
+            },
+        }
+        with self.assertRaisesRegex(ValueError, r"hya\.api/foo"):
+            check_mounts("acme/foo", cap_bundle, {"capabilities": ["apis"]})
+        cap_bundle["mounts"]["exports"] = [
+            {"point": "hya.api/foo", "topology": "exclusive", "mode": "scoped"},
+        ]
+        check_mounts("acme/foo", cap_bundle, {"capabilities": ["apis"]})
 
 
 if __name__ == "__main__":

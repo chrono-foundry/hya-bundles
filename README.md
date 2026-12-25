@@ -83,7 +83,7 @@ python3 scripts/test-native-v3.py "$HYA_BIN" dist
 
 For a local already-downloaded release directory, pass `--release-dir <dir>`
 to `setup-abi-sdk.sh`; signature verification still runs. The Cargo workspace
-requires `hya-bus` major `1`, so an incompatible SDK major is rejected at build
+requires `hya-bus` `4`, so an incompatible SDK major is rejected at build
 time.
 
 Packaging checks each library's `hya_v3_entry` export and verifies the
@@ -98,9 +98,12 @@ and the real-host suite to exercise their own interfaces.
 
 ### SDK compatibility
 
-Production builds require SDK layout 4, the packaged `hya-bus` crate and
-`binary_driver`, `json_driver` and `bus_attachments` in `sdk_features`. CI and
-the `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` release builds check
+Production builds require SDK layout 4 (`sdk-v4.0.0+`), the packaged `hya-bus`
+crate, and `binary_driver`, `json_driver`, `bus_attachments`, `unified_mounts`,
+`invoke_next`, `bus_streams`, and `scoped_bus` in `sdk_features`. All 31 active
+bundles declare explicit `mounts.exports` and avoid the
+deprecated `ExtensionRegistry` (`interface_id: 7`). CI and the
+`x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` release builds check
 the actual Loop archive on the host with the driver harness from the SDK tools
 package. The SDK ships that harness only for those two targets, so the
 `aarch64-unknown-linux-gnu` release build packs its Loop archive without the
@@ -113,27 +116,21 @@ reauthorization. The separate Goal check runs the CLI and session API
 against its own reviewer.
 
 The JavaScript check needs 7-Zip and Bun. It extracts each process into its
-own directory before exercising the installed adapter and reverse calls.
+own directory before exercising the installed `ProcessBus` v2 adapter and
+reverse calls.
 
-The compatibility job tests older SDKs separately as historical fixtures. The
-released 0.67.0 SDK uses layout 3 without the directory. Some experimental
-layout 3 archives already include the facade. For SDKs without it
-`scripts/prepare-bus-sdk.py` generates a local re-export of the original SDK
-inside the unpacked build directory. The import path stays the same and
-directory calls remain disabled; the legacy facade version satisfies the
-workspace major while the original `hya-bundle-sdk` version stays untouched.
-The host-checkout `scripts/setup-legacy-sdk.sh` and the compatibility matrix
-are the only places that still build an old SDK from host source; official
-builds and releases consume only the signed standalone SDK. Use the original
-archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
-The prepared legacy build directory contains an extra crate and cannot be
-used as a pristine `HYA_ABI_SDK_DIR`. Keep separate Cargo target directories
-when comparing SDKs that share package versions.
+Because the workspace requires `hya-bus` `4` and `CapabilityDirectory`
+`16@2`, historical pre-directory host SDKs (`0.63.1`, `0.66.6`, `0.67.0`) are
+no longer built in CI; `scripts/test-bus-gates.py` (run in the standalone
+`gates` CI job) verifies that `scripts/prepare-bus-sdk.py --require-release`
+rejects older layouts and missing feature flags. Official builds and releases
+consume only the signed standalone SDK.
 
 Run `scripts/check-bus.py` after both package builds in a single-target output
 directory. It matches package IDs, runtime kinds, source directories and
-versions to the manifests, checks native dependencies and process assets,
-and includes all declarative bundles.
+versions to the manifests, checks native dependencies, process assets, explicit
+`mounts` declarations, and absence of deprecated `interface_id: 7`, and
+includes all declarative bundles.
 
 ### Multi-agent stream governor defaults
 

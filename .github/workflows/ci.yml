@@ -100,39 +100,14 @@ jobs:
           python3 scripts/test-providers-v3.py --hya "$HYA_BIN" --archives dist \
             --compaction-archive dist/hya--compaction-x86_64-unknown-linux-gnu.hyabundle
           python3 scripts/test-native-v3.py "$HYA_BIN" dist --multi-agent
-  compatibility:
-    needs: pin
+  gates:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        host:
-          - ba1e6e0328c97c1c4e5a7056c7d9b648529af788 # 0.63.1
-          - f1391aa69e8ee4750a071eb8e1b2ad79ffc2f808 # 0.66.6
-          - 012f0f25771d52f5301d5d98cf75df73ef7d7b4f # 0.67.0
-    env:
-      RUSTUP_TOOLCHAIN: ${{ needs.pin.outputs.rust_toolchain }}
-      RUSTC_WRAPPER: ${{ vars.CI_RUSTC_WRAPPER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out historical host revision for legacy SDK fixture
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: chrono-foundry/hya
-          ref: ${{ matrix.host }}
-          path: hya-host
-          persist-credentials: false
-      - name: Exercise pre-directory SDK in a clean target
+      - name: Run SDK/release gate and turn-wait unit tests
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          cargo fetch --locked --manifest-path hya-host/Cargo.toml
-          cargo build --locked --manifest-path hya-host/Cargo.toml -p xtask
-          bash scripts/setup-legacy-sdk.sh --host hya-host --xtask hya-host/target/debug/xtask \
-            --target x86_64-unknown-linux-gnu --out sdk
-          CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/legacy.XXXXXXXX")"
-          export CARGO_TARGET_DIR
-          cargo test -p hya-goal -p hya-loop
-          cargo check --workspace --all-targets
+          python3 scripts/test-bus-gates.py
+          python3 scripts/test-turn-wait.py
   javascript:
     needs: pin
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
