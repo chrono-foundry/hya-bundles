@@ -83,7 +83,7 @@ python3 scripts/test-native-v3.py "$HYA_BIN" dist
 
 For a local already-downloaded release directory, pass `--release-dir <dir>`
 to `setup-abi-sdk.sh`; signature verification still runs. The Cargo workspace
-requires `hya-bus` `2.1`, so an incompatible SDK major is rejected at build
+requires `hya-bus` `4`, so an incompatible SDK major is rejected at build
 time.
 
 Packaging checks each library's `hya_v3_entry` export and verifies the
@@ -98,10 +98,10 @@ and the real-host suite to exercise their own interfaces.
 
 ### SDK compatibility
 
-Production builds require SDK layout 4 (`sdk-v2.1.0+`), the packaged `hya-bus`
+Production builds require SDK layout 4 (`sdk-v4.0.0+`), the packaged `hya-bus`
 crate, and `binary_driver`, `json_driver`, `bus_attachments`, `unified_mounts`,
 `invoke_next`, `bus_streams`, and `scoped_bus` in `sdk_features`. All 31 active
-bundles declare explicit `mounts` (`exports` and `consumes`) and avoid the
+bundles declare explicit `mounts.exports` and avoid the
 deprecated `ExtensionRegistry` (`interface_id: 7`). CI and the
 `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` release builds check
 the actual Loop archive on the host with the driver harness from the SDK tools
@@ -119,7 +119,7 @@ The JavaScript check needs 7-Zip and Bun. It extracts each process into its
 own directory before exercising the installed `ProcessBus` v2 adapter and
 reverse calls.
 
-Because the workspace requires `hya-bus` `2.1` and `CapabilityDirectory`
+Because the workspace requires `hya-bus` `4` and `CapabilityDirectory`
 `16@2`, historical pre-directory host SDKs (`0.63.1`, `0.66.6`, `0.67.0`) are
 no longer built in CI; `scripts/test-bus-gates.py` (run in the standalone
 `gates` CI job) verifies that `scripts/prepare-bus-sdk.py --require-release`
