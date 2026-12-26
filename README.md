@@ -1,5 +1,14 @@
 # Hya bundles
 
+> [!IMPORTANT]
+> **`chrono-foundry/hya-bundles` is retired and archived.**
+>
+> All active first-party, extra, and example bundles now live in
+> [`chrono-foundry/hya/tree/main/bundle`](https://github.com/chrono-foundry/hya/tree/main/bundle)
+> and ship via [`chrono-foundry/hya`](https://github.com/chrono-foundry/hya).
+> This repository remains archived read-only so historical GitHub Releases and
+> Sigstore proofs continue to verify existing Registry v2 installations.
+
 This repository publishes the first-party, extra, and example bundles indexed
 by the official Hya registry. Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
